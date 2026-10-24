@@ -44,7 +44,8 @@ class Settings:
     side_mismatch_deg: float = 3.0
 
     # 글자 때문에 여백이 남을 때 기울기를 다시 맞춰 볼 범위와 간격 (도)
-    angle_search_range_deg: float = 1.0
+    # (기울기 측정 오차를 더해도 허용 오차 1° 안에 들도록 0.8°로 둔다)
+    angle_search_range_deg: float = 0.8
     angle_search_step_deg: float = 0.1
 
     # 자를 때 종이 끝에서 안쪽으로 더 깎는 폭 (가장자리 잡티 제거용, mm)

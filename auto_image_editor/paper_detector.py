@@ -537,8 +537,15 @@ def detect_side_continuation(component: np.ndarray, sides: dict, px_per_mm: floa
     """
     contours, _ = cv2.findContours(component, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     points = max(contours, key=cv2.contourArea).reshape(-1, 2).astype(np.float64)
+    # 이미지 끝을 따라가는 외곽선 점은 빼고 본다 (이미지 끝에 걸려 잘린 문서를 겹침으로 오인하지 않도록)
+    height, width = component.shape
+    inside_image = (points[:, 0] > 1) & (points[:, 1] > 1) & (points[:, 0] < width - 2) & (points[:, 1] < height - 2)
+    points = points[inside_image]
+    # CASE: 이미지 안쪽 외곽선 점이 거의 없음 → 판단하지 않음
+    if len(points) < 20:
+        return False, ""
     neighbors = {"top": ("left", "right"), "bottom": ("left", "right"), "left": ("top", "bottom"), "right": ("top", "bottom")}
-    min_gap_mm = 15.0
+    min_gap_mm = 8.0
     for side, side_line in sides.items():
         # CASE: 기울기 기준으로 쓸 수 없는 변은 판단에 쓰지 않음
         if not side_line.valid:
@@ -554,8 +561,10 @@ def detect_side_continuation(component: np.ndarray, sides: dict, px_per_mm: floa
         # CASE: 변 위의 외곽선 점이 너무 적음
         if near.sum() < 20:
             continue
-        start_gap = (np.percentile(along[near], 1) - along.min()) / px_per_mm
-        end_gap = (along.max() - np.percentile(along[near], 99)) / px_per_mm
+        # 변 직선 가까이(30mm 이내)에 있는 외곽선만 이어짐으로 본다 (반대편 변 끝을 이어짐으로 오인하지 않도록)
+        close = across <= 30.0 * px_per_mm
+        start_gap = (np.percentile(along[near], 1) - along[close].min()) / px_per_mm
+        end_gap = (along[close].max() - np.percentile(along[near], 99)) / px_per_mm
         start_neighbor, end_neighbor = neighbors[side]
         for gap, neighbor in ((start_gap, start_neighbor), (end_gap, end_neighbor)):
             neighbor_line = sides.get(neighbor)
@@ -563,6 +572,54 @@ def detect_side_continuation(component: np.ndarray, sides: dict, px_per_mm: floa
             # CASE: 이웃 변을 못 찾았는데 덩어리가 변 끝보다 한참 더 이어짐 → 다른 종이가 붙어 있음
             if not neighbor_found and gap >= min_gap_mm:
                 return True, f"문서 변이 끝난 뒤에도 다른 종이가 이어짐 (약 {gap:.0f}mm)"
+    return False, ""
+
+
+def detect_outside_text(work_bgr: np.ndarray, quad: np.ndarray, sides: dict, px_per_mm: float) -> tuple:
+    """문서 밖(여백 자리)에 글자 같은 잉크가 많이 보이는지 확인한다.
+
+    두 번째 종이가 여백과 색이 비슷하면 종이 모양으로는 구분되지 않지만, 그 위의 글자는 보인다.
+    스캐너 덮개에는 글자가 없으므로 문서 밖 글자는 다른 종이가 있다는 뜻이다.
+    문서 가장자리(그림자·흐림)와 이미지 가장자리(스캐너 테두리)는 검사하지 않는다.
+    """
+    height, width = work_bgr.shape[:2]
+    # 문서 가장자리에서 6mm(그림자가 있는 변은 그림자 폭만큼 더) 안은 검사하지 않는다
+    center = quad.mean(axis=0)
+    corner_pairs = {"top": (0, 1), "right": (1, 2), "bottom": (2, 3), "left": (3, 0)}
+    widened = {}
+    for side, (first, second) in corner_pairs.items():
+        direction = quad[second] - quad[first]
+        length = np.linalg.norm(direction)
+        # CASE: 꼭짓점이 겹쳐 변 방향을 알 수 없음 → 판단하지 않음
+        if length < 1e-6:
+            return False, ""
+        side_line = sides.get(side)
+        margin_mm = 6.0 + (side_line.shadow_width_mm if side_line is not None else 0.0)
+        widened[side] = Line(quad[first].copy(), direction / length).offset(-margin_mm * px_per_mm, toward=center)
+    widened_quad = build_quad(widened)
+    # CASE: 넓힌 모양을 만들 수 없음 → 판단하지 않음
+    if widened_quad is None:
+        return False, ""
+    paper_zone = polygon_to_mask(widened_quad, (height, width))
+    outside = cv2.bitwise_not(paper_zone)
+    edge = max(1, int(round(2.0 * px_per_mm)))
+    outside[:edge] = 0
+    outside[-edge:] = 0
+    outside[:, :edge] = 0
+    outside[:, -edge:] = 0
+
+    gray = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2GRAY)
+    kernel_size = max(5, int(round(2.5 * px_per_mm)) | 1)
+    blackhat = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size)))
+    ink = ((blackhat > 25) & (outside > 0)).astype(np.uint8)
+    count, _, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    min_piece_px = 0.15 * px_per_mm * px_per_mm
+    pieces = stats[1:, cv2.CC_STAT_AREA]
+    pieces = pieces[pieces >= min_piece_px]
+    ink_area_mm2 = float(pieces.sum()) / (px_per_mm * px_per_mm)
+    # CASE: 글자 조각이 여럿이고 잉크 양도 많음 → 문서 밖에 글자가 있는 다른 종이
+    if len(pieces) >= 20 and ink_area_mm2 >= 30.0:
+        return True, f"문서 밖에 글자가 보임 (다른 종이 의심, 잉크 약 {ink_area_mm2:.0f}mm²)"
     return False, ""
 
 
@@ -656,8 +713,8 @@ def detect_foreign_edges(component: np.ndarray, sides: dict, px_per_mm: float) -
         for line, extra_mm in reference_lines:
             angle_difference = np.degrees(np.arccos(min(1.0, abs(float(np.dot(direction, line.direction))))))
             distance = abs(float(line.signed_distance(middle[None, :])[0]))
-            # CASE: 변 직선과 각도·위치가 같음 → 정상 테두리
-            if angle_difference <= 1.0 and distance <= (2.5 + extra_mm) * px_per_mm:
+            # CASE: 변 직선과 각도가 같고 가까움 → 정상 테두리 (그림자로 판정되지 않은 옅은 그림자 바깥선 포함)
+            if angle_difference <= 1.0 and distance <= (6.0 + extra_mm) * px_per_mm:
                 matched = True
                 break
         # CASE: 어느 변과도 맞지 않는 긴 직선 → 다른 종이의 가장자리로 의심
@@ -731,6 +788,9 @@ def detect_paper(work_bgr: np.ndarray, px_per_mm: float, shadow_min_width_mm: fl
     # CASE: 그래도 없으면 떨어져 보이는 종이 조각도 확인
     if not overlap:
         overlap, overlap_detail = detect_separate_paper(other_blobs, px_per_mm)
+    # CASE: 그래도 없으면 문서 밖에 글자가 보이는지 확인 (여백과 색이 비슷한 종이)
+    if not overlap:
+        overlap, overlap_detail = detect_outside_text(work_bgr, quad, sides, px_per_mm)
     return PaperDetection(
         paper_mask=paper_mask,
         component_mask=component,
