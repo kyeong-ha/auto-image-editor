@@ -161,7 +161,9 @@ def numbering_surroundings_off_paper(
 
     shape = work_bgr.shape[:2]
     lab = to_lab(cv2.GaussianBlur(work_bgr, (0, 0), 1.0))
-    paper_area = polygon_to_mask(paper_quad, shape) > 0
+    # 종이 경계의 흐린 부분(0.7mm)은 종이 색이 아니므로 빼고 본다 (종이 끝 가까이 찍힌 도장 오인 방지)
+    edge_margin = max(3, int(round(2 * 0.7 * px_per_mm)) | 1)
+    paper_area = cv2.erode(polygon_to_mask(paper_quad, shape), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (edge_margin, edge_margin))) > 0
     corners = cv2.boxPoints(cv2.minAreaRect(np.asarray(numbering_polygon, dtype=np.float32))).astype(np.float64)
     center = corners.mean(axis=0)
     gap = 0.3 * px_per_mm
