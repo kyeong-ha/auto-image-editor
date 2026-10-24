@@ -1,0 +1,268 @@
+"""합성 이미지로 정확도 측정.
+
+make_synthetic.py로 만든 이미지(정답 JSON 포함)를 처리하고 아래 항목을 검사한다.
+- 기울기 오차가 1° 이하인지
+- 글자가 하나도 잘리지 않았는지
+- 넘버링 상하좌우에 1mm 이상 남았는지
+- 넘버링을 정확히 읽었는지
+- 정답 기준 자르기 위치와 1.5mm 이내로 딱 맞는지 (여백을 덜 잘랐거나 문서를 더 잘랐는지)
+- 결과 분류가 맞는지 (겹친 문서 → 검수필요, 그 외 → 완료)
+가장 중요한 지표: "틀린 넘버링을 완료로 처리한 수"는 0이어야 한다.
+
+사용법:
+    python -m tools.evaluate --data 합성이미지폴더 --report 보고서.md [--failures 실패이미지폴더]
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from auto_image_editor.crop_planner import plan_crop_at_angle
+from auto_image_editor.geometry import transform_points
+from auto_image_editor.image_io import read_image
+from auto_image_editor.numbering_reader import NumberingReader
+from auto_image_editor.paper_detector import polygon_to_mask
+from auto_image_editor.pipeline import ScaleMapping, make_work_image, process_loaded
+from auto_image_editor.review_image import make_review_image
+from auto_image_editor.settings import STATUS_DONE, STATUS_REVIEW, Settings
+
+ANGLE_TOLERANCE_DEG = 1.0
+TIGHTNESS_TOLERANCE_MM = 1.5
+
+_reader = None
+
+
+def get_reader() -> NumberingReader:
+    """작업 프로세스마다 OCR 엔진을 하나씩 만든다."""
+    global _reader
+    if _reader is None:
+        _reader = NumberingReader(threads=1)
+    return _reader
+
+
+def oracle_sides(truth: dict, loaded, settings: Settings) -> tuple:
+    """정답 정보(진짜 종이 모양·글자 위치·넘버링 위치·기울기)로 계산한 '정답 자르기 영역'을 구한다.
+
+    돌려주는 값: (정답 자르기 계획, 원본 → 작업 좌표 변환)
+    """
+    work_bgr = make_work_image(loaded.bgr, loaded.dpi, settings.work_dpi)
+    mapping = ScaleMapping(loaded.bgr.shape, work_bgr.shape)
+    to_work = mapping.full_to_work
+    work_px_per_mm = loaded.dpi / 25.4 / mapping.factor
+
+    paper = polygon_to_mask(transform_points(to_work, truth["paper_polygon"]), work_bgr.shape[:2])
+    if truth.get("shadow"):
+        shadow = polygon_to_mask(transform_points(to_work, truth["shadow"]["polygon"]), work_bgr.shape[:2])
+        paper = cv2.bitwise_and(paper, cv2.bitwise_not(shadow))
+    words = np.array(truth["words"], dtype=np.float64).reshape(-1, 2) if truth["words"] else np.zeros((0, 2))
+    content = transform_points(to_work, words) if len(words) else None
+    numbering = transform_points(to_work, truth["numbering"]["box"])
+    plan = plan_crop_at_angle(paper, content, numbering, truth["paper_angle_deg"], work_px_per_mm, settings.numbering_margin_mm)
+    return plan, mapping
+
+
+def side_differences_mm(result, plan, mapping: ScaleMapping, px_per_mm_work: float) -> dict:
+    """결과 자르기 영역과 정답 자르기 영역의 변별 차이 (mm, +면 더 넓게 남김, -면 더 많이 자름)."""
+    crop_work = transform_points(mapping.full_to_work, result.geometry["crop_polygon"])
+    crop_in_oracle = transform_points(plan.frame.matrix, crop_work)
+    top_left, top_right, bottom_right, bottom_left = crop_in_oracle
+    x0, y0, x1, y1 = plan.rect
+    return {
+        "top": (y0 - (top_left[1] + top_right[1]) / 2) / px_per_mm_work,
+        "bottom": ((bottom_left[1] + bottom_right[1]) / 2 - y1) / px_per_mm_work,
+        "left": (x0 - (top_left[0] + bottom_left[0]) / 2) / px_per_mm_work,
+        "right": ((top_right[0] + bottom_right[0]) / 2 - x1) / px_per_mm_work,
+    }
+
+
+def evaluate_one(image_path: str, failure_dir: str | None) -> dict:
+    """합성 이미지 1장을 처리하고 정답과 비교한다."""
+    settings = Settings()
+    path = Path(image_path)
+    truth = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+    loaded = read_image(path, settings.default_dpi)
+    result = process_loaded(loaded, settings, get_reader(), path)
+    options = truth["options"]
+
+    record = {
+        "file": path.name,
+        "features": feature_names(options, truth),
+        "status": result.status,
+        "reasons": " / ".join(result.reasons),
+        "basis": result.angle_basis,
+        "numbering_truth": truth["numbering"]["text"],
+        "numbering_read": result.numbering or "",
+        "numbering_score": round(result.numbering_score, 3),
+        "elapsed": round(result.elapsed_sec, 2),
+    }
+
+    # 겹친 문서는 검수 폴더로 가는지만 본다
+    if truth["overlap"]:
+        record["status_ok"] = result.status == STATUS_REVIEW
+        record["pass"] = record["status_ok"]
+        record["wrong_number_accepted"] = False
+        save_failure(record, result, loaded, failure_dir)
+        return record
+
+    angle_error = abs(result.paper_angle_deg - truth["paper_angle_deg"])
+    record["angle_error"] = round(angle_error, 3)
+    record["angle_ok"] = angle_error <= ANGLE_TOLERANCE_DEG
+
+    output_w, output_h = result.geometry["output_size"]
+    matrix = result.geometry["output_matrix"]
+
+    cut_words = 0
+    for box in truth["words"]:
+        corners = transform_points(matrix, box)
+        if corners[:, 0].min() < -1 or corners[:, 1].min() < -1 or corners[:, 0].max() > output_w + 1 or corners[:, 1].max() > output_h + 1:
+            cut_words += 1
+    record["cut_words"] = cut_words
+    record["words_ok"] = cut_words == 0
+
+    margin_px = settings.numbering_margin_mm * loaded.dpi / 25.4
+    numbering_corners = transform_points(matrix, truth["numbering"]["box"])
+    margins = [
+        numbering_corners[:, 0].min(),
+        numbering_corners[:, 1].min(),
+        output_w - numbering_corners[:, 0].max(),
+        output_h - numbering_corners[:, 1].max(),
+    ]
+    record["numbering_min_margin_mm"] = round(min(margins) / (loaded.dpi / 25.4), 2)
+    record["numbering_margin_ok"] = min(margins) >= margin_px - 1.5
+
+    numbering_correct = result.numbering == truth["numbering"]["text"]
+    record["numbering_ok"] = numbering_correct
+    record["wrong_number_accepted"] = result.status == STATUS_DONE and not numbering_correct
+
+    plan, mapping = oracle_sides(truth, loaded, settings)
+    work_px_per_mm = loaded.dpi / 25.4 / mapping.factor
+    differences = side_differences_mm(result, plan, mapping, work_px_per_mm)
+    record["tight_max_mm"] = round(max(abs(value) for value in differences.values()), 2)
+    record["tight_detail"] = " ".join(f"{side}:{value:+.1f}" for side, value in differences.items())
+    record["tight_ok"] = record["tight_max_mm"] <= TIGHTNESS_TOLERANCE_MM
+
+    # 결과 분류: 넘버링이 거의 안 보이는 경우는 검수 폴더로 가도 정답으로 본다
+    if truth["numbering"]["hard"]:
+        record["status_ok"] = (result.status == STATUS_DONE and numbering_correct) or result.status == STATUS_REVIEW
+        numbering_requirement = True
+    else:
+        record["status_ok"] = result.status == STATUS_DONE
+        numbering_requirement = numbering_correct
+    record["pass"] = all([
+        record["angle_ok"], record["words_ok"], record["numbering_margin_ok"],
+        record["tight_ok"], record["status_ok"], numbering_requirement,
+    ])
+    save_failure(record, result, loaded, failure_dir)
+    return record
+
+
+def save_failure(record: dict, result, loaded, failure_dir: str | None) -> None:
+    """실패한 경우 확인용 이미지를 저장한다 (원인 분석용)."""
+    if failure_dir is None or record["pass"]:
+        return
+    lines = [f"{key}={record.get(key)}" for key in ("features", "angle_error", "cut_words", "numbering_truth", "numbering_read", "numbering_min_margin_mm", "tight_detail", "reasons", "basis")]
+    review = make_review_image(loaded.bgr, result.geometry, result.status, lines, 1400)
+    cv2.imwrite(str(Path(failure_dir) / record["file"]), review)
+
+
+def feature_names(options: dict, truth: dict) -> str:
+    """합성 이미지의 주요 특징을 짧은 이름으로 정리한다."""
+    names = []
+    if options["shape"] != "rect":
+        names.append(options["shape"] + ("+wing" if options.get("wing_text") else ""))
+    if options.get("shadow_side"):
+        names.append("shadow" + ("+onpaper" if options.get("shadow_on_paper") else ""))
+    if options.get("cut_sides"):
+        names.append("cut:" + ",".join(options["cut_sides"]))
+    for key in ("postit", "overlap", "dark_corner", "stamp_near_edge", "stamp_faint", "edge_text", "low_contrast"):
+        if options.get(key):
+            names.append(key)
+    if options.get("stamp_position") != "bottom_right":
+        names.append("stamp@" + options["stamp_position"])
+    if abs(options["angle_deg"]) > 5:
+        names.append("tilt>5")
+    return ",".join(names) or "basic"
+
+
+def write_report(records: list, report_path: Path) -> None:
+    """정확도 보고서(마크다운)를 쓴다."""
+    total = len(records)
+    passed = sum(record["pass"] for record in records)
+    normal = [record for record in records if "angle_error" in record]
+    lines = [
+        "# 합성 이미지 정확도 보고서",
+        "",
+        f"- 전체: {total}장, 모든 검사 통과: {passed}장 ({passed / total * 100:.1f}%)",
+        f"- 틀린 넘버링을 완료로 처리: {sum(record['wrong_number_accepted'] for record in records)}장 (0이어야 함)",
+    ]
+    if normal:
+        angle_errors = np.array([record["angle_error"] for record in normal])
+        lines += [
+            f"- 기울기 오차: 평균 {angle_errors.mean():.3f}°, 최대 {angle_errors.max():.3f}°, 1° 이하 {np.mean(angle_errors <= ANGLE_TOLERANCE_DEG) * 100:.1f}%",
+            f"- 글자 잘림 없음: {np.mean([record['words_ok'] for record in normal]) * 100:.1f}%",
+            f"- 넘버링 1mm 여백 확보: {np.mean([record['numbering_margin_ok'] for record in normal]) * 100:.1f}%",
+            f"- 넘버링 정확히 읽음: {np.mean([record['numbering_ok'] for record in normal]) * 100:.1f}%",
+            f"- 자르기 위치 정답과 {TIGHTNESS_TOLERANCE_MM}mm 이내: {np.mean([record['tight_ok'] for record in normal]) * 100:.1f}%",
+            f"- 결과 분류 정확: {np.mean([record['status_ok'] for record in records]) * 100:.1f}%",
+            f"- 평균 처리 시간: {np.mean([record['elapsed'] for record in records]):.2f}초/장",
+        ]
+
+    # 특징별 통과율
+    by_feature = defaultdict(list)
+    for record in records:
+        for name in record["features"].split(","):
+            by_feature[name.split(":")[0]].append(record["pass"])
+    lines += ["", "## 특징별 통과율", "", "| 특징 | 장수 | 통과 |", "|---|---|---|"]
+    for name, values in sorted(by_feature.items()):
+        lines.append(f"| {name} | {len(values)} | {np.mean(values) * 100:.0f}% |")
+
+    failed = [record for record in records if not record["pass"]]
+    if failed:
+        lines += ["", "## 실패 목록", "", "| 파일 | 특징 | 원인 |", "|---|---|---|"]
+        for record in failed:
+            causes = [key for key in ("angle_ok", "words_ok", "numbering_margin_ok", "numbering_ok", "tight_ok", "status_ok") if record.get(key) is False]
+            detail = f"{', '.join(causes)} | 각도오차 {record.get('angle_error')} 넘버링 {record['numbering_truth']}→{record['numbering_read']} 자르기 {record.get('tight_detail', '')} {record['reasons']}"
+            lines.append(f"| {record['file']} | {record['features']} | {detail} |")
+    report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def main() -> None:
+    """명령줄 인자를 받아 정확도를 측정한다."""
+    parser = argparse.ArgumentParser(description="합성 이미지 정확도 측정")
+    parser.add_argument("--data", required=True, help="합성 이미지 폴더")
+    parser.add_argument("--report", required=True, help="보고서(.md) 경로")
+    parser.add_argument("--failures", default=None, help="실패한 경우 확인용 이미지를 저장할 폴더")
+    parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
+    parser.add_argument("--only", nargs="*", default=None, help="특정 파일만 (예: sample_003.jpg)")
+    args = parser.parse_args()
+
+    images = sorted(Path(args.data).glob("*.jpg"))
+    if args.only:
+        images = [path for path in images if path.name in args.only]
+    if args.failures:
+        Path(args.failures).mkdir(parents=True, exist_ok=True)
+
+    with ProcessPoolExecutor(max_workers=args.workers) as executor:
+        records = list(executor.map(evaluate_one, [str(path) for path in images], [args.failures] * len(images)))
+
+    write_report(records, Path(args.report))
+    csv_path = Path(args.report).with_suffix(".csv")
+    keys = sorted({key for record in records for key in record})
+    with open(csv_path, "w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.DictWriter(handle, fieldnames=keys)
+        writer.writeheader()
+        writer.writerows(records)
+    print(Path(args.report).read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    main()

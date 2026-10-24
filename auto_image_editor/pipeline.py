@@ -1,0 +1,327 @@
+"""파일 1장 처리 흐름.
+
+0. 불러오기 (DPI 확인, 문서 찾기용 축소 이미지 만들기)
+1~3. 문서 찾기: 여백 색 → 문서 영역 → 네 변과 경계선(그림자)
+4. 기울기 기준 정하기: 경계선 → 평행한 두 변 → 수직인 두 변 → 넘버링 → 가장 긴 변
+5. 넘버링 찾고 읽기
+6. 글자 영역 찾기
+7. 자를 영역 계산 (글자·넘버링 보존, 필요하면 ±1° 안에서 기울기 재보정)
+8. 원본에서 한 번만 회전·자르기
+9. 결과 분류 (완료 / 검수필요)
+"""
+
+from __future__ import annotations
+
+import math
+import time
+import traceback
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from . import angle_selector
+from .angle_selector import AngleDecision
+from .content_detector import detect_content_points
+from .crop_planner import CropPlan, make_rotated_frame, plan_crop
+from .geometry import compose_affine, invert_affine, rotation_about, transform_points, translation
+from .image_io import LoadedImage, read_image
+from .numbering_reader import NumberingReader, NumberingResult, find_numbering
+from .paper_detector import PaperDetection, detect_paper
+from .settings import STATUS_DONE, STATUS_ERROR, STATUS_REVIEW, Settings
+
+
+@dataclass
+class ProcessResult:
+    """파일 1장 처리 결과."""
+
+    source_path: Path
+    status: str
+    reasons: list = field(default_factory=list)  # 검수·오류 사유
+    notes: list = field(default_factory=list)  # 참고 설명
+    numbering: str | None = None
+    numbering_score: float = 0.0
+    paper_angle_deg: float | None = None  # 찾은 종이 기울기
+    correction_deg: float | None = None  # 바로잡느라 돌린 각도 (= -종이 기울기)
+    angle_basis: str = ""
+    angle_detail: str = ""
+    output_bgr: np.ndarray | None = None
+    geometry: dict = field(default_factory=dict)  # 원본 해상도 좌표의 검출 결과
+    elapsed_sec: float = 0.0
+    error_detail: str = ""  # 오류가 났을 때 개발자용 상세 내용
+
+
+class ScaleMapping:
+    """원본 해상도 좌표와 작업(축소) 이미지 좌표 사이의 변환."""
+
+    def __init__(self, full_shape: tuple, work_shape: tuple) -> None:
+        full_h, full_w = full_shape[:2]
+        work_h, work_w = work_shape[:2]
+        scale_x, scale_y = work_w / full_w, work_h / full_h
+        # 픽셀 중심 기준 변환: work = (full + 0.5) × scale - 0.5
+        self.full_to_work = np.array([[scale_x, 0, 0.5 * scale_x - 0.5], [0, scale_y, 0.5 * scale_y - 0.5]], dtype=np.float64)
+        self.work_to_full = invert_affine(self.full_to_work)
+        self.factor = 2.0 / (scale_x + scale_y)  # 작업 좌표 1픽셀 = 원본 몇 픽셀
+        self.work_center = np.array([work_w / 2.0, work_h / 2.0])
+
+    def rotated_full_matrix(self, frame) -> np.ndarray:
+        """원본 해상도 이미지 → (작업 좌표계 바로 세운 프레임을 factor배 키운) 좌표 변환."""
+        full_center = transform_points(self.work_to_full, [self.work_center])[0]
+        matrix = rotation_about(full_center, -frame.paper_angle_deg)
+        matrix[:, 2] += self.factor * frame.offset + self.factor * self.work_center - full_center
+        return matrix
+
+
+def make_work_image(full_bgr: np.ndarray, dpi: float, work_dpi: float) -> np.ndarray:
+    """문서 찾기용 축소 이미지를 만든다."""
+    scale = work_dpi / dpi
+    # CASE 1: 원본 해상도가 작업 해상도 이하 → 그대로 사용
+    if scale >= 1.0:
+        return full_bgr.copy()
+    # CASE 2: 줄여서 사용 (평균을 내며 줄여 잡음도 줄어든다)
+    height, width = full_bgr.shape[:2]
+    return cv2.resize(full_bgr, (max(1, int(round(width * scale))), max(1, int(round(height * scale)))), interpolation=cv2.INTER_AREA)
+
+
+def paper_box_in_frame(paper_mask: np.ndarray, frame) -> tuple:
+    """바로 세운 좌표계에서 종이가 차지하는 범위 (x0, y0, x1, y1)."""
+    rotated = cv2.warpAffine(paper_mask, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
+    rows = np.where(rotated.any(axis=1))[0]
+    columns = np.where(rotated.any(axis=0))[0]
+    return float(columns[0]), float(rows[0]), float(columns[-1] + 1), float(rows[-1] + 1)
+
+
+def read_numbering(
+    reader: NumberingReader,
+    full_bgr: np.ndarray,
+    mapping: ScaleMapping,
+    paper_mask: np.ndarray,
+    paper_angle_deg: float,
+    work_px_per_mm: float,
+    settings: Settings,
+) -> NumberingResult | None:
+    """주어진 기울기로 바로 세운 문서에서 넘버링을 찾는다. 결과 좌표는 원본 작업 좌표."""
+    frame = make_rotated_frame(paper_mask.shape, paper_angle_deg)
+    full_matrix = mapping.rotated_full_matrix(frame)
+    factor = mapping.factor
+    to_original_work = invert_affine(frame.matrix)
+
+    def extract_region(x0: float, y0: float, x1: float, y1: float) -> tuple:
+        """바로 세운 작업 좌표의 영역을 원본 해상도로 잘라 오고, 영역 좌표 → 원본 작업 좌표 변환을 함께 준다."""
+        size = (max(1, int(math.ceil((x1 - x0) * factor))), max(1, int(math.ceil((y1 - y0) * factor))))
+        matrix = compose_affine(translation(-x0 * factor, -y0 * factor), full_matrix)
+        region = cv2.warpAffine(full_bgr, matrix, size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+        def to_caller(points: np.ndarray) -> np.ndarray:
+            rotated_work = np.asarray(points, dtype=np.float64) / factor + np.array([x0, y0])
+            return transform_points(to_original_work, rotated_work)
+
+        return region, to_caller
+
+    paper_box = paper_box_in_frame(paper_mask, frame)
+    result = find_numbering(reader, extract_region, paper_box, work_px_per_mm * factor, settings.numbering_min_score)
+    return result
+
+
+def shadow_segments(detection: PaperDetection, mapping: ScaleMapping) -> list:
+    """확인용 이미지에 그릴 그림자 선분들 (원본 해상도 좌표)."""
+    segments = []
+    quad = detection.quad
+    corner_pairs = {"top": (0, 1), "right": (1, 2), "bottom": (2, 3), "left": (3, 0)}
+    for side, side_line in detection.sides.items():
+        if side_line.has_shadow:
+            first, second = corner_pairs[side]
+            segments.append(transform_points(mapping.work_to_full, quad[[first, second]]))
+    return segments
+
+
+def decide_status(
+    result: ProcessResult,
+    detection: PaperDetection,
+    decision: AngleDecision,
+    numbering: NumberingResult | None,
+    settings: Settings,
+    paper_area_ratio: float,
+) -> None:
+    """검수가 필요한 사유를 모아 결과 분류를 정한다."""
+    reasons = []
+    # CASE: 2장이 겹쳐 스캔된 것으로 보임
+    if detection.overlap_suspected:
+        reasons.append(f"겹친 문서 의심 - {detection.overlap_detail}")
+    # CASE: 넘버링을 못 읽음
+    if numbering is None:
+        reasons.append("넘버링 미인식")
+    # CASE: 넘버링을 읽었지만 확신도가 낮음
+    elif numbering.score < settings.numbering_min_score:
+        reasons.append(f"넘버링 확신도 낮음 ({numbering.text}, {numbering.score:.2f})")
+    # CASE: 넘버링이 모서리가 아닌 곳에서만 발견됨 (본문 숫자를 잘못 읽었을 수 있음)
+    elif numbering.region_name.startswith("문서 전체"):
+        reasons.append(f"넘버링 위치가 일반적이지 않음 ({numbering.text})")
+    # CASE: 기울기 기준으로 쓸 만한 것이 없었음
+    if not decision.reliable:
+        reasons.append(f"기울기 기준 부족 ({decision.basis}: {decision.detail})")
+    # CASE: 너무 많이 기울어 있음
+    if abs(decision.angle_deg) > settings.max_angle_deg:
+        reasons.append(f"기울기가 너무 큼 ({decision.angle_deg:.1f}°)")
+    # CASE: 찾은 문서가 너무 작음
+    if paper_area_ratio < 0.15:
+        reasons.append("문서 영역이 너무 작음 (문서 인식 실패 가능)")
+    # CASE: 문서 외곽 대부분이 이미지 끝에 닿음 (여백은 항상 있으므로 인식 오류 가능)
+    if detection.border_touch_ratio > 0.6:
+        reasons.append("문서가 이미지 끝에 너무 많이 닿아 있음")
+    result.reasons = reasons
+    result.status = STATUS_REVIEW if reasons else STATUS_DONE
+
+
+def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingReader, source_path: Path) -> ProcessResult:
+    """불러온 이미지 1장을 처리한다."""
+    started = time.perf_counter()
+    result = ProcessResult(source_path=source_path, status=STATUS_DONE)
+    full_bgr = loaded.bgr
+    work_bgr = make_work_image(full_bgr, loaded.dpi, settings.work_dpi)
+    mapping = ScaleMapping(full_bgr.shape, work_bgr.shape)
+    full_px_per_mm = loaded.dpi / 25.4
+    work_px_per_mm = full_px_per_mm / mapping.factor
+
+    # 1~3. 문서 찾기
+    detection = detect_paper(work_bgr, work_px_per_mm, settings.shadow_min_width_mm)
+
+    # 4. 기울기 기준 정하기
+    decision = angle_selector.choose_angle_from_sides(detection.sides, settings)
+    numbering = None
+    if decision is None:
+        # 변으로 정할 수 없음 → 넘버링 글자줄 기준 (대략적인 기울기로 세운 뒤 넘버링을 찾는다)
+        numbering = read_numbering(reader, full_bgr, mapping, detection.paper_mask, detection.coarse_angle_deg, work_px_per_mm, settings)
+        # CASE 1: 넘버링을 믿을 만하게 읽음 → 넘버링 글자줄 기준
+        if numbering is not None and numbering.score >= settings.numbering_min_score:
+            angle = detection.coarse_angle_deg + numbering.angle_deg
+            decision = AngleDecision(angle, angle_selector.BASIS_NUMBERING, f"넘버링 {numbering.text} 글자줄", True)
+            result.notes.append("넘버링 기준으로 기울기 보정 (도장 자체가 기울어 찍혔을 수 있음)")
+        # CASE 2: 넘버링도 없음 → 최후 수단
+        else:
+            decision = angle_selector.choose_longest_side(detection.sides, detection.coarse_angle_deg)
+
+    # 5. 넘버링 찾고 읽기 (정한 기울기로 바로 세운 뒤 다시 찾는다)
+    numbering = read_numbering(reader, full_bgr, mapping, detection.paper_mask, decision.angle_deg, work_px_per_mm, settings) or numbering
+
+    # 6. 글자 영역
+    content_points = detect_content_points(work_bgr, detection.paper_mask, detection.shadow_band_masks, decision.angle_deg, work_px_per_mm)
+
+    # 7. 자를 영역
+    plan = plan_crop(
+        detection.paper_mask,
+        content_points,
+        None if numbering is None else numbering.polygon,
+        decision.angle_deg,
+        work_px_per_mm,
+        settings.numbering_margin_mm,
+        settings.angle_search_range_deg,
+        settings.angle_search_step_deg,
+    )
+
+    # 8. 원본에서 한 번만 회전·자르기
+    output_bgr, output_matrix = render_output(full_bgr, mapping, plan, full_px_per_mm, settings, detection.background.color_bgr)
+
+    # 결과 정리
+    paper_angle = plan.frame.paper_angle_deg
+    result.paper_angle_deg = paper_angle
+    result.correction_deg = -paper_angle
+    result.angle_basis = decision.basis
+    result.angle_detail = decision.detail
+    result.output_bgr = output_bgr
+    if numbering is not None:
+        result.numbering = numbering.text
+        result.numbering_score = numbering.score
+    add_notes(result, detection, plan)
+
+    output_h, output_w = output_bgr.shape[:2]
+    crop_polygon = transform_points(invert_affine(output_matrix), [[0, 0], [output_w, 0], [output_w, output_h], [0, output_h]])
+    result.geometry = {
+        "output_matrix": output_matrix,
+        "output_size": (output_w, output_h),
+        "paper_quad": transform_points(mapping.work_to_full, detection.quad),
+        "shadow_segments": shadow_segments(detection, mapping),
+        "numbering_polygon": None if numbering is None else transform_points(mapping.work_to_full, numbering.polygon),
+        "numbering_text": None if numbering is None else numbering.text,
+        "crop_polygon": crop_polygon,
+    }
+
+    paper_area_ratio = float((detection.paper_mask > 0).mean())
+    decide_status(result, detection, decision, numbering, settings, paper_area_ratio)
+    result.elapsed_sec = time.perf_counter() - started
+    return result
+
+
+def render_output(
+    full_bgr: np.ndarray,
+    mapping: ScaleMapping,
+    plan: CropPlan,
+    full_px_per_mm: float,
+    settings: Settings,
+    background_bgr: tuple,
+) -> tuple:
+    """자르기 계획대로 원본에서 한 번에 회전·자른 결과와 그 변환 행렬을 돌려준다."""
+    factor = mapping.factor
+    x0, y0, x1, y1 = (value * factor for value in plan.rect)
+
+    # 가장자리 잡티를 없애려고 글자·넘버링 제약이 없는 변은 조금 더 안쪽으로 자른다
+    inset = settings.edge_inset_mm * full_px_per_mm
+    required = None if plan.required_box is None else tuple(value * factor for value in plan.required_box)
+    if not plan.constrained.get("left"):
+        x0 = x0 + inset if required is None else min(x0 + inset, max(x0, required[0]))
+    if not plan.constrained.get("top"):
+        y0 = y0 + inset if required is None else min(y0 + inset, max(y0, required[1]))
+    if not plan.constrained.get("right"):
+        x1 = x1 - inset if required is None else max(x1 - inset, min(x1, required[2]))
+    if not plan.constrained.get("bottom"):
+        y1 = y1 - inset if required is None else max(y1 - inset, min(y1, required[3]))
+
+    width = max(1, int(round(x1 - x0)))
+    height = max(1, int(round(y1 - y0)))
+    matrix = compose_affine(translation(-x0, -y0), mapping.rotated_full_matrix(plan.frame))
+    output = cv2.warpAffine(
+        full_bgr,
+        matrix,
+        (width, height),
+        flags=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=tuple(int(value) for value in background_bgr),
+    )
+    return output, matrix
+
+
+def add_notes(result: ProcessResult, detection: PaperDetection, plan: CropPlan) -> None:
+    """처리 중 있었던 일을 사람이 읽을 설명으로 남긴다."""
+    shadow_sides = [angle_selector.SIDE_NAMES_KO[side] for side, side_line in detection.sides.items() if side_line.has_shadow]
+    if shadow_sides:
+        result.notes.append(f"경계선(그림자) 발견: {', '.join(shadow_sides)} 변")
+    kept_sides = [angle_selector.SIDE_NAMES_KO[side] for side, held in plan.constrained.items() if held]
+    if kept_sides and plan.background_mm2 > 1.0:
+        result.notes.append(f"글자·넘버링 보존을 위해 여백 남김: {', '.join(kept_sides)} 변 (약 {plan.background_mm2:.0f}mm²)")
+    if plan.angle_adjust_deg != 0:
+        result.notes.append(f"글자가 잘리지 않도록 기울기 재보정 {plan.angle_adjust_deg:+.1f}°")
+    if plan.numbering_outside_paper:
+        result.notes.append("넘버링 1mm 여백 확보를 위해 종이 밖 여백 일부 포함")
+
+
+def process_file(path: Path, settings: Settings, reader: NumberingReader) -> tuple:
+    """파일 1장을 읽어 처리한다. 오류가 나도 예외를 밖으로 던지지 않고 결과에 담는다.
+
+    돌려주는 값: (처리 결과, 원본 이미지 또는 None, 원본 정보 또는 None)
+    """
+    started = time.perf_counter()
+    try:
+        loaded = read_image(path, settings.default_dpi)
+    except Exception as error:  # 파일을 열 수 없음
+        result = ProcessResult(source_path=path, status=STATUS_ERROR, reasons=[f"파일 읽기 실패: {error}"])
+        result.error_detail = traceback.format_exc()
+        result.elapsed_sec = time.perf_counter() - started
+        return result, None, None
+    try:
+        result = process_loaded(loaded, settings, reader, path)
+    except Exception as error:  # 처리 중 예상하지 못한 오류
+        result = ProcessResult(source_path=path, status=STATUS_ERROR, reasons=[f"처리 중 오류: {error}"])
+        result.error_detail = traceback.format_exc()
+        result.elapsed_sec = time.perf_counter() - started
+    return result, loaded.bgr, loaded.source

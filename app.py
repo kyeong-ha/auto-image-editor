@@ -1,0 +1,54 @@
+"""프로그램 시작 파일.
+
+- 인자 없이 실행 (exe 더블클릭): 화면 프로그램
+- 폴더를 인자로 주면: 화면 없이 명령줄에서 일괄 처리
+    python app.py 폴더경로 [--workers 2]
+"""
+
+import argparse
+import multiprocessing
+import sys
+from pathlib import Path
+
+
+def run_command_line(argv: list) -> int:
+    """화면 없이 폴더를 처리하고 결과를 출력한다."""
+    from auto_image_editor.batch_runner import run_batch
+    from auto_image_editor.settings import STATUS_DONE, STATUS_ERROR, STATUS_REVIEW
+
+    parser = argparse.ArgumentParser(description="스캔 문서 자동 자르기 (명령줄)")
+    parser.add_argument("folder", help="스캔 이미지 폴더")
+    parser.add_argument("--workers", type=int, default=None, help="동시에 처리할 파일 수")
+    args = parser.parse_args(argv)
+
+    def show_progress(done: int, total: int, outcome) -> None:
+        """한 장 끝날 때마다 출력한다."""
+        numbering = outcome.numbering or "(넘버링 미인식)"
+        print(f"[{done}/{total}] {outcome.file_name}: {outcome.status} {numbering} {' / '.join(outcome.reasons)}", flush=True)
+
+    summary = run_batch(Path(args.folder), workers=args.workers, progress=show_progress)
+    counts = summary.counts
+    print(f"완료 {counts[STATUS_DONE]}장, 검수필요 {counts[STATUS_REVIEW]}장, 오류 {counts[STATUS_ERROR]}장")
+    if summary.duplicates:
+        print("같은 넘버링:", "; ".join(f"{number}: {', '.join(names)}" for number, names in summary.duplicates.items()))
+    if summary.missing_numbers:
+        print("빠진 넘버링:", ", ".join(summary.missing_numbers))
+    print(f"결과 폴더: {summary.result_dir}")
+    return 0
+
+
+def main() -> int:
+    """인자에 따라 화면 또는 명령줄로 실행한다."""
+    # CASE 1: 폴더 인자가 있음 → 명령줄 처리
+    if len(sys.argv) > 1:
+        return run_command_line(sys.argv[1:])
+    # CASE 2: 인자 없음 → 화면 프로그램
+    from auto_image_editor.gui import run_gui
+
+    return run_gui()
+
+
+if __name__ == "__main__":
+    # exe로 묶었을 때 여러 파일 동시 처리(작업 프로세스)가 동작하려면 맨 먼저 호출해야 한다
+    multiprocessing.freeze_support()
+    sys.exit(main())

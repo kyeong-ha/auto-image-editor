@@ -1,0 +1,61 @@
+"""합성 스캔 이미지로 전체 처리 흐름을 검사한다 (이미지는 실행할 때 만들고 저장소에 올리지 않음)."""
+
+import pytest
+
+from auto_image_editor.geometry import transform_points
+from auto_image_editor.image_io import read_image
+from auto_image_editor.numbering_reader import NumberingReader
+from auto_image_editor.pipeline import process_loaded
+from auto_image_editor.settings import STATUS_DONE, STATUS_REVIEW, Settings
+from tools.make_synthetic import SampleOptions, generate_sample, save_sample
+
+CASES = {
+    "기본": SampleOptions(angle_deg=3.0, paper_color_name="white", background_color_name="mid_gray", edge_text=True),
+    "사다리꼴_날개글자": SampleOptions(angle_deg=-12.0, shape="trapezoid_tb", wing_text=True, paper_color_name="beige", background_color_name="dark_gray"),
+    "그림자": SampleOptions(angle_deg=8.0, shadow_side="top", paper_color_name="orange", background_color_name="white"),
+    "찢어짐_연한도장": SampleOptions(angle_deg=-25.0, shape="torn", stamp_faint=True, paper_color_name="gray", background_color_name="black"),
+}
+
+
+@pytest.fixture(scope="module")
+def reader():
+    """OCR 엔진은 한 번만 준비한다."""
+    return NumberingReader()
+
+
+@pytest.mark.parametrize("name", list(CASES))
+def test_synthetic_scan(name, tmp_path, reader):
+    """기울기 1° 이내, 글자 잘림 없음, 넘버링 정확, 넘버링 1mm 여백, 완료 분류."""
+    options = CASES[name]
+    image, truth = generate_sample(options, seed=1000 + list(CASES).index(name))
+    path = tmp_path / f"{name}.jpg"
+    save_sample(image, truth, path, 92)
+
+    loaded = read_image(path, 300)
+    result = process_loaded(loaded, Settings(), reader, path)
+
+    assert result.status == STATUS_DONE, result.reasons
+    assert abs(result.paper_angle_deg - truth["paper_angle_deg"]) <= 1.0
+    assert result.numbering == truth["numbering"]["text"]
+
+    width, height = result.geometry["output_size"]
+    matrix = result.geometry["output_matrix"]
+    for box in truth["words"]:
+        corners = transform_points(matrix, box)
+        assert corners[:, 0].min() >= -1 and corners[:, 1].min() >= -1
+        assert corners[:, 0].max() <= width + 1 and corners[:, 1].max() <= height + 1
+
+    margin = 300 / 25.4
+    numbering = transform_points(matrix, truth["numbering"]["box"])
+    assert numbering[:, 0].min() >= margin - 1.5 and numbering[:, 1].min() >= margin - 1.5
+    assert width - numbering[:, 0].max() >= margin - 1.5 and height - numbering[:, 1].max() >= margin - 1.5
+
+
+def test_overlapping_documents_go_to_review(tmp_path, reader):
+    """2장이 겹쳐 스캔되면 검수 대상이다."""
+    options = SampleOptions(angle_deg=2.0, overlap=True, paper_color_name="white", background_color_name="mid_gray")
+    image, truth = generate_sample(options, seed=2024)
+    path = tmp_path / "겹침.jpg"
+    save_sample(image, truth, path, 92)
+    result = process_loaded(read_image(path, 300), Settings(), reader, path)
+    assert result.status == STATUS_REVIEW
