@@ -186,6 +186,39 @@ def numbering_surroundings_off_paper(
     return worst
 
 
+def hidden_area_in_main_corner(
+    work_bgr: np.ndarray,
+    paper_mask: np.ndarray,
+    paper_lab: np.ndarray,
+    paper_angle_deg: float,
+    px_per_mm: float,
+    settings: Settings,
+) -> float:
+    """우측 하단 모서리 구역(넘버링이 보통 찍히는 곳)에서 종이 색이 아닌 큰 덩어리가 차지하는 비율을 구한다.
+
+    검정 영역·포스트잇처럼 넓게 칠해진 곳만 센다. 글자 획은 가늘어서 2mm 크기로 열기(opening)하면 사라진다.
+    """
+    from .paper_detector import to_lab
+
+    frame = make_rotated_frame(paper_mask.shape, paper_angle_deg)
+    x0, y0, x1, y1 = paper_box_in_frame(paper_mask, frame)
+    zone_x0 = max(x0, x1 - settings.numbering_zone_width_mm * px_per_mm)
+    zone_y0 = max(y0, y1 - settings.numbering_zone_height_mm * px_per_mm)
+    rotated_bgr = cv2.warpAffine(work_bgr, frame.matrix, frame.size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    rotated_paper = cv2.warpAffine(paper_mask, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
+    columns = slice(int(zone_x0), int(math.ceil(x1)))
+    rows = slice(int(zone_y0), int(math.ceil(y1)))
+    zone_lab = to_lab(cv2.GaussianBlur(rotated_bgr, (0, 0), 1.0))[rows, columns]
+    zone_paper = rotated_paper[rows, columns] > 0
+    # CASE: 모서리 구역에 종이가 거의 없음 (찢어졌거나 잘림) → 판단하지 않음
+    if zone_paper.sum() < 100:
+        return 0.0
+    off_paper = (np.linalg.norm(zone_lab - paper_lab, axis=2) > 15.0).astype(np.uint8) * 255
+    kernel_size = max(3, int(round(2.0 * px_per_mm)) | 1)
+    large_blocks = cv2.morphologyEx(off_paper, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))) > 0
+    return float((large_blocks & zone_paper).sum() / zone_paper.sum())
+
+
 def decide_status(
     result: ProcessResult,
     detection: PaperDetection,
@@ -194,6 +227,7 @@ def decide_status(
     settings: Settings,
     paper_area_ratio: float,
     numbering_off_paper_ratio: float = 0.0,
+    main_corner_hidden_ratio: float = 0.0,
 ) -> None:
     """검수가 필요한 사유를 모아 결과 분류를 정한다."""
     reasons = []
@@ -221,6 +255,10 @@ def decide_status(
     # CASE: 넘버링이 모서리가 아닌 곳에서만 발견됨 (본문 숫자를 잘못 읽었을 수 있음)
     elif numbering.region_name.startswith("문서 전체"):
         reasons.append(f"넘버링 위치가 일반적이지 않음 ({numbering.text})")
+    # CASE: 우측 하단(넘버링이 보통 찍히는 곳)에 검정 영역·포스트잇 같은 큰 덩어리가 있음
+    # (진짜 넘버링이 그 안에 가려져 못 읽었고, 근처의 다른 숫자를 넘버링으로 잘못 골랐을 수 있음)
+    elif main_corner_hidden_ratio > settings.numbering_hidden_corner_limit:
+        reasons.append(f"우측 하단에 검정 영역·포스트잇 같은 덩어리가 있어 진짜 넘버링이 가려졌을 수 있음 ({numbering.text})")
     # CASE: 길고 곧은 변 중 기울기 기준과 각도가 크게 다른 변이 있음 → 겹친 종이의 테두리이거나 심한 사다리꼴
     deviating = [
         angle_selector.SIDE_NAMES_KO[side]
@@ -229,6 +267,9 @@ def decide_status(
     ]
     if deviating and not detection.overlap_suspected:
         reasons.append(f"문서 변 각도가 서로 크게 다름 ({', '.join(deviating)} 변) - 겹친 문서 또는 심한 사다리꼴 의심")
+    # CASE: 종이와 여백 색이 거의 같음 (미농지 등) → 문서 외곽을 믿기 어려움
+    if detection.background.low_contrast and detection.background.paper_score < settings.low_contrast_review_score:
+        reasons.append(f"종이와 여백 색이 거의 같아 문서 외곽이 불확실함 (색 차이 점수 {detection.background.paper_score:.1f})")
     # CASE: 네 변으로 만든 문서 모양이 비정상
     if not detection.shape_reliable:
         reasons.append("문서 모양 인식 불확실 (변을 제대로 찾지 못함)")
@@ -325,10 +366,14 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
 
     paper_area_ratio = float((detection.paper_mask > 0).mean())
     off_paper_ratio = 0.0
-    # CASE: 넘버링을 찾았을 때만 둘레가 종이 색인지 확인한다
+    main_corner_hidden_ratio = 0.0
+    # CASE: 넘버링을 찾았을 때만 둘레가 종이 색인지, 우측 하단이 가려져 있지 않은지 확인한다
     if numbering is not None:
         off_paper_ratio = numbering_surroundings_off_paper(work_bgr, numbering.polygon, detection.quad, detection.paper_lab, work_px_per_mm)
-    decide_status(result, detection, decision, numbering, settings, paper_area_ratio, off_paper_ratio)
+        main_corner_hidden_ratio = hidden_area_in_main_corner(
+            work_bgr, detection.paper_mask, detection.paper_lab, plan.frame.paper_angle_deg, work_px_per_mm, settings
+        )
+    decide_status(result, detection, decision, numbering, settings, paper_area_ratio, off_paper_ratio, main_corner_hidden_ratio)
     result.elapsed_sec = time.perf_counter() - started
     return result
 

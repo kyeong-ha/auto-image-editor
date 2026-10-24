@@ -40,9 +40,20 @@
 - 2장이 겹쳐 스캔된 것으로 보일 때
 - 넘버링을 읽지 못했거나, 읽었지만 확실하지 않을 때
   (확신도가 낮음, 주변에 다른 글자가 있음, 모서리 구역 밖·하단 가운데에서 찾음, 서로 다른 후보가 여러 개,
-  포스트잇·검정 영역에 일부가 가려졌을 수 있음 — 틀린 번호를 완료로 처리하지 않기 위함)
+  포스트잇·검정 영역에 일부가 가려졌을 수 있음, 우측 하단에 검정 영역·포스트잇 같은 덩어리가 있음
+  — 틀린 번호를 완료로 처리하지 않기 위함)
 - 문서의 곧은 변을 찾지 못해 기울기 기준이 부족할 때
+- 종이와 여백 색이 거의 같아(미농지 등) 문서 외곽을 믿기 어려울 때
 - 문서가 너무 작게 잡혔거나 대부분 이미지 끝에 닿아 있을 때
+
+### 기준값 바꾸기 (`settings.txt`)
+`ScanCropper` 폴더의 `settings.txt`를 메모장으로 열어, 바꾸고 싶은 줄 맨 앞의 `#`을 지우고 숫자를 고친 뒤 저장합니다.
+다음에 [시작]을 누르면 적용되고, 바꾼 내용은 결과 요약창과 `처리기록.txt`에 적힙니다. 각 값의 뜻은 파일 안에 설명되어 있습니다.
+(예: 넘버링 확신도 기준, 넘버링 모서리 구역 크기, 동시에 처리할 파일 수)
+
+### 사전 테스트용 합성 이미지
+같은 Actions 실행 화면의 Artifacts에서 `pretest-images`를 내려받으면, 상황별 합성 이미지 20장(미농지 9장 포함)과
+`정답표.csv`(넘버링 정답, 예상 결과, 확인할 점)가 들어 있습니다. 압축을 푼 폴더를 프로그램으로 처리해 정답표와 비교해 보세요.
 
 ## 개인정보 보호
 
@@ -65,8 +76,9 @@ python app.py 폴더경로                 # 화면 없이 명령줄로 처리
 python -m pytest -q tests             # 자동 테스트 (합성 이미지를 실행 중에 만듦)
 
 # 합성 이미지로 정확도 측정
-python -m tools.make_synthetic --out 합성폴더 --count 100 --seed 2
+python -m tools.make_synthetic --out 합성폴더 --count 100 --seed 2          # --mino: 미농지만
 python -m tools.evaluate --data 합성폴더 --report 보고서.md --failures 실패폴더
+python -m tools.make_pretest_set --out 사전테스트                           # 상황별 20장 + 정답표
 
 pyinstaller ScanCropper.spec --noconfirm   # exe 빌드 (Windows에서 실행해야 Windows용이 나옴)
 ```
@@ -74,4 +86,4 @@ pyinstaller ScanCropper.spec --noconfirm   # exe 빌드 (Windows에서 실행해
 - 정확도 보고서 (합성 이미지 기준): [docs/accuracy-report.md](docs/accuracy-report.md)
 - 처리 흐름과 설계: [docs/design.md](docs/design.md)
 - 요구사항: [docs/requirements.md](docs/requirements.md)
-- 기준값(1mm 여백, 평행 허용 2°, 확신도 0.8 등): `auto_image_editor/settings.py`
+- 기준값(1mm 여백, 평행 허용 2°, 확신도 0.8 등): 기본값은 `auto_image_editor/settings.py`, 바꿀 때는 `settings.txt`

@@ -7,6 +7,8 @@
 *.[tT][iI][fF][fF]
 *.[bB][mM][pP]
 *.[pP][dD][fF]
+# 예외: 문서용 전후 비교 그림 (합성 이미지로만 만든 것)
+!docs/images/before_after_*.jpg
 
 # 처리 결과·로그
 결과_*/

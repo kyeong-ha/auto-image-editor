@@ -19,6 +19,15 @@ from .geometry import Line, fit_line_ransac, rotation_matrix, side_angle_deg, wr
 
 SIDES = ("top", "bottom", "left", "right")
 
+# 여백 색과의 거리(마할라노비스, 여백 색 흔들림의 몇 배인지)가 이 값보다 크면 여백이 아닌 것으로 본다
+BACKGROUND_DISTANCE_LIMIT = 4.0
+# 종이 색이 여백 색에서 이 값(같은 단위)보다 가까우면 "색 차이가 작은 경우"로 보고 따로 처리한다 (미농지 등)
+LOW_CONTRAST_SCORE = 6.0
+# 이보다 가까우면 종이와 여백을 구별할 수 없으므로 "색 차이가 작은 경우" 처리를 하지 않는다
+MIN_SEPARABLE_SCORE = 1.5
+# 색 차이가 작은 경우, 종이로 볼 최소 점수
+LOW_CONTRAST_MIN_THRESHOLD = 1.8
+
 
 @dataclass
 class BackgroundModel:
@@ -27,6 +36,15 @@ class BackgroundModel:
     mean_lab: np.ndarray
     inverse_covariance: np.ndarray
     color_bgr: tuple  # 빈 영역을 채울 여백 색
+    # 여백 색 → 종이 색 방향 (이 방향 점수는 여백에서 0 근처, 종이에서 paper_score 근처)
+    separation_direction: np.ndarray | None = None
+    paper_score: float = 0.0
+    # 종이와 여백 색 차이가 작은 경우 (미농지 등): 종이 색 쪽으로 치우친 정도로 종이를 찾는다
+    low_contrast: bool = False
+
+    def low_contrast_threshold(self) -> float:
+        """색 차이가 작은 경우, 이 점수보다 크면 종이로 본다 (여백과 종이의 중간쯤)."""
+        return max(LOW_CONTRAST_MIN_THRESHOLD, 0.5 * self.paper_score)
 
 
 @dataclass
@@ -127,8 +145,23 @@ def estimate_background(work_bgr: np.ndarray, work_lab: np.ndarray, px_per_mm: f
 
     mean_lab = inliers.mean(axis=0)
     covariance = np.cov(inliers.T) + np.eye(3) * 1.0
+    inverse_covariance = np.linalg.inv(covariance)
     color_bgr = tuple(int(v) for v in np.median(inlier_bgr, axis=0))
-    return BackgroundModel(mean_lab=mean_lab, inverse_covariance=np.linalg.inv(covariance), color_bgr=color_bgr)
+
+    # 여백 → 종이 방향: 여백 색의 흔들림을 고려해 두 색을 가장 잘 가르는 방향 (여백 흔들림 1배 = 점수 1)
+    direction = inverse_covariance @ (paper_guess - mean_lab)
+    direction_scale = float(np.sqrt(max(direction @ covariance @ direction, 1e-12)))
+    direction = direction / direction_scale
+    paper_score = float(direction @ (paper_guess - mean_lab))
+    low_contrast = MIN_SEPARABLE_SCORE <= paper_score < LOW_CONTRAST_SCORE
+    return BackgroundModel(
+        mean_lab=mean_lab,
+        inverse_covariance=inverse_covariance,
+        color_bgr=color_bgr,
+        separation_direction=direction,
+        paper_score=paper_score,
+        low_contrast=low_contrast,
+    )
 
 
 def background_distance(lab: np.ndarray, background: BackgroundModel) -> np.ndarray:
@@ -136,6 +169,12 @@ def background_distance(lab: np.ndarray, background: BackgroundModel) -> np.ndar
     difference = lab.reshape(-1, 3) - background.mean_lab
     squared = np.einsum("ij,jk,ik->i", difference, background.inverse_covariance, difference)
     return np.sqrt(np.maximum(squared, 0)).reshape(lab.shape[:2])
+
+
+def paper_side_score(lab: np.ndarray, background: BackgroundModel) -> np.ndarray:
+    """각 픽셀이 여백 색에서 종이 색 쪽으로 얼마나 치우쳤는지 (여백 0 근처, 종이 paper_score 근처)."""
+    difference = lab.reshape(-1, 3) - background.mean_lab
+    return (difference @ background.separation_direction).reshape(lab.shape[:-1]).astype(np.float32)
 
 
 def fill_holes(mask: np.ndarray) -> np.ndarray:
@@ -154,7 +193,14 @@ def fill_holes(mask: np.ndarray) -> np.ndarray:
 def segment_paper(work_lab: np.ndarray, background: BackgroundModel, px_per_mm: float) -> tuple:
     """여백 색과 다른 가장 큰 덩어리(문서 후보)의 마스크, 픽셀별 여백 색과의 거리, 나머지 덩어리 마스크를 돌려준다."""
     distance = background_distance(work_lab, background)
-    mask = (distance > 4.0).astype(np.uint8) * 255
+    not_background = distance > BACKGROUND_DISTANCE_LIMIT
+    # CASE: 종이와 여백 색 차이가 작음 (미농지 등) → 종이 색 쪽으로 치우친 곳도 종이로 잡는다
+    # (색 차이가 작으면 종이 픽셀 상당수가 여백 거리 기준을 넘지 못해 종이가 조각나기 때문.
+    #  종이의 섬유 무늬·잡음에 흔들리지 않도록 5x5 중간값으로 다듬은 점수를 쓴다)
+    if background.low_contrast:
+        score = cv2.medianBlur(paper_side_score(work_lab, background), 5)
+        not_background |= score > background.low_contrast_threshold()
+    mask = not_background.astype(np.uint8) * 255
 
     small = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, small)
@@ -319,16 +365,34 @@ def refine_side(
     step = 0.5
     # 바깥 6mm → 안쪽 8mm (종이 위까지 걸친 그림자도 지나갈 수 있게 안쪽을 넉넉히 본다)
     offsets = np.arange(6.0 * px_per_mm, -8.0 * px_per_mm, -step)
-    profiles = sample_along_normals(work_lab, bases, normal, offsets)  # (표본 수, 위치 수, 3)
+    # CASE 1: 색 차이가 작음 → 변을 따라 ±1.5mm 범위의 단면 7개를 평균해 종이 무늬·잡음을 줄인다
+    # (변과 같은 방향으로만 평균하므로 종이 끝의 위치는 흐려지지 않는다)
+    if background.low_contrast:
+        along_shifts = np.linspace(-1.5, 1.5, 7) * px_per_mm
+    # CASE 2: 보통 → 단면 하나
+    else:
+        along_shifts = np.zeros(1)
+    profiles = np.mean(
+        [sample_along_normals(work_lab, bases + shift * line.direction[None, :], normal, offsets) for shift in along_shifts],
+        axis=0,
+    )  # (표본 수, 위치 수, 3)
 
     valid_values = ~np.isnan(profiles[..., 0])
     lab_values = np.nan_to_num(profiles)
     difference = lab_values.reshape(-1, 3) - background.mean_lab
     squared = np.einsum("ij,jk,ik->i", difference, background.inverse_covariance, difference)
-    background_like = (np.sqrt(np.maximum(squared, 0)) < 4.0).reshape(profiles.shape[:2]) & valid_values
+    background_distances = np.sqrt(np.maximum(squared, 0)).reshape(profiles.shape[:2])
+    background_like = (background_distances < BACKGROUND_DISTANCE_LIMIT) & valid_values
     separation = float(np.linalg.norm(background.mean_lab - paper_lab))
     paper_tolerance = float(np.clip(0.35 * separation, 4.0, 12.0))
     paper_like = (np.linalg.norm(lab_values - paper_lab, axis=2) < paper_tolerance) & valid_values
+    # CASE: 색 차이가 작음 → 여백 거리만으로는 종이도 여백처럼 보이므로,
+    # 여백과 종이의 중간 점수를 기준으로 여백 쪽/종이 쪽을 나눈다
+    if background.low_contrast:
+        score = paper_side_score(lab_values, background)
+        middle = 0.5 * background.paper_score
+        background_like &= score < middle
+        paper_like = (score >= middle) & (np.linalg.norm(lab_values - paper_lab, axis=2) < max(paper_tolerance, 6.0)) & valid_values
 
     paper_run = max(2, int(round(0.5 * px_per_mm / step)))
     inner_points, outer_points, widths, darkness = [], [], [], []
@@ -452,11 +516,18 @@ def polygon_to_mask(polygon: np.ndarray, shape: tuple) -> np.ndarray:
     return mask
 
 
-def remove_false_tears(missing: np.ndarray, distance_map: np.ndarray, px_per_mm: float) -> np.ndarray:
+def remove_false_tears(
+    missing: np.ndarray,
+    distance_map: np.ndarray,
+    px_per_mm: float,
+    score_map: np.ndarray | None = None,
+    score_limit: float = 0.0,
+) -> np.ndarray:
     """종이 모양 안에서 빠진 영역 중 진짜 찢어진 곳만 남긴다.
 
     여백과 종이 색이 비슷하면 종이 가장자리 질감 일부가 여백으로 잘못 잡혀 얕은 홈이 생긴다.
     진짜 찢어진 곳은 여백 색 그대로라서 여백 색과의 거리가 아주 작고, 잘못 잡힌 홈은 경계값 근처다.
+    score_map이 있으면(색 차이가 작은 경우) 여백 거리 대신 종이 쪽으로 치우친 점수가 score_limit 미만인지로 판단한다.
     """
     count, labels, stats, _ = cv2.connectedComponentsWithStats(missing, connectivity=8)
     kept = np.zeros_like(missing)
@@ -466,10 +537,15 @@ def remove_false_tears(missing: np.ndarray, distance_map: np.ndarray, px_per_mm:
         if stats[label, cv2.CC_STAT_AREA] < min_area_px:
             continue
         region = labels == label
-        # CASE 1: 여백 색이 확실함 → 찢어진 곳으로 인정
-        if np.median(distance_map[region]) < 2.0:
+        # CASE 1: 색 차이가 작은 경우 → 종이 쪽 점수가 여백 수준이면 찢어진 곳으로 인정
+        if score_map is not None:
+            is_tear = np.median(score_map[region]) < score_limit
+        # CASE 2: 보통 → 여백 색이 확실하면 찢어진 곳으로 인정
+        else:
+            is_tear = np.median(distance_map[region]) < 2.0
+        # CASE: 찢어진 곳 → 남긴다 (아니면 종이 질감이 여백으로 잘못 잡힌 것으로 보고 종이로 되돌린다)
+        if is_tear:
             kept[region] = 255
-        # CASE 2: 경계값 근처 색 → 종이 질감이 여백으로 잘못 잡힌 것으로 보고 종이로 되돌린다
     return kept
 
 
@@ -517,7 +593,13 @@ def detect_overlap(
         difference = blob_lab - background.mean_lab
         distance_to_background = float(np.sqrt(max(difference @ background.inverse_covariance @ difference, 0)))
         # CASE 1: 여백 색과 거의 같음 → 문서 영역이 여백으로 조금 번진 것
-        if distance_to_background < 6.0:
+        # (색 차이가 작은 경우에는 여백 거리 대신 종이 쪽으로 치우친 점수로 판단: 여백 기준과 종이 색의 중간 미만이면 번진 것)
+        if background.low_contrast:
+            blob_score = float(np.median(paper_side_score(work_lab[blob][None, :, :], background)))
+            # CASE: 색 차이가 작고 여백 쪽에 가까움 → 번진 것
+            if blob_score < (background.low_contrast_threshold() + background.paper_score) / 2:
+                continue
+        elif distance_to_background < 6.0:
             continue
         # CASE 2: 작고 종이와 색이 확실히 다름 → 포스트잇 같은 부착물
         if long_side_mm <= 85.0 and difference_to_paper >= 12.0:
@@ -759,7 +841,14 @@ def detect_paper(work_bgr: np.ndarray, px_per_mm: float, shadow_min_width_mm: fl
     if not shape_reliable:
         quad = min_area_quad(component)
     quad_mask = polygon_to_mask(quad, component.shape)
-    missing = remove_false_tears(cv2.bitwise_and(quad_mask, cv2.bitwise_not(component)), background_distance_map, px_per_mm)
+    missing_candidates = cv2.bitwise_and(quad_mask, cv2.bitwise_not(component))
+    # CASE 1: 색 차이가 작음 (미농지 등) → 종이 쪽 점수로 찢어진 곳을 가린다 (여백 수준: 종이 기준 점수의 절반 미만)
+    if background.low_contrast:
+        score_map = paper_side_score(work_lab, background)
+        missing = remove_false_tears(missing_candidates, background_distance_map, px_per_mm, score_map, 0.5 * background.low_contrast_threshold())
+    # CASE 2: 보통
+    else:
+        missing = remove_false_tears(missing_candidates, background_distance_map, px_per_mm)
     paper_mask = cv2.bitwise_and(quad_mask, cv2.bitwise_not(missing))
 
     # 가장자리 띠 마스크: 종이 모양 바로 바깥의 좁은 띠 중 여백이 아닌 곳.

@@ -14,7 +14,7 @@ from pathlib import Path
 def run_command_line(argv: list) -> int:
     """화면 없이 폴더를 처리하고 결과를 출력한다."""
     from auto_image_editor.batch_runner import run_batch
-    from auto_image_editor.settings import STATUS_DONE, STATUS_ERROR, STATUS_REVIEW
+    from auto_image_editor.settings import STATUS_DONE, STATUS_ERROR, STATUS_REVIEW, load_settings
 
     parser = argparse.ArgumentParser(description="스캔 문서 자동 자르기 (명령줄)")
     parser.add_argument("folder", help="스캔 이미지 폴더")
@@ -26,7 +26,10 @@ def run_command_line(argv: list) -> int:
         numbering = outcome.numbering or "(넘버링 미인식)"
         print(f"[{done}/{total}] {outcome.file_name}: {outcome.status} {numbering} {' / '.join(outcome.reasons)}", flush=True)
 
-    summary = run_batch(Path(args.folder), workers=args.workers, progress=show_progress)
+    settings, settings_messages = load_settings()
+    for message in settings_messages:
+        print(message)
+    summary = run_batch(Path(args.folder), settings, workers=args.workers, progress=show_progress, settings_messages=settings_messages)
     counts = summary.counts
     print(f"완료 {counts[STATUS_DONE]}장, 검수필요 {counts[STATUS_REVIEW]}장, 오류 {counts[STATUS_ERROR]}장")
     # CASE: 같은 넘버링이 있음

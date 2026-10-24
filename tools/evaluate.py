@@ -86,11 +86,21 @@ def side_differences_mm(result, plan, mapping: ScaleMapping, px_per_mm_work: flo
     }
 
 
+def truth_path_for(image_path: Path) -> Path:
+    """이미지의 정답 JSON 경로를 찾는다."""
+    next_to_image = image_path.with_suffix(".json")
+    # CASE 1: 이미지 옆에 정답이 있음 (make_synthetic.py로 만든 세트)
+    if next_to_image.exists():
+        return next_to_image
+    # CASE 2: truth_json 하위 폴더에 정답이 있음 (make_pretest_set.py로 만든 사전 테스트 세트)
+    return image_path.parent / "truth_json" / f"{image_path.stem}.json"
+
+
 def evaluate_one(image_path: str, failure_dir: str | None) -> dict:
     """합성 이미지 1장을 처리하고 정답과 비교한다."""
     settings = Settings()
     path = Path(image_path)
-    truth = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+    truth = json.loads(truth_path_for(path).read_text(encoding="utf-8"))
     loaded = read_image(path, settings.default_dpi)
     result = process_loaded(loaded, settings, get_reader(), path)
     options = truth["options"]
@@ -183,6 +193,9 @@ def save_failure(record: dict, result, loaded, failure_dir: str | None) -> None:
 def feature_names(options: dict, truth: dict) -> str:
     """합성 이미지의 주요 특징을 짧은 이름으로 정리한다."""
     names = []
+    # CASE: 미농지 (반투명 종이)
+    if options.get("paper_color_name") == "mino":
+        names.append("mino" + ("+show_through" if options.get("show_through") else ""))
     # CASE: 직사각형이 아닌 모양
     if options["shape"] != "rect":
         names.append(options["shape"] + ("+wing" if options.get("wing_text") else ""))

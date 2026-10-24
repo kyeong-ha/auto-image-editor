@@ -46,10 +46,27 @@ jobs:
 
       - name: 압축
         shell: pwsh
-        run: Compress-Archive -Path dist\ScanCropper -DestinationPath ScanCropper-windows.zip
+        run: |
+          $size = (Get-ChildItem dist\ScanCropper -Recurse | Measure-Object Length -Sum).Sum / 1MB
+          Write-Output ("프로그램 폴더 크기: {0:N0} MB" -f $size)
+          Compress-Archive -Path dist\ScanCropper -DestinationPath ScanCropper-windows.zip
 
       - uses: actions/upload-artifact@v4
         with:
           name: ScanCropper-windows
           path: ScanCropper-windows.zip
+          retention-days: 30
+
+      # 사전 테스트용 합성 이미지 20장 (미농지 등 상황별 1장씩)을 만들고 자동 채점 결과를 기록에 남긴다
+      - name: 사전 테스트 이미지 만들기와 채점
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          python -m tools.make_pretest_set --out pretest
+          python -m tools.evaluate --data pretest --report pretest-report.md --workers 2
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pretest-images
+          path: pretest
           retention-days: 30

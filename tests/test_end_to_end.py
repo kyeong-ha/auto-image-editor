@@ -14,6 +14,15 @@ CASES = {
     "사다리꼴_날개글자": SampleOptions(angle_deg=-12.0, shape="trapezoid_tb", wing_text=True, paper_color_name="beige", background_color_name="dark_gray"),
     "그림자": SampleOptions(angle_deg=8.0, shadow_side="top", paper_color_name="orange", background_color_name="white"),
     "찢어짐_연한도장": SampleOptions(angle_deg=-25.0, shape="torn", stamp_faint=True, paper_color_name="gray", background_color_name="black"),
+    # 미농지: 반투명하고 섬유 결이 있으며, 여백 색이 미농지와 비슷해 색 차이가 아주 작다
+    "미농지_비슷한여백": SampleOptions(
+        angle_deg=-3.0, paper_color_name="mino", background_color_name="mino_very_similar",
+        paper_opacity=0.9, fibers=True, edge_text=True,
+    ),
+    "미농지_살짝찢어짐": SampleOptions(
+        angle_deg=2.5, shape="torn_small", paper_color_name="mino", background_color_name="mino_similar",
+        paper_opacity=0.88, fibers=True, show_through=True,
+    ),
 }
 
 

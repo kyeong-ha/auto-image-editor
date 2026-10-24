@@ -6,7 +6,7 @@
         검수필요/    자동 처리 결과 + 파일명_확인용.jpg
         오류/        파일명_확인용.jpg 또는 파일명_오류내용.txt
         처리결과.csv 파일별 결과표 (엑셀에서 열림)
-        처리기록.txt 오류 상세 내용 (개발자 확인용)
+        처리기록.txt 적용한 설정과 오류 상세 내용 (개발자 확인용)
 원본 파일은 수정·이동하지 않는다.
 """
 
@@ -62,6 +62,7 @@ class BatchSummary:
     duplicates: dict  # 넘버링 → 같은 번호가 나온 파일명 목록
     missing_numbers: list  # 중간에 빠진 넘버링
     cancelled: bool = False
+    settings_messages: list = field(default_factory=list)  # settings.txt로 바꾼 설정·잘못된 줄 안내
 
     @property
     def unrecognized(self) -> list:
@@ -256,14 +257,23 @@ def write_csv(path: Path, outcomes: list) -> None:
             ])
 
 
-def write_log(path: Path, outcomes: list) -> None:
-    """오류 상세 내용을 기록한다 (결과 폴더 안에만 저장)."""
-    lines = []
+def write_log(path: Path, outcomes: list, settings_messages: list | None = None) -> None:
+    """적용한 설정과 오류 상세 내용을 기록한다 (결과 폴더 안에만 저장)."""
+    lines = ["[적용한 설정]"]
+    # CASE 1: settings.txt로 바꾼 설정이나 잘못된 줄이 있음
+    if settings_messages:
+        lines += settings_messages
+    # CASE 2: 기본 설정 그대로
+    else:
+        lines.append("기본 설정")
+    lines += ["", "[오류 상세]"]
+    errors = []
     for outcome in sorted(outcomes, key=lambda item: item.index):
         # CASE: 오류가 난 파일만 기록
         if outcome.error_detail:
-            lines += [f"[{outcome.index}] {outcome.file_name}", outcome.error_detail, ""]
-    path.write_text("\n".join(lines) if lines else "오류 없음\n", encoding="utf-8")
+            errors += [f"[{outcome.index}] {outcome.file_name}", outcome.error_detail, ""]
+    lines += errors if errors else ["오류 없음"]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def default_worker_count() -> int:
@@ -277,14 +287,17 @@ def run_batch(
     workers: int | None = None,
     progress=None,
     cancel_event: threading.Event | None = None,
+    settings_messages: list | None = None,
 ) -> BatchSummary:
     """폴더 안의 이미지를 모두 처리한다.
 
     progress(처리한 수, 전체 수, FileOutcome): 한 장 끝날 때마다 호출
     cancel_event: 설정되면 남은 파일 처리를 멈춘다
+    settings_messages: settings.txt를 읽으며 나온 안내 문장 (처리기록.txt에 남긴다)
     """
     settings = settings or Settings()
-    workers = workers or default_worker_count()
+    # 동시 처리 수: 직접 준 값 → 설정값(0이 아니면) → 자동
+    workers = workers or settings.worker_count or default_worker_count()
     images = list_images(folder)
     # CASE: 처리할 이미지가 없음 → 결과 폴더를 만들지 않고 알림
     if not images:
@@ -339,7 +352,7 @@ def run_batch(
     missing = find_missing_numbers(outcomes)
     counts = {status: sum(outcome.status == status for outcome in outcomes) for status in STATUS_ORDER}
     write_csv(result_dir / "처리결과.csv", outcomes)
-    write_log(result_dir / "처리기록.txt", outcomes)
+    write_log(result_dir / "처리기록.txt", outcomes, settings_messages)
     outcomes.sort(key=lambda item: item.index)
     return BatchSummary(
         result_dir=result_dir,
@@ -348,4 +361,5 @@ def run_batch(
         duplicates=duplicates,
         missing_numbers=missing,
         cancelled=cancelled,
+        settings_messages=list(settings_messages or []),
     )

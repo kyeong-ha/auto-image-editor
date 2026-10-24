@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (
 
 from . import __version__
 from .batch_runner import BatchSummary, FileOutcome, run_batch
-from .settings import STATUS_DONE, STATUS_ERROR, STATUS_REVIEW, Settings
+from .settings import STATUS_DONE, STATUS_ERROR, STATUS_REVIEW, load_settings
 
 STATUS_COLORS = {
     STATUS_DONE: QColor(220, 245, 220),
@@ -71,7 +71,11 @@ class BatchWorker(QThread):
     def run(self) -> None:
         """일괄 처리를 실행하고 결과를 신호로 알린다."""
         try:
-            summary = run_batch(self.folder, Settings(), progress=self._report, cancel_event=self.cancel_event)
+            # 시작할 때마다 settings.txt를 다시 읽어, 프로그램을 다시 켜지 않아도 바꾼 설정이 적용되게 한다
+            settings, settings_messages = load_settings()
+            summary = run_batch(
+                self.folder, settings, progress=self._report, cancel_event=self.cancel_event, settings_messages=settings_messages
+            )
             self.finished_batch.emit(summary)
         except Exception as error:  # 폴더를 읽을 수 없거나 이미지가 없음 등
             self.failed.emit(str(error))
@@ -327,6 +331,11 @@ class MainWindow(QMainWindow):
             shown = ", ".join(summary.missing_numbers[:50])
             more = " …" if len(summary.missing_numbers) > 50 else ""
             lines.append(f"중간에 빠진 넘버링 ({len(summary.missing_numbers)}개): {shown}{more}")
+            lines.append("")
+        # CASE: settings.txt로 바꾼 설정이나 잘못 적힌 줄이 있음
+        if summary.settings_messages:
+            lines.append("settings.txt 적용 내용:")
+            lines += [f"  {message}" for message in summary.settings_messages]
             lines.append("")
         lines.append(f"결과 폴더: {summary.result_dir}")
 
