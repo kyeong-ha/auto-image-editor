@@ -115,6 +115,8 @@ def estimate_background(work_bgr: np.ndarray, work_lab: np.ndarray, px_per_mm: f
     samples = border_lab[::step].astype(np.float32)
 
     criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.5)
+    # k-평균은 OpenCV 공용 난수를 쓰므로, 같은 파일은 처리 순서와 상관없이 항상 같은 결과가 나오도록 고정한다
+    cv2.setRNGSeed(12345)
     _, labels, centers = cv2.kmeans(samples, 3, None, criteria, 3, cv2.KMEANS_PP_CENTERS)
     labels = labels.ravel()
     shares = np.bincount(labels, minlength=3) / len(labels)
