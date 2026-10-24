@@ -60,6 +60,7 @@ class PaperDetection:
     overlap_suspected: bool = False
     overlap_detail: str = ""
     border_touch_ratio: float = 0.0  # 문서 외곽선 중 이미지 끝에 닿은 비율
+    shape_reliable: bool = True  # 네 변으로 만든 종이 모양이 정상인지
     shadow_band_masks: dict = field(default_factory=dict)  # 변 이름 → 그림자 띠 마스크
 
 
@@ -104,6 +105,7 @@ def estimate_background(work_bgr: np.ndarray, work_lab: np.ndarray, px_per_mm: f
     # 여백 묶음 고르기: 충분히 큰 묶음 중 가운데 색과 가장 다른 쪽을 기준으로,
     # 그와 비슷하게 먼 묶음들 가운데 가장 큰 묶음
     candidates = [index for index in range(3) if shares[index] >= 0.08]
+    # CASE: 충분히 큰 묶음이 없음 → 모든 묶음을 후보로
     if not candidates:
         candidates = list(range(3))
     farthest = max(distances[index] for index in candidates)
@@ -115,9 +117,11 @@ def estimate_background(work_bgr: np.ndarray, work_lab: np.ndarray, px_per_mm: f
     tolerance = max(4.0, 0.4 * separation)
     inlier_mask = np.linalg.norm(border_lab - chosen_center, axis=1) < tolerance
     inliers = border_lab[inlier_mask]
+    # CASE: 여백 색 픽셀이 너무 적음 → 묶음 전체를 쓴다
     if len(inliers) < 50:
         inliers = samples[labels == chosen]
         inlier_bgr = border_bgr[::step][labels == chosen]
+    # CASE: 충분함 → 여백 색에 가까운 픽셀만 쓴다
     else:
         inlier_bgr = border_bgr[inlier_mask]
 
@@ -141,6 +145,7 @@ def fill_holes(mask: np.ndarray) -> np.ndarray:
     border_labels = set(np.unique(np.concatenate([labels[0], labels[-1], labels[:, 0], labels[:, -1]])))
     filled = mask.copy()
     for label in range(1, count):
+        # CASE: 이미지 끝과 이어지지 않은 빈 곳 = 구멍 → 메운다
         if label not in border_labels:
             filled[labels == label] = 255
     return filled
@@ -157,6 +162,7 @@ def segment_paper(work_lab: np.ndarray, background: BackgroundModel, px_per_mm: 
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_size, close_size)))
 
     count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    # CASE: 여백과 다른 영역이 전혀 없음
     if count <= 1:
         raise ValueError("문서 영역을 찾지 못했습니다")
     largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
@@ -191,6 +197,7 @@ def dominant_angle(tangent_angle: np.ndarray) -> float:
     smooth = np.convolve(padded, kernel, mode="valid")
     peak = (bins[int(np.argmax(smooth))] + 0.125)
     near = np.abs(np.array([wrap_angle_90(value - peak) for value in folded])) < 2.0
+    # CASE: 가장 많은 방향 근처의 점이 없음 → 막대 중심값 사용
     if near.sum() == 0:
         return float(peak)
     offsets = np.array([wrap_angle_90(value - peak) for value in folded[near]])
@@ -275,6 +282,7 @@ def first_run(flags: np.ndarray, start: int, run_length: int) -> int:
     count = 0
     for index in range(start, len(flags)):
         count = count + 1 if flags[index] else 0
+        # CASE: 필요한 만큼 이어짐 → 시작 위치를 돌려준다
         if count >= run_length:
             return index - run_length + 1
     return -1
@@ -329,6 +337,7 @@ def refine_side(
         if not background_like[index, 0]:
             continue
         outer = first_run(~background_like[index], 0, 2)
+        # CASE: 여백 색이 끝나는 곳이 없음 → 쓰지 않음
         if outer < 0:
             continue
         inner = first_run(paper_like[index], outer, paper_run)
@@ -345,6 +354,7 @@ def refine_side(
         zone_darkest = lightness[outer:inner + 1].min()
         darkness.append(min(background_lightness, paper_lightness) - zone_darkest)
 
+    # CASE: 쓸 만한 위치가 너무 적음 → 처음 직선 유지
     if len(inner_points) < sample_count * 0.25:
         return side_line
 
@@ -354,9 +364,11 @@ def refine_side(
     darkness = np.array(darkness)
     is_horizontal = side_line.side in ("top", "bottom")
     fitted = fit_line_ransac(inner_points, is_horizontal, tolerance=1.0, rng=rng)
+    # CASE: 직선을 맞추지 못함 → 처음 직선 유지
     if fitted is None:
         return side_line
     slope, intercept, inliers = fitted
+    # CASE: 직선에 맞는 위치가 절반 미만 → 처음 직선 유지
     if inliers.mean() < 0.5:
         return side_line
 
@@ -369,10 +381,12 @@ def refine_side(
     # (단순히 흐려진 경계는 여백과 종이의 중간 밝기라서 양쪽보다 어둡지 않다)
     wide_ratio = float((widths >= shadow_min_width_mm * 0.6).mean())
     dark_ratio = float((darkness >= 4.0).mean())
+    # CASE: 그림자로 판정
     if np.median(widths) >= shadow_min_width_mm and wide_ratio >= 0.6 and dark_ratio >= 0.6:
         side_line.has_shadow = True
         side_line.shadow_width_mm = float(np.percentile(widths, 95))
         outer_fit = fit_line_ransac(outer_points, is_horizontal, tolerance=2.0, rng=rng)
+        # CASE: 그림자 바깥 경계 직선도 찾음
         if outer_fit is not None:
             outer_slope, outer_intercept, outer_inliers = outer_fit
             side_line.shadow_outer_line = line_from_fit(outer_slope, outer_intercept, outer_points[outer_inliers], is_horizontal)
@@ -404,10 +418,13 @@ def extreme_line(component: np.ndarray, side: str, coarse_angle: float) -> Line:
     # CASE: 변에 따라 가장 바깥 좌표와 방향을 정한다
     if side == "top":
         local_point, local_direction = np.array([0.0, local[:, 1].min()]), np.array([1.0, 0.0])
+    # 아래 변
     elif side == "bottom":
         local_point, local_direction = np.array([0.0, local[:, 1].max() + 1]), np.array([1.0, 0.0])
+    # 왼쪽 변
     elif side == "left":
         local_point, local_direction = np.array([local[:, 0].min(), 0.0]), np.array([0.0, 1.0])
+    # 오른쪽 변
     else:
         local_point, local_direction = np.array([local[:, 0].max() + 1, 0.0]), np.array([0.0, 1.0])
     return Line(point=local_point @ rotate_back.T + center, direction=local_direction @ rotate_back.T)
@@ -421,6 +438,7 @@ def build_quad(lines: dict) -> np.ndarray | None:
         lines["bottom"].intersect(lines["right"]),
         lines["bottom"].intersect(lines["left"]),
     ]
+    # CASE: 이웃한 두 변이 평행해 교점이 없음
     if any(corner is None for corner in corners):
         return None
     return np.array(corners)
@@ -444,6 +462,7 @@ def remove_false_tears(missing: np.ndarray, distance_map: np.ndarray, px_per_mm:
     kept = np.zeros_like(missing)
     min_area_px = 10.0 * px_per_mm * px_per_mm
     for label in range(1, count):
+        # CASE: 작은 영역 → 무시
         if stats[label, cv2.CC_STAT_AREA] < min_area_px:
             continue
         region = labels == label
@@ -477,6 +496,7 @@ def detect_overlap(
             margin_mm = side_line.shadow_width_mm + 1.5
         expanded[side] = line.offset(-margin_mm * px_per_mm, toward=center)
     quad = build_quad(expanded)
+    # CASE: 넓힌 종이 모양을 만들 수 없음 → 판단하지 않음
     if quad is None:
         return False, ""
     residual = cv2.bitwise_and(component, cv2.bitwise_not(polygon_to_mask(quad, component.shape)))
@@ -486,6 +506,7 @@ def detect_overlap(
     count, labels, stats, _ = cv2.connectedComponentsWithStats(residual, connectivity=8)
     min_area_px = 150.0 * px_per_mm * px_per_mm
     for label in range(1, count):
+        # CASE: 작은 영역 → 무시
         if stats[label, cv2.CC_STAT_AREA] < min_area_px:
             continue
         blob = labels == label
@@ -507,6 +528,74 @@ def detect_overlap(
     return False, ""
 
 
+def detect_side_continuation(component: np.ndarray, sides: dict, px_per_mm: float) -> tuple:
+    """곧은 변이 끝난 뒤에도 덩어리가 그 방향으로 계속 이어지는지 확인한다.
+
+    색이 비슷한 종이가 붙어 한 덩어리가 되면, 주 문서의 변은 모서리에서 끝나는데
+    덩어리는 두 번째 종이만큼 더 이어지고, 그쪽 이웃 변은 찾지 못한다.
+    (이미지 끝에 걸려 잘린 정상 문서는 곧은 변이 이미지 끝까지 이어지므로 해당하지 않는다)
+    """
+    contours, _ = cv2.findContours(component, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    points = max(contours, key=cv2.contourArea).reshape(-1, 2).astype(np.float64)
+    neighbors = {"top": ("left", "right"), "bottom": ("left", "right"), "left": ("top", "bottom"), "right": ("top", "bottom")}
+    min_gap_mm = 15.0
+    for side, side_line in sides.items():
+        # CASE: 기울기 기준으로 쓸 수 없는 변은 판단에 쓰지 않음
+        if not side_line.valid:
+            continue
+        direction = side_line.line.direction.copy()
+        # 위/아래 변은 오른쪽, 왼쪽/오른쪽 변은 아래쪽을 향하게 맞춘다 (시작 = 왼쪽·위쪽 끝)
+        horizontal = side in ("top", "bottom")
+        if (horizontal and direction[0] < 0) or (not horizontal and direction[1] < 0):
+            direction = -direction
+        along = (points - side_line.line.point) @ direction
+        across = np.abs(side_line.line.signed_distance(points))
+        near = across <= (1.5 + side_line.shadow_width_mm) * px_per_mm
+        # CASE: 변 위의 외곽선 점이 너무 적음
+        if near.sum() < 20:
+            continue
+        start_gap = (np.percentile(along[near], 1) - along.min()) / px_per_mm
+        end_gap = (along.max() - np.percentile(along[near], 99)) / px_per_mm
+        start_neighbor, end_neighbor = neighbors[side]
+        for gap, neighbor in ((start_gap, start_neighbor), (end_gap, end_neighbor)):
+            neighbor_line = sides.get(neighbor)
+            neighbor_found = neighbor_line is not None and neighbor_line.valid
+            # CASE: 이웃 변을 못 찾았는데 덩어리가 변 끝보다 한참 더 이어짐 → 다른 종이가 붙어 있음
+            if not neighbor_found and gap >= min_gap_mm:
+                return True, f"문서 변이 끝난 뒤에도 다른 종이가 이어짐 (약 {gap:.0f}mm)"
+    return False, ""
+
+
+def is_reasonable_quad(quad: np.ndarray | None, component: np.ndarray, px_per_mm: float) -> bool:
+    """네 변으로 만든 종이 모양이 말이 되는지 확인한다.
+
+    변을 잘못 찾으면 마주 보는 두 변이 거의 겹쳐 아주 가는 모양이 되거나, 덩어리보다 훨씬 작아진다.
+    """
+    # CASE: 이웃한 변이 평행해 꼭짓점을 못 구함
+    if quad is None:
+        return False
+    quad_area = abs(cv2.contourArea(quad.astype(np.float32)))
+    component_area = float((component > 0).sum())
+    top_left, top_right, bottom_right, bottom_left = quad
+    width_mm = min(np.linalg.norm(top_right - top_left), np.linalg.norm(bottom_right - bottom_left)) / px_per_mm
+    height_mm = min(np.linalg.norm(bottom_left - top_left), np.linalg.norm(bottom_right - top_right)) / px_per_mm
+    return quad_area >= 0.5 * component_area and width_mm >= 40.0 and height_mm >= 40.0
+
+
+def min_area_quad(component: np.ndarray) -> np.ndarray:
+    """덩어리를 감싸는 최소 넓이 사각형의 꼭짓점 (위왼쪽, 위오른쪽, 아래오른쪽, 아래왼쪽)."""
+    points = np.argwhere(component > 0)[:, ::-1].astype(np.float32)
+    corners = cv2.boxPoints(cv2.minAreaRect(points)).astype(np.float64)
+    sums = corners.sum(axis=1)
+    differences = corners[:, 0] - corners[:, 1]
+    return np.array([
+        corners[np.argmin(sums)],
+        corners[np.argmax(differences)],
+        corners[np.argmax(sums)],
+        corners[np.argmin(differences)],
+    ])
+
+
 def detect_separate_paper(other_blobs: np.ndarray, px_per_mm: float) -> tuple:
     """문서와 떨어져 보이는 큰 덩어리가 있으면 겹친 다른 종이로 의심한다.
 
@@ -517,6 +606,7 @@ def detect_separate_paper(other_blobs: np.ndarray, px_per_mm: float) -> tuple:
     count, labels, stats, _ = cv2.connectedComponentsWithStats(other_blobs, connectivity=8)
     min_area_px = 600.0 * px_per_mm * px_per_mm
     for label in range(1, count):
+        # CASE: 작은 영역 → 무시
         if stats[label, cv2.CC_STAT_AREA] < min_area_px:
             continue
         points = np.argwhere(labels == label)[:, ::-1].astype(np.float32)
@@ -531,6 +621,51 @@ def detect_separate_paper(other_blobs: np.ndarray, px_per_mm: float) -> tuple:
     return False, ""
 
 
+def detect_foreign_edges(component: np.ndarray, sides: dict, px_per_mm: float) -> tuple:
+    """문서 외곽선에서 네 변 어디에도 맞지 않는 긴 직선 테두리를 찾는다.
+
+    색이 비슷한 두 장이 붙어 한 덩어리로 잡히면 두 번째 종이의 가장자리가
+    문서의 네 변과 다른 위치·각도의 긴 직선으로 나타난다.
+    정상 문서의 긴 직선 테두리는 모두 네 변(그림자가 있으면 그림자 바깥선 포함) 위에 있다.
+    """
+    contours, _ = cv2.findContours(component, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    contour = max(contours, key=cv2.contourArea)
+    vertices = cv2.approxPolyDP(contour, 1.0 * px_per_mm, True).reshape(-1, 2).astype(np.float64)
+    height, width = component.shape
+    min_length = 90.0 * px_per_mm
+
+    reference_lines = []
+    for side_line in sides.values():
+        reference_lines.append((side_line.line, side_line.shadow_width_mm))
+        if side_line.shadow_outer_line is not None:
+            reference_lines.append((side_line.shadow_outer_line, 0.0))
+
+    for index in range(len(vertices)):
+        start = vertices[index]
+        end = vertices[(index + 1) % len(vertices)]
+        length = float(np.linalg.norm(end - start))
+        # CASE: 짧은 선분 (찢어진 가장자리, 포스트잇 등) → 판단하지 않음
+        if length < min_length:
+            continue
+        middle = (start + end) / 2
+        # CASE: 이미지 끝을 따라가는 선분 → 문서 테두리가 아님
+        if min(middle[0], middle[1], width - 1 - middle[0], height - 1 - middle[1]) < 3:
+            continue
+        direction = (end - start) / length
+        matched = False
+        for line, extra_mm in reference_lines:
+            angle_difference = np.degrees(np.arccos(min(1.0, abs(float(np.dot(direction, line.direction))))))
+            distance = abs(float(line.signed_distance(middle[None, :])[0]))
+            # CASE: 변 직선과 각도·위치가 같음 → 정상 테두리
+            if angle_difference <= 1.0 and distance <= (2.5 + extra_mm) * px_per_mm:
+                matched = True
+                break
+        # CASE: 어느 변과도 맞지 않는 긴 직선 → 다른 종이의 가장자리로 의심
+        if not matched:
+            return True, f"문서 변과 다른 긴 직선 테두리 (길이 {length / px_per_mm:.0f}mm)"
+    return False, ""
+
+
 def detect_paper(work_bgr: np.ndarray, px_per_mm: float, shadow_min_width_mm: float) -> PaperDetection:
     """작업 이미지에서 종이를 찾는다."""
     rng = np.random.default_rng(12345)
@@ -541,6 +676,7 @@ def detect_paper(work_bgr: np.ndarray, px_per_mm: float, shadow_min_width_mm: fl
 
     erode_size = max(3, int(round(5 * px_per_mm)) | 1)
     inner = cv2.erode(component, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_size, erode_size)))
+    # CASE: 문서가 너무 작아 안쪽이 남지 않음 → 덩어리 전체로 종이 색을 잰다
     if inner.sum() == 0:
         inner = component
     paper_lab = np.median(work_lab[inner > 0], axis=0)
@@ -561,8 +697,10 @@ def detect_paper(work_bgr: np.ndarray, px_per_mm: float, shadow_min_width_mm: fl
         else:
             lines[side] = extreme_line(component, side, coarse_angle)
     quad = build_quad(lines)
-    if quad is None:
-        raise ValueError("문서의 네 변을 찾지 못했습니다")
+    shape_reliable = is_reasonable_quad(quad, component, px_per_mm)
+    # CASE: 네 변으로 만든 모양이 비정상 (변을 잘못 찾음) → 덩어리를 감싸는 최소 사각형으로 대신하고 검수 대상으로 표시
+    if not shape_reliable:
+        quad = min_area_quad(component)
     quad_mask = polygon_to_mask(quad, component.shape)
     missing = remove_false_tears(cv2.bitwise_and(quad_mask, cv2.bitwise_not(component)), background_distance_map, px_per_mm)
     paper_mask = cv2.bitwise_and(quad_mask, cv2.bitwise_not(missing))
@@ -570,11 +708,13 @@ def detect_paper(work_bgr: np.ndarray, px_per_mm: float, shadow_min_width_mm: fl
     # 그림자 띠 마스크 (그림자 아래 글자를 찾을 때 쓴다)
     shadow_band_masks = {}
     for side, side_line in sides.items():
+        # CASE: 그림자가 있는 변만
         if side_line.has_shadow:
             outer = side_line.line.offset(-(side_line.shadow_width_mm + 0.5) * px_per_mm, toward=paper_center)
             band_lines = dict(lines)
             band_lines[side] = outer
             band_quad = build_quad(band_lines)
+            # CASE: 그림자 띠 모양을 만들 수 있을 때만
             if band_quad is not None:
                 band = polygon_to_mask(band_quad, component.shape)
                 band = cv2.bitwise_and(band, cv2.bitwise_not(polygon_to_mask(quad, component.shape)))
@@ -582,6 +722,13 @@ def detect_paper(work_bgr: np.ndarray, px_per_mm: float, shadow_min_width_mm: fl
                 shadow_band_masks[side] = cv2.morphologyEx(band, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
 
     overlap, overlap_detail = detect_overlap(component, sides, lines, work_lab, background, paper_lab, px_per_mm)
+    # CASE: 바깥으로 튀어나온 영역이 없으면, 색이 비슷해 한 덩어리로 붙은 종이의 가장자리를 확인
+    if not overlap:
+        overlap, overlap_detail = detect_foreign_edges(component, sides, px_per_mm)
+    # CASE: 그래도 없으면, 곧은 변이 끝난 뒤에도 덩어리가 이어지는지 확인
+    if not overlap:
+        overlap, overlap_detail = detect_side_continuation(component, sides, px_per_mm)
+    # CASE: 그래도 없으면 떨어져 보이는 종이 조각도 확인
     if not overlap:
         overlap, overlap_detail = detect_separate_paper(other_blobs, px_per_mm)
     return PaperDetection(
@@ -596,4 +743,5 @@ def detect_paper(work_bgr: np.ndarray, px_per_mm: float, shadow_min_width_mm: fl
         overlap_detail=overlap_detail,
         border_touch_ratio=border_ratio,
         shadow_band_masks=shadow_band_masks,
+        shape_reliable=shape_reliable,
     )

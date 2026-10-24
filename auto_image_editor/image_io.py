@@ -39,10 +39,13 @@ def read_source_info(path: Path) -> SourceInfo:
         image_format = image.format or ""
         dpi = image.info.get("dpi")
         save_options = {}
+        # CASE: 색 프로필이 있으면 그대로 저장
         if image.info.get("icc_profile"):
             save_options["icc_profile"] = image.info["icc_profile"]
+        # CASE: EXIF 정보가 있으면 그대로 저장
         if image.info.get("exif"):
             save_options["exif"] = image.info["exif"]
+        # CASE: DPI 정보가 있으면 그대로 저장
         if dpi:
             save_options["dpi"] = tuple(float(v) for v in dpi)
 
@@ -50,13 +53,16 @@ def read_source_info(path: Path) -> SourceInfo:
         if image_format == "JPEG":
             save_options["qtables"] = image.quantization
             sampling = JpegImagePlugin.get_sampling(image)
+            # CASE: 색 샘플링 방식을 알 수 있을 때만 지정
             if sampling != -1:
                 save_options["subsampling"] = sampling
+            # CASE: 원본이 점진적(progressive) JPG
             if image.info.get("progressive") or image.info.get("progression"):
                 save_options["progressive"] = True
         # CASE 2: TIFF → 원본 압축 방식 유지
         elif image_format == "TIFF":
             compression = image.info.get("compression")
+            # CASE: 압축된 TIFF
             if compression and compression != "raw":
                 save_options["compression"] = compression
         return SourceInfo(image_format=image_format, mode=image.mode, dpi=dpi, save_options=save_options)
@@ -79,6 +85,7 @@ def read_image(path: Path, default_dpi: float) -> LoadedImage:
     """이미지 파일을 읽는다. 한글 경로도 지원한다."""
     data = np.fromfile(str(path), dtype=np.uint8)
     bgr = cv2.imdecode(data, cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
+    # CASE: 이미지로 읽을 수 없는 파일
     if bgr is None:
         raise ValueError("이미지를 열 수 없습니다 (파일이 손상되었거나 이미지 파일이 아님)")
     source = read_source_info(path)
@@ -99,6 +106,7 @@ def save_image(path: Path, bgr: np.ndarray, source: SourceInfo) -> None:
 def save_jpeg_preview(path: Path, bgr: np.ndarray, quality: int = 90) -> None:
     """확인용 이미지처럼 품질 유지가 필요 없는 이미지를 JPG로 저장한다."""
     ok, encoded = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    # CASE: 변환 실패
     if not ok:
         raise ValueError("확인용 이미지를 만들 수 없습니다")
     encoded.tofile(str(path))

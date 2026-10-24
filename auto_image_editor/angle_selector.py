@@ -50,6 +50,7 @@ def choose_angle_from_sides(sides: dict, settings: Settings) -> AngleDecision | 
 
     # 1순위: 경계선(그림자)
     shadow_sides = [side_line for side_line in valid.values() if side_line.has_shadow]
+    # CASE: 그림자가 있는 곧은 변이 있음 → 가장 긴 그림자 변을 기준으로
     if shadow_sides:
         best = max(shadow_sides, key=lambda side_line: side_line.span_mm)
         return AngleDecision(best.angle_deg, BASIS_SHADOW, f"{SIDE_NAMES_KO[best.side]} 변 경계선", True)
@@ -57,10 +58,13 @@ def choose_angle_from_sides(sides: dict, settings: Settings) -> AngleDecision | 
     # 2순위: 평행한 두 변 (둘 다 해당하면 더 평행한 쌍)
     pair_candidates = []
     for first, second in (("top", "bottom"), ("left", "right")):
+        # CASE: 두 변 모두 기준으로 쓸 수 있을 때만 비교
         if first in valid and second in valid:
             difference = abs(valid[first].angle_deg - valid[second].angle_deg)
+            # CASE: 각도 차이가 허용값 이하 → 기준 후보
             if difference <= tolerance:
                 pair_candidates.append((difference, first, second))
+    # CASE: 평행한 쌍이 있음 → 가장 평행한 쌍 사용
     if pair_candidates:
         difference, first, second = min(pair_candidates)
         angle = weighted_angle([valid[first], valid[second]])
@@ -72,10 +76,13 @@ def choose_angle_from_sides(sides: dict, settings: Settings) -> AngleDecision | 
         adjacent_candidates = []
         for first in ("top", "bottom"):
             for second in ("left", "right"):
+                # CASE: 두 변 모두 기준으로 쓸 수 있을 때만 비교
                 if first in valid and second in valid:
                     difference = abs(valid[first].angle_deg - valid[second].angle_deg)
+                    # CASE: 각도 차이가 허용값 이하 → 기준 후보
                     if difference <= tolerance:
                         adjacent_candidates.append((difference, first, second))
+        # CASE: 수직인 이웃 변 쌍이 있음 → 가장 직각에 가까운 쌍 사용
         if adjacent_candidates:
             difference, first, second = min(adjacent_candidates)
             angle = weighted_angle([valid[first], valid[second]])

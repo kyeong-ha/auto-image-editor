@@ -51,6 +51,7 @@ TABLE_COLUMNS = ["순번", "파일명", "결과", "넘버링", "보정 각도", 
 
 def open_path(path: str) -> None:
     """파일이나 폴더를 Windows 기본 프로그램으로 연다."""
+    # CASE: 경로가 있을 때만 연다
     if path:
         QDesktopServices.openUrl(QUrl.fromLocalFile(path))
 
@@ -116,6 +117,7 @@ class OutcomeTable(QTableWidget):
             # CASE 3: 결과 분류별 보기
             else:
                 visible = outcome.status == filter_name
+            # CASE: 필터에 맞는 결과만 표에 넣는다
             if visible:
                 row = self.rowCount()
                 self.insertRow(row)
@@ -131,6 +133,7 @@ class OutcomeTable(QTableWidget):
         for column, value in enumerate(values):
             item = QTableWidgetItem(value)
             item.setData(Qt.UserRole, outcome)
+            # CASE: 분류별 배경색이 있으면 칠한다
             if color is not None:
                 item.setBackground(QBrush(color))
             self.setItem(row, column, item)
@@ -138,6 +141,7 @@ class OutcomeTable(QTableWidget):
     def _open_row(self, row: int, _column: int) -> None:
         """두 번 누른 행의 확인용 이미지(없으면 결과 이미지)를 연다."""
         item = self.item(row, 0)
+        # CASE: 빈 줄
         if item is None:
             return
         outcome = item.data(Qt.UserRole)
@@ -229,6 +233,7 @@ class MainWindow(QMainWindow):
     def choose_folder(self) -> None:
         """처리할 폴더를 고른다."""
         folder = QFileDialog.getExistingDirectory(self, "스캔 이미지 폴더 선택")
+        # CASE: 폴더를 골랐음 (취소하면 빈 문자열)
         if folder:
             self.folder_edit.setText(folder)
             self.start_button.setEnabled(True)
@@ -236,6 +241,7 @@ class MainWindow(QMainWindow):
     def start(self) -> None:
         """일괄 처리를 시작한다."""
         folder = Path(self.folder_edit.text())
+        # CASE: 폴더가 사라졌거나 잘못된 경로
         if not folder.is_dir():
             QMessageBox.warning(self, "폴더 오류", "폴더를 찾을 수 없습니다.")
             return
@@ -253,6 +259,7 @@ class MainWindow(QMainWindow):
 
     def cancel(self) -> None:
         """남은 파일 처리를 멈춘다 (처리 중인 파일은 끝까지 마친다)."""
+        # CASE: 처리 중일 때만 취소
         if self.worker is not None:
             self.worker.cancel_event.set()
             self.cancel_button.setEnabled(False)
@@ -289,6 +296,7 @@ class MainWindow(QMainWindow):
             f"처리 {state}: 완료 {counts[STATUS_DONE]}장, 검수필요 {counts[STATUS_REVIEW]}장, 오류 {counts[STATUS_ERROR]}장 — 결과 폴더: {summary.result_dir}"
         )
         self.show_summary(summary)
+        # CASE: 넘버링 미인식 파일이 있음 → 별도 안내창
         if summary.unrecognized:
             FileListDialog(
                 self,
@@ -308,11 +316,13 @@ class MainWindow(QMainWindow):
             f"넘버링 미인식: {len(summary.unrecognized)}장",
             "",
         ]
+        # CASE: 같은 넘버링이 있음
         if summary.duplicates:
             lines.append("같은 넘버링이 여러 파일에서 나왔습니다 (표에는 두 번째부터 (2), (3)으로 표시):")
             for number, names in summary.duplicates.items():
                 lines.append(f"  {number}: {', '.join(names)}")
             lines.append("")
+        # CASE: 빠진 번호가 있음
         if summary.missing_numbers:
             shown = ", ".join(summary.missing_numbers[:50])
             more = " …" if len(summary.missing_numbers) > 50 else ""
@@ -342,13 +352,16 @@ class MainWindow(QMainWindow):
 
     def open_result_folder(self) -> None:
         """결과 폴더를 탐색기로 연다."""
+        # CASE: 처리를 마친 뒤에만 결과 폴더가 있음
         if self.summary is not None:
             open_path(str(self.summary.result_dir))
 
     def closeEvent(self, event) -> None:
         """처리 중에 창을 닫으면 먼저 확인한다."""
+        # CASE: 처리 중에 닫으려 함 → 확인
         if self.worker is not None and self.worker.isRunning():
             answer = QMessageBox.question(self, "처리 중", "처리 중입니다. 취소하고 닫을까요?")
+            # CASE: [아니요] → 닫지 않음
             if answer != QMessageBox.Yes:
                 event.ignore()
                 return

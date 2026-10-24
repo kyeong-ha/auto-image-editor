@@ -52,10 +52,19 @@ def test_synthetic_scan(name, tmp_path, reader):
 
 
 def test_overlapping_documents_go_to_review(tmp_path, reader):
-    """2장이 겹쳐 스캔되면 검수 대상이다."""
-    options = SampleOptions(angle_deg=2.0, overlap=True, paper_color_name="white", background_color_name="mid_gray")
-    image, truth = generate_sample(options, seed=2024)
+    """2장이 겹쳐 스캔되면 검수 대상이다.
+
+    글꼴(운영체제)에 따라 합성 이미지 배치가 달라지므로, 두 번째 종이가 충분히 보이는 이미지를 골라 검사한다.
+    """
+    seed = 2024
+    while True:
+        options = SampleOptions(angle_deg=2.0, overlap=True, paper_color_name="white", background_color_name="mid_gray")
+        image, truth = generate_sample(options, seed=seed)
+        # CASE: 두 번째 종이가 충분히 보이는 이미지를 찾으면 검사
+        if truth["overlap_visible_mm2"] >= 3000:
+            break
+        seed += 1
     path = tmp_path / "겹침.jpg"
     save_sample(image, truth, path, 92)
     result = process_loaded(read_image(path, 300), Settings(), reader, path)
-    assert result.status == STATUS_REVIEW
+    assert result.status == STATUS_REVIEW, (seed, result.reasons)

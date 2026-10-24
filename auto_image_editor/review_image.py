@@ -33,6 +33,7 @@ COLOR_CROP = (0, 220, 255)
 def load_font(size: int) -> ImageFont.ImageFont:
     """한글을 쓸 수 있는 글꼴을 찾아 연다 (Windows는 맑은 고딕). 없으면 기본 글꼴."""
     for candidate in FONT_CANDIDATES:
+        # CASE: 글꼴 파일이 있으면 사용
         if candidate.exists():
             return ImageFont.truetype(str(candidate), size)
     return ImageFont.load_default()
@@ -40,6 +41,7 @@ def load_font(size: int) -> ImageFont.ImageFont:
 
 def draw_polygon(image: np.ndarray, polygon, scale: float, color: tuple, thickness: int) -> None:
     """원본 좌표의 다각형을 축소 이미지 위에 그린다."""
+    # CASE: 그릴 도형이 없음
     if polygon is None or len(polygon) == 0:
         return
     points = np.round(np.asarray(polygon, dtype=np.float64) * scale).astype(np.int32)

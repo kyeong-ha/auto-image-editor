@@ -95,11 +95,13 @@ def create_result_dir(folder: Path) -> Path:
 
 def unique_path(path: Path) -> Path:
     """같은 이름의 파일이 이미 있으면 '이름 (2).확장자'처럼 번호를 붙인다."""
+    # CASE: 같은 이름의 파일이 없음 → 그대로 사용
     if not path.exists():
         return path
     number = 2
     while True:
         candidate = path.with_name(f"{path.stem} ({number}){path.suffix}")
+        # CASE: 이 번호를 붙인 이름이 비어 있음 → 사용
         if not candidate.exists():
             return candidate
         number += 1
@@ -110,8 +112,10 @@ def review_lines(result: ProcessResult) -> list:
     lines = []
     for reason in result.reasons:
         lines.append(f"· {reason}")
+    # CASE: 넘버링을 읽었을 때만 적는다
     if result.numbering:
         lines.append(f"넘버링: {result.numbering} (확신도 {result.numbering_score:.2f})")
+    # CASE: 기울기를 보정했을 때만 적는다 (오류 파일은 없음)
     if result.correction_deg is not None:
         lines.append(f"보정 각도: {result.correction_deg:+.2f}° (기준: {result.angle_basis} - {result.angle_detail})")
     for note in result.notes:
@@ -145,11 +149,13 @@ def save_outcome(result: ProcessResult, original_bgr, source_info, result_dir: P
 
         # CASE 2: 검수필요·오류 → 확인용 이미지(또는 오류 내용 글)도 남긴다
         if result.status != STATUS_DONE:
+            # CASE 2-1: 원본을 읽었음 → 검출 결과를 그린 확인용 이미지
             if original_bgr is not None:
                 review = make_review_image(original_bgr, result.geometry, f"[{result.status}] {path.name}", review_lines(result), settings.review_image_size)
                 review_path = unique_path(folder / f"{path.stem}_확인용.jpg")
                 save_jpeg_preview(review_path, review)
                 outcome.review_image_path = str(review_path)
+            # CASE 2-2: 원본조차 읽지 못함 → 오류 내용을 글 파일로
             else:
                 text_path = unique_path(folder / f"{path.stem}_오류내용.txt")
                 text_path.write_text("\n".join([path.name] + result.reasons), encoding="utf-8")
@@ -181,6 +187,7 @@ def label_duplicates(outcomes: list) -> dict:
     seen = Counter()
     groups = defaultdict(list)
     for outcome in sorted(outcomes, key=lambda item: item.index):
+        # CASE: 넘버링 미인식 → 표시 없음
         if not outcome.numbering:
             outcome.numbering_label = ""
             continue
@@ -200,10 +207,12 @@ def find_missing_numbers(outcomes: list, limit: int = 200) -> list:
     """인식된 넘버링(하이픈 앞 번호) 사이에서 빠진 번호를 찾는다."""
     numbers = {}
     for outcome in outcomes:
+        # CASE: 넘버링 미인식 파일은 빼고 검사
         if not outcome.numbering:
             continue
         main = outcome.numbering.split("-")[0]
         numbers[int(main)] = len(main)
+    # CASE: 번호가 2개 미만 → 비교할 수 없음
     if len(numbers) < 2:
         return []
     width = Counter(numbers.values()).most_common(1)[0][0]
@@ -218,6 +227,7 @@ def find_missing_numbers(outcomes: list, limit: int = 200) -> list:
 
 def relative_location(file_path: str, base: Path) -> str:
     """결과표에 적을 저장 위치 (결과 폴더 기준 상대 경로)."""
+    # CASE: 저장된 파일이 없음
     if not file_path:
         return ""
     try:
@@ -250,6 +260,7 @@ def write_log(path: Path, outcomes: list) -> None:
     """오류 상세 내용을 기록한다 (결과 폴더 안에만 저장)."""
     lines = []
     for outcome in sorted(outcomes, key=lambda item: item.index):
+        # CASE: 오류가 난 파일만 기록
         if outcome.error_detail:
             lines += [f"[{outcome.index}] {outcome.file_name}", outcome.error_detail, ""]
     path.write_text("\n".join(lines) if lines else "오류 없음\n", encoding="utf-8")
@@ -275,6 +286,7 @@ def run_batch(
     settings = settings or Settings()
     workers = workers or default_worker_count()
     images = list_images(folder)
+    # CASE: 처리할 이미지가 없음 → 결과 폴더를 만들지 않고 알림
     if not images:
         raise ValueError("폴더에 이미지 파일(JPG, PNG, TIFF, BMP)이 없습니다")
     result_dir = create_result_dir(folder)
@@ -286,12 +298,14 @@ def run_batch(
     if workers == 1:
         reader = NumberingReader()
         for index, path in enumerate(images, start=1):
+            # CASE: 사용자가 취소함 → 남은 파일은 처리하지 않음
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
                 break
             result, original_bgr, source_info = process_file(path, settings, reader)
             outcome = save_outcome(result, original_bgr, source_info, result_dir, settings, index)
             outcomes.append(outcome)
+            # CASE: 진행률을 받을 곳이 있으면 알린다
             if progress:
                 progress(len(outcomes), total, outcome)
     # CASE 2: 여러 장을 동시에 처리
@@ -306,8 +320,10 @@ def run_batch(
                 outcome = future.result()
                 collected.add(future)
                 outcomes.append(outcome)
+                # CASE: 진행률을 받을 곳이 있으면 알린다
                 if progress:
                     progress(len(outcomes), total, outcome)
+                # CASE: 사용자가 취소함 → 남은 파일은 처리하지 않음
                 if cancel_event is not None and cancel_event.is_set():
                     cancelled = True
                     break
@@ -315,6 +331,7 @@ def run_batch(
             # 취소했으면 아직 시작하지 않은 파일은 건너뛰고, 처리 중이던 파일은 끝까지 기다린다
             executor.shutdown(wait=True, cancel_futures=True)
         for future in futures:
+            # CASE: 취소 직전에 처리를 마친 파일도 결과에 넣는다
             if future not in collected and future.done() and not future.cancelled():
                 outcomes.append(future.result())
 

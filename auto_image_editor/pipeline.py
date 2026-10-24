@@ -130,6 +130,7 @@ def shadow_segments(detection: PaperDetection, mapping: ScaleMapping) -> list:
     quad = detection.quad
     corner_pairs = {"top": (0, 1), "right": (1, 2), "bottom": (2, 3), "left": (3, 0)}
     for side, side_line in detection.sides.items():
+        # CASE: 그림자가 있는 변만 그린다
         if side_line.has_shadow:
             first, second = corner_pairs[side]
             segments.append(transform_points(mapping.work_to_full, quad[[first, second]]))
@@ -158,6 +159,17 @@ def decide_status(
     # CASE: 넘버링이 모서리가 아닌 곳에서만 발견됨 (본문 숫자를 잘못 읽었을 수 있음)
     elif numbering.region_name.startswith("문서 전체"):
         reasons.append(f"넘버링 위치가 일반적이지 않음 ({numbering.text})")
+    # CASE: 길고 곧은 변 중 기울기 기준과 각도가 크게 다른 변이 있음 → 겹친 종이의 테두리이거나 심한 사다리꼴
+    deviating = [
+        angle_selector.SIDE_NAMES_KO[side]
+        for side, side_line in detection.sides.items()
+        if side_line.valid and side_line.span_mm >= 100.0 and abs(side_line.angle_deg - decision.angle_deg) > settings.side_mismatch_deg
+    ]
+    if deviating and not detection.overlap_suspected:
+        reasons.append(f"문서 변 각도가 서로 크게 다름 ({', '.join(deviating)} 변) - 겹친 문서 또는 심한 사다리꼴 의심")
+    # CASE: 네 변으로 만든 문서 모양이 비정상
+    if not detection.shape_reliable:
+        reasons.append("문서 모양 인식 불확실 (변을 제대로 찾지 못함)")
     # CASE: 기울기 기준으로 쓸 만한 것이 없었음
     if not decision.reliable:
         reasons.append(f"기울기 기준 부족 ({decision.basis}: {decision.detail})")
@@ -190,6 +202,7 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     # 4. 기울기 기준 정하기
     decision = angle_selector.choose_angle_from_sides(detection.sides, settings)
     numbering = None
+    # CASE: 변으로 기울기를 정할 수 없음
     if decision is None:
         # 변으로 정할 수 없음 → 넘버링 글자줄 기준 (대략적인 기울기로 세운 뒤 넘버링을 찾는다)
         numbering = read_numbering(reader, full_bgr, mapping, detection.paper_mask, detection.coarse_angle_deg, work_px_per_mm, settings)
@@ -230,6 +243,7 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     result.angle_basis = decision.basis
     result.angle_detail = decision.detail
     result.output_bgr = output_bgr
+    # CASE: 넘버링을 읽었을 때만 결과에 적는다
     if numbering is not None:
         result.numbering = numbering.text
         result.numbering_score = numbering.score
@@ -268,12 +282,16 @@ def render_output(
     # 가장자리 잡티를 없애려고 글자·넘버링 제약이 없는 변은 조금 더 안쪽으로 자른다
     inset = settings.edge_inset_mm * full_px_per_mm
     required = None if plan.required_box is None else tuple(value * factor for value in plan.required_box)
+    # CASE: 왼쪽 변에 글자·넘버링 제약이 없을 때만 깎는다
     if not plan.constrained.get("left"):
         x0 = x0 + inset if required is None else min(x0 + inset, max(x0, required[0]))
+    # CASE: 위쪽 변에 제약이 없을 때만 깎는다
     if not plan.constrained.get("top"):
         y0 = y0 + inset if required is None else min(y0 + inset, max(y0, required[1]))
+    # CASE: 오른쪽 변에 제약이 없을 때만 깎는다
     if not plan.constrained.get("right"):
         x1 = x1 - inset if required is None else max(x1 - inset, min(x1, required[2]))
+    # CASE: 아래쪽 변에 제약이 없을 때만 깎는다
     if not plan.constrained.get("bottom"):
         y1 = y1 - inset if required is None else max(y1 - inset, min(y1, required[3]))
 
@@ -294,13 +312,17 @@ def render_output(
 def add_notes(result: ProcessResult, detection: PaperDetection, plan: CropPlan) -> None:
     """처리 중 있었던 일을 사람이 읽을 설명으로 남긴다."""
     shadow_sides = [angle_selector.SIDE_NAMES_KO[side] for side, side_line in detection.sides.items() if side_line.has_shadow]
+    # CASE: 그림자를 찾은 경우
     if shadow_sides:
         result.notes.append(f"경계선(그림자) 발견: {', '.join(shadow_sides)} 변")
     kept_sides = [angle_selector.SIDE_NAMES_KO[side] for side, held in plan.constrained.items() if held]
+    # CASE: 글자·넘버링 때문에 여백이 남은 경우
     if kept_sides and plan.background_mm2 > 1.0:
         result.notes.append(f"글자·넘버링 보존을 위해 여백 남김: {', '.join(kept_sides)} 변 (약 {plan.background_mm2:.0f}mm²)")
+    # CASE: 기울기를 재보정한 경우
     if plan.angle_adjust_deg != 0:
         result.notes.append(f"글자가 잘리지 않도록 기울기 재보정 {plan.angle_adjust_deg:+.1f}°")
+    # CASE: 넘버링 1mm 때문에 종이 밖이 들어간 경우
     if plan.numbering_outside_paper:
         result.notes.append("넘버링 1mm 여백 확보를 위해 종이 밖 여백 일부 포함")
 

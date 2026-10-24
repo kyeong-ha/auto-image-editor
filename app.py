@@ -29,8 +29,10 @@ def run_command_line(argv: list) -> int:
     summary = run_batch(Path(args.folder), workers=args.workers, progress=show_progress)
     counts = summary.counts
     print(f"완료 {counts[STATUS_DONE]}장, 검수필요 {counts[STATUS_REVIEW]}장, 오류 {counts[STATUS_ERROR]}장")
+    # CASE: 같은 넘버링이 있음
     if summary.duplicates:
         print("같은 넘버링:", "; ".join(f"{number}: {', '.join(names)}" for number, names in summary.duplicates.items()))
+    # CASE: 빠진 번호가 있음
     if summary.missing_numbers:
         print("빠진 넘버링:", ", ".join(summary.missing_numbers))
     print(f"결과 폴더: {summary.result_dir}")

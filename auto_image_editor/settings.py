@@ -40,6 +40,8 @@ class Settings:
     use_adjacent_sides: bool = True
     # 이 각도보다 많이 기울었으면 검수 대상으로 보낸다 (도)
     max_angle_deg: float = 32.0
+    # 곧은 변의 각도가 기울기 기준과 이만큼 넘게 다르면 검수 대상으로 보낸다 (겹친 문서·심한 사다리꼴, 도)
+    side_mismatch_deg: float = 3.0
 
     # 글자 때문에 여백이 남을 때 기울기를 다시 맞춰 볼 범위와 간격 (도)
     angle_search_range_deg: float = 1.0

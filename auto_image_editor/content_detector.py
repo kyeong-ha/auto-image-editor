@@ -66,6 +66,7 @@ def detect_content_points(
         end_margin = long_size // 2 + int(round(1.0 * px_per_mm))
         band_rows = np.where(band_rotated.any(axis=1))[0]
         band_columns = np.where(band_rotated.any(axis=0))[0]
+        # CASE: 띠가 비어 있지 않을 때만 양 끝을 지운다
         if len(band_rows) and len(band_columns):
             # CASE 1: 위/아래 변 → 띠가 가로로 길다 → 왼쪽·오른쪽 끝 제외
             if side in ("top", "bottom"):
@@ -80,6 +81,7 @@ def detect_content_points(
     min_area = max(3, int(round(0.1 * px_per_mm * px_per_mm)))
     ink = remove_small_components(ink, min_area)
     rows_with_ink = np.where(ink.any(axis=1))[0]
+    # CASE: 글자가 하나도 없음 (빈 문서)
     if len(rows_with_ink) == 0:
         return np.zeros((0, 2), dtype=np.float64)
     # 볼록 껍질은 각 행의 가장 왼쪽·오른쪽 잉크 점만으로 충분하다 (계산량 절약)

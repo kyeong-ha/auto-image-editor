@@ -68,6 +68,7 @@ def model_directory() -> Path:
 
     candidates.append(Path(rapidocr.__file__).parent / "models")
     for candidate in candidates:
+        # CASE: 모델 파일이 있는 폴더를 찾음
         if (candidate / "PP-OCRv6_det_small.onnx").exists():
             return candidate
     raise FileNotFoundError("OCR 모델 파일을 찾을 수 없습니다")
@@ -89,6 +90,7 @@ class NumberingReader:
 
     def _get_engine(self):
         """OCR 엔진을 준비한다 (프로그램에 들어 있는 모델 파일만 사용)."""
+        # CASE: 처음 쓸 때만 엔진을 만든다
         if self._engine is None:
             from rapidocr import RapidOCR
 
@@ -106,7 +108,12 @@ class NumberingReader:
 
     def read_items(self, image_bgr: np.ndarray) -> list:
         """이미지에서 글자 덩어리들을 읽는다."""
+        height, width = image_bgr.shape[:2]
+        # CASE: 아주 좁거나 길쭉한 이미지 → OCR이 이미지를 크게 늘려 메모리를 많이 쓰므로 읽지 않는다
+        if min(height, width) < 16 or max(height, width) > 25 * min(height, width):
+            return []
         result = self._get_engine()(image_bgr)
+        # CASE: 글자를 하나도 못 찾음
         if result is None or result.boxes is None or result.txts is None:
             return []
         return [
@@ -141,13 +148,16 @@ def is_isolated(item: OcrItem, items: list) -> bool:
     x0, x1 = item.box[:, 0].min(), item.box[:, 0].max()
     y_center = item.box[:, 1].mean()
     for other in items:
+        # CASE: 자기 자신 → 건너뜀
         if other is item:
             continue
         other_y = other.box[:, 1].mean()
+        # CASE: 다른 줄의 글자 → 상관없음
         if abs(other_y - y_center) > height * 0.8:
             continue
         other_x0, other_x1 = other.box[:, 0].min(), other.box[:, 0].max()
         gap = max(other_x0 - x1, x0 - other_x1)
+        # CASE: 같은 줄에 바로 붙은 글자가 있음 → 본문 일부일 수 있음
         if gap < height * 1.5:
             return False
     return True
@@ -159,15 +169,18 @@ def text_line_angle(image_bgr: np.ndarray, box: np.ndarray) -> float:
     mask = np.zeros_like(gray)
     cv2.fillPoly(mask, [np.round(box).astype(np.int32)], 255)
     values = gray[mask > 0]
+    # CASE: 상자가 너무 작음 → 기울기 0으로 본다
     if len(values) < 20:
         return 0.0
     threshold, _ = cv2.threshold(values.reshape(-1, 1), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     ink = np.argwhere((gray <= threshold) & (mask > 0))[:, ::-1].astype(np.float64)
+    # CASE: 잉크가 거의 없음 → 기울기 0으로 본다
     if len(ink) < 20:
         return 0.0
     centered = ink - ink.mean(axis=0)
     _, _, vectors = np.linalg.svd(centered, full_matrices=False)
     dx, dy = vectors[0]
+    # 방향이 왼쪽을 향하면 뒤집는다
     if dx < 0:
         dx, dy = -dx, -dy
     return math.degrees(math.atan2(-dy, dx))
@@ -181,6 +194,7 @@ def tighten_to_ink(image_bgr: np.ndarray, box: np.ndarray, stroke_px: float) -> 
     y0 = max(0, int(np.floor(box[:, 1].min())) - pad)
     x1 = min(width, int(np.ceil(box[:, 0].max())) + pad)
     y1 = min(height, int(np.ceil(box[:, 1].max())) + pad)
+    # CASE: 상자가 너무 작음 → OCR 상자 그대로
     if x1 - x0 < 5 or y1 - y0 < 5:
         return box
     gray = cv2.cvtColor(image_bgr[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
@@ -192,12 +206,14 @@ def tighten_to_ink(image_bgr: np.ndarray, box: np.ndarray, stroke_px: float) -> 
     contour = (box - [x0, y0]).astype(np.float32).reshape(-1, 1, 2)
     kept = np.zeros_like(ink)
     for label in range(1, count):
+        # CASE: 아주 작은 점(잡음) → 무시
         if stats[label, cv2.CC_STAT_AREA] < 4:
             continue
         # OCR 상자 안에 중심이 있는 잉크 덩어리만 넘버링으로 본다
         if cv2.pointPolygonTest(contour, (float(centroids[label][0]), float(centroids[label][1])), False) >= 0:
             kept[labels == label] = 1
     points = np.argwhere(kept > 0)
+    # CASE: 잉크를 거의 못 찾음 → OCR 상자 그대로
     if len(points) < 20:
         return box
     top, left = points.min(axis=0)
@@ -216,12 +232,15 @@ def pick_candidate(items: list, region_size: tuple, anchor: tuple) -> tuple | No
     best = None
     for item in items:
         text = normalize_text(item.text)
+        # CASE: 넘버링 형식이 아님 → 후보에서 제외
         if not NUMBERING_PATTERN.match(text):
             continue
         distance = np.linalg.norm(item.box.mean(axis=0) - anchor_point) / diagonal
         rank = (is_isolated(item, items), round(item.score, 2), -distance)
+        # CASE: 지금까지 후보보다 더 그럴듯함
         if best is None or rank > best[0]:
             best = (rank, item, text)
+    # CASE: 형식에 맞는 글자가 없음
     if best is None:
         return None
     return best[1], best[2]
@@ -255,6 +274,7 @@ def find_numbering(
 
         for variant_name, variant in enhanced_variants(region_image, stroke_px):
             picked = pick_candidate(reader.read_items(variant), region_size, anchor)
+            # CASE: 이 이미지에서는 넘버링을 못 찾음 → 다음 이미지로
             if picked is None:
                 continue
             item, text = picked

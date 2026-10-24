@@ -44,6 +44,7 @@ _reader = None
 def get_reader() -> NumberingReader:
     """작업 프로세스마다 OCR 엔진을 하나씩 만든다."""
     global _reader
+    # CASE: 이 프로세스에서 처음 쓸 때만 엔진을 만든다
     if _reader is None:
         _reader = NumberingReader(threads=1)
     return _reader
@@ -60,6 +61,7 @@ def oracle_sides(truth: dict, loaded, settings: Settings) -> tuple:
     work_px_per_mm = loaded.dpi / 25.4 / mapping.factor
 
     paper = polygon_to_mask(transform_points(to_work, truth["paper_polygon"]), work_bgr.shape[:2])
+    # CASE: 그림자가 있으면 그림자 영역은 종이에서 뺀다
     if truth.get("shadow"):
         shadow = polygon_to_mask(transform_points(to_work, truth["shadow"]["polygon"]), work_bgr.shape[:2])
         paper = cv2.bitwise_and(paper, cv2.bitwise_not(shadow))
@@ -105,9 +107,10 @@ def evaluate_one(image_path: str, failure_dir: str | None) -> dict:
         "elapsed": round(result.elapsed_sec, 2),
     }
 
-    # 겹친 문서는 검수 폴더로 가는지만 본다
+    # 겹친 문서는 검수 폴더로 가는지만 본다 (두 번째 종이가 거의 안 보이면 어느 쪽이든 정답)
     if truth["overlap"]:
-        record["status_ok"] = result.status == STATUS_REVIEW
+        barely_visible = truth.get("overlap_visible_mm2", 1e9) < 300
+        record["status_ok"] = result.status == STATUS_REVIEW or barely_visible
         record["pass"] = record["status_ok"]
         record["wrong_number_accepted"] = False
         save_failure(record, result, loaded, failure_dir)
@@ -123,6 +126,7 @@ def evaluate_one(image_path: str, failure_dir: str | None) -> dict:
     cut_words = 0
     for box in truth["words"]:
         corners = transform_points(matrix, box)
+        # CASE: 글자 상자가 결과 이미지 밖으로 나감 = 잘림
         if corners[:, 0].min() < -1 or corners[:, 1].min() < -1 or corners[:, 0].max() > output_w + 1 or corners[:, 1].max() > output_h + 1:
             cut_words += 1
     record["cut_words"] = cut_words
@@ -154,6 +158,7 @@ def evaluate_one(image_path: str, failure_dir: str | None) -> dict:
     if truth["numbering"]["hard"]:
         record["status_ok"] = (result.status == STATUS_DONE and numbering_correct) or result.status == STATUS_REVIEW
         numbering_requirement = True
+    # CASE: 일반 넘버링 → 완료로 분류되고 정확히 읽어야 정답
     else:
         record["status_ok"] = result.status == STATUS_DONE
         numbering_requirement = numbering_correct
@@ -167,6 +172,7 @@ def evaluate_one(image_path: str, failure_dir: str | None) -> dict:
 
 def save_failure(record: dict, result, loaded, failure_dir: str | None) -> None:
     """실패한 경우 확인용 이미지를 저장한다 (원인 분석용)."""
+    # CASE: 저장할 폴더가 없거나 통과함 → 저장하지 않음
     if failure_dir is None or record["pass"]:
         return
     lines = [f"{key}={record.get(key)}" for key in ("features", "angle_error", "cut_words", "numbering_truth", "numbering_read", "numbering_min_margin_mm", "tight_detail", "reasons", "basis")]
@@ -177,17 +183,23 @@ def save_failure(record: dict, result, loaded, failure_dir: str | None) -> None:
 def feature_names(options: dict, truth: dict) -> str:
     """합성 이미지의 주요 특징을 짧은 이름으로 정리한다."""
     names = []
+    # CASE: 직사각형이 아닌 모양
     if options["shape"] != "rect":
         names.append(options["shape"] + ("+wing" if options.get("wing_text") else ""))
+    # CASE: 그림자 있음
     if options.get("shadow_side"):
         names.append("shadow" + ("+onpaper" if options.get("shadow_on_paper") else ""))
+    # CASE: 이미지 끝에 걸린 변 있음
     if options.get("cut_sides"):
         names.append("cut:" + ",".join(options["cut_sides"]))
     for key in ("postit", "overlap", "dark_corner", "stamp_near_edge", "stamp_faint", "edge_text", "low_contrast"):
+        # CASE: 해당 특징이 켜져 있음
         if options.get(key):
             names.append(key)
+    # CASE: 넘버링이 우측 하단이 아님
     if options.get("stamp_position") != "bottom_right":
         names.append("stamp@" + options["stamp_position"])
+    # CASE: 5도보다 많이 기울어짐
     if abs(options["angle_deg"]) > 5:
         names.append("tilt>5")
     return ",".join(names) or "basic"
@@ -204,6 +216,7 @@ def write_report(records: list, report_path: Path) -> None:
         f"- 전체: {total}장, 모든 검사 통과: {passed}장 ({passed / total * 100:.1f}%)",
         f"- 틀린 넘버링을 완료로 처리: {sum(record['wrong_number_accepted'] for record in records)}장 (0이어야 함)",
     ]
+    # CASE: 겹친 문서가 아닌 이미지가 있을 때만 세부 지표 계산
     if normal:
         angle_errors = np.array([record["angle_error"] for record in normal])
         lines += [
@@ -226,6 +239,7 @@ def write_report(records: list, report_path: Path) -> None:
         lines.append(f"| {name} | {len(values)} | {np.mean(values) * 100:.0f}% |")
 
     failed = [record for record in records if not record["pass"]]
+    # CASE: 실패한 이미지가 있으면 목록을 적는다
     if failed:
         lines += ["", "## 실패 목록", "", "| 파일 | 특징 | 원인 |", "|---|---|---|"]
         for record in failed:
@@ -246,8 +260,10 @@ def main() -> None:
     args = parser.parse_args()
 
     images = sorted(Path(args.data).glob("*.jpg"))
+    # CASE: 특정 파일만 검사
     if args.only:
         images = [path for path in images if path.name in args.only]
+    # CASE: 실패 이미지 저장 폴더를 지정함
     if args.failures:
         Path(args.failures).mkdir(parents=True, exist_ok=True)
 

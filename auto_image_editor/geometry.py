@@ -87,6 +87,7 @@ class Line:
     def intersect(self, other: "Line") -> np.ndarray | None:
         """두 직선의 교점. 거의 평행하면 None."""
         matrix = np.array([self.direction, -other.direction]).T
+        # CASE: 두 직선이 거의 평행 → 교점 없음
         if abs(np.linalg.det(matrix)) < 1e-6:
             return None
         params = np.linalg.solve(matrix, other.point - self.point)
@@ -95,6 +96,7 @@ class Line:
     def offset(self, distance: float, toward: np.ndarray) -> "Line":
         """toward 쪽으로 distance만큼 평행 이동한 직선 (distance가 음수면 반대쪽)."""
         normal = self.normal()
+        # CASE: 법선이 toward 반대쪽을 향함 → 뒤집는다
         if np.dot(np.asarray(toward) - self.point, normal) < 0:
             normal = -normal
         return Line(self.point + normal * distance, self.direction.copy())
@@ -108,6 +110,7 @@ def side_angle_deg(direction: np.ndarray, side: str) -> float:
     dx, dy = float(direction[0]), float(direction[1])
     # CASE 1: 위/아래 변 → 오른쪽을 향하도록 맞춘 뒤 수평과의 각도
     if side in ("top", "bottom"):
+        # 방향이 왼쪽을 향하면 뒤집는다
         if dx < 0:
             dx, dy = -dx, -dy
         return math.degrees(math.atan2(-dy, dx))
@@ -129,6 +132,7 @@ def fit_line_ransac(
     horizontal=True 이면 y = a·x + b, False 이면 x = a·y + b 꼴로 맞춘다.
     돌려주는 값: (a, b, 직선에 맞는 점 표시 배열) 또는 점이 부족하면 None
     """
+    # CASE: 점이 너무 적음 → 직선을 맞출 수 없음
     if len(points) < 10:
         return None
     # CASE 1: 수평에 가까운 직선 → x로 y를 설명
@@ -143,6 +147,7 @@ def fit_line_ransac(
     count = len(points)
     for _ in range(iterations):
         first, second = rng.integers(0, count, size=2)
+        # CASE: 고른 두 점이 너무 가까움 → 방향이 불안정하므로 건너뜀
         if abs(along[first] - along[second]) < 5:
             continue
         slope = (across[second] - across[first]) / (along[second] - along[first])
@@ -150,15 +155,18 @@ def fit_line_ransac(
         residual = np.abs(across - (slope * along + intercept)) / math.sqrt(1 + slope * slope)
         inliers = residual < tolerance
         inlier_count = int(inliers.sum())
+        # CASE: 지금까지보다 더 많은 점이 맞음 → 최선으로 기억
         if inlier_count > best_count:
             best_count = inlier_count
             best_inliers = inliers
+    # CASE: 맞는 직선을 찾지 못함
     if best_inliers is None or best_count < 5:
         return None
 
     slope, intercept = np.polyfit(along[best_inliers], across[best_inliers], 1)
     residual = np.abs(across - (slope * along + intercept)) / math.sqrt(1 + slope * slope)
     inliers = residual < tolerance
+    # CASE: 다듬은 직선에 맞는 점이 충분 → 한 번 더 다듬는다
     if inliers.sum() >= 5:
         slope, intercept = np.polyfit(along[inliers], across[inliers], 1)
     return float(slope), float(intercept), inliers

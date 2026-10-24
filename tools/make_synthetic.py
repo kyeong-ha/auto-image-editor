@@ -33,6 +33,7 @@ def font_path(names: tuple) -> str:
     """글꼴 파일 경로를 찾는다 (리눅스 → Windows 순서)."""
     for folder in FONT_FOLDERS:
         for name in names:
+            # CASE: 글꼴 파일을 찾음
             if (folder / name).exists():
                 return str(folder / name)
     raise FileNotFoundError(f"글꼴을 찾을 수 없습니다: {names}")
@@ -155,6 +156,7 @@ def make_paper_polygon(width: float, height: float, options: SampleOptions, rng:
         depth_b = mm_to_px(rng.uniform(8, 30))
         points = []
         for index, corner in enumerate(corners):
+            # CASE: 찢어지지 않은 모서리 → 그대로
             if index != torn_corner:
                 points.append(corner)
                 continue
@@ -169,6 +171,7 @@ def make_paper_polygon(width: float, height: float, options: SampleOptions, rng:
             for step in range(steps + 1):
                 ratio = step / steps
                 point = start * (1 - ratio) + end * ratio
+                # CASE: 양 끝점이 아닌 중간 점만 들쭉날쭉하게 흔든다
                 if 0 < step < steps:
                     point = point + inward * rng.uniform(-1, 1) * mm_to_px(1.5)
                 points.append(point.tolist())
@@ -191,6 +194,7 @@ def box_inside_mask(box: tuple, inside_mask: np.ndarray) -> bool:
     """글자 상자(x0, y0, x1, y1)가 마스크 안에 완전히 들어가는지 확인한다."""
     x0, y0, x1, y1 = (int(round(v)) for v in box)
     height, width = inside_mask.shape
+    # CASE: 종이 밖으로 나감
     if x0 < 0 or y0 < 0 or x1 >= width or y1 >= height:
         return False
     return bool(inside_mask[y0:y1 + 1, x0:x1 + 1].min() > 0)
@@ -200,6 +204,7 @@ def box_overlaps(box: tuple, other_boxes: list) -> bool:
     """글자 상자가 다른 상자들과 겹치는지 확인한다."""
     x0, y0, x1, y1 = box
     for ox0, oy0, ox1, oy1 in other_boxes:
+        # CASE: 두 상자가 겹침
         if x0 < ox1 and ox0 < x1 and y0 < oy1 and oy0 < y1:
             return True
     return False
@@ -216,6 +221,7 @@ def make_stamp_text(rng: random.Random) -> str:
     digit_count = rng.choice([3, 4, 4, 5])
     number = rng.randint(1, 10 ** digit_count - 1)
     text = str(number).zfill(digit_count)
+    # CASE: 30% 확률로 가지 번호(-숫자)를 붙인다
     if rng.random() < 0.3:
         text += f"-{rng.randint(1, 9)}"
     return text
@@ -272,6 +278,7 @@ def stamp_on_paper(paper: np.ndarray, ink: np.ndarray, ink_color: np.ndarray, or
     x0, y0 = origin
     paper_x0, paper_y0 = max(x0, 0), max(y0, 0)
     paper_x1, paper_y1 = min(x0 + layer_w, paper_w), min(y0 + layer_h, paper_h)
+    # CASE: 도장이 종이와 전혀 겹치지 않음
     if paper_x1 <= paper_x0 or paper_y1 <= paper_y0:
         return
     alpha = ink[paper_y0 - y0:paper_y1 - y0, paper_x0 - x0:paper_x1 - x0, None]
@@ -292,6 +299,7 @@ def choose_stamp_center(
     # CASE 1: 종이 끝에서 1mm보다 가까운 곳 (우측 하단 기준)
     if options.stamp_near_edge:
         gap = mm_to_px(rng.uniform(0.3, 0.8))
+        # CASE: 오른쪽 끝에 붙임 (아니면 아래쪽 끝에 붙임)
         if rng.random() < 0.5:
             return (width - gap - stamp_w / 2, height - mm_to_px(rng.uniform(6, 15)) - stamp_h / 2)
         return (width - mm_to_px(rng.uniform(6, 15)) - stamp_w / 2, height - gap - stamp_h / 2)
@@ -339,6 +347,7 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
 
     # 우측 하단 검정 영역
     dark_box = None
+    # CASE: 우측 하단 검정 영역을 넣는 경우
     if options.dark_corner:
         dark_w = mm_to_px(rng.uniform(35, 80))
         dark_h = mm_to_px(rng.uniform(25, 50))
@@ -378,6 +387,7 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
     def place_word(x: float, y: float, word: str, word_font, allowed_mask) -> tuple | None:
         """글자 하나를 놓을 수 있으면 그리고 잉크 상자를 돌려준다."""
         box = draw.textbbox((x, y), word, font=word_font)
+        # CASE: 허용 영역 밖이거나 도장·검정 영역과 겹침 → 놓지 않음
         if not box_inside_mask(box, allowed_mask) or box_overlaps(box, reserved_boxes):
             return None
         draw.text((x, y), word, font=word_font, fill=text_color)
@@ -420,10 +430,13 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
             # CASE: 어느 변 가까이에 놓을지에 따라 위치 계산
             if side == "top":
                 position = (rng.uniform(width * 0.2, width * 0.7), gap - box[1])
+            # 아래 변 가까이
             elif side == "bottom":
                 position = (rng.uniform(width * 0.2, width * 0.6), height - gap - word_h - box[1])
+            # 왼쪽 변 가까이
             elif side == "left":
                 position = (gap - box[0], rng.uniform(height * 0.2, height * 0.7))
+            # 오른쪽 변 가까이
             else:
                 position = (width - gap - word_w - box[0], rng.uniform(height * 0.2, height * 0.6))
             place_word(position[0], position[1], word, font, near_edge_mask)
@@ -439,10 +452,13 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
             # CASE: 그림자가 생긴 변에 따라 글자 위치 계산
             if side == "top":
                 position = (rng.uniform(width * 0.2, width * 0.7), gap - box[1])
+            # 아래 변 가까이
             elif side == "bottom":
                 position = (rng.uniform(width * 0.2, width * 0.6), height - gap - word_h - box[1])
+            # 왼쪽 변 가까이
             elif side == "left":
                 position = (gap - box[0], rng.uniform(height * 0.2, height * 0.7))
+            # 오른쪽 변 가까이
             else:
                 position = (width - gap - word_w - box[0], rng.uniform(height * 0.2, height * 0.6))
             place_word(position[0], position[1], word, font, near_edge_mask)
@@ -462,6 +478,7 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
             else:
                 x = mm_to_px(rng.uniform(1.5, 25))
                 y = polygon[0][1] + mm_to_px(rng.uniform(1.0, 2.0)) - box[1]
+            # CASE: 날개에 글자를 놓았음 → 끝
             if place_word(x, y, word, font, near_edge_mask) is not None:
                 placed = True
                 break
@@ -471,6 +488,7 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
     paper = np.array(pil_paper)
     stamp_on_paper(paper, stamp_ink, stamp_ink_color, stamp_origin)
     numbering_hard = False
+    # CASE: 검정 영역이 있으면 도장이 그 안에 있는지 기록
     if dark_box is not None:
         x0, y0, x1, y1 = dark_box
         center_x, center_y = stamp_box.mean(axis=0)
@@ -543,6 +561,7 @@ def apply_shadow(
     length = np.linalg.norm(direction)
     direction /= length
     outward = np.array([direction[1], -direction[0]])
+    # CASE: 법선이 종이 안쪽을 향함 → 뒤집어 바깥쪽으로
     if np.dot(outward, (start + end) / 2 - paper_center) < 0:
         outward = -outward
 
@@ -558,6 +577,7 @@ def apply_shadow(
     x1, y1 = np.ceil(corners.max(axis=0)).astype(int)
     x0, y0 = max(x0, 0), max(y0, 0)
     x1, y1 = min(x1, scan.shape[1] - 1), min(y1, scan.shape[0] - 1)
+    # CASE: 그림자가 이미지 밖에만 있음
     if x1 <= x0 or y1 <= y0:
         return np.zeros((0, 2))
 
@@ -632,6 +652,7 @@ def generate_sample(options: SampleOptions, seed: int) -> tuple:
     paper_center = transform_points(placement, [[paper_w / 2, paper_h / 2]])[0]
 
     # 겹친 두 번째 문서 (주 문서 아래에 깔림)
+    overlap_visible_mm2 = 0.0
     if options.overlap:
         second_options = SampleOptions(
             paper_size_mm=options.paper_size_mm,
@@ -654,10 +675,14 @@ def generate_sample(options: SampleOptions, seed: int) -> tuple:
         second_image = cv2.warpAffine(second.image, second_rotation, (scan_w, scan_h), flags=cv2.INTER_LINEAR)
         second_alpha = cv2.warpAffine(second.alpha, second_rotation, (scan_w, scan_h), flags=cv2.INTER_LINEAR)
         scan = composite(scan, second_image, second_alpha)
+        # 주 문서에 가려지지 않고 이미지에 보이는 두 번째 종이 넓이 (정답 기록용)
+        main_alpha = cv2.warpAffine(layout.alpha, placement, (scan_w, scan_h), flags=cv2.INTER_LINEAR)
+        overlap_visible_mm2 = float(((second_alpha > 128) & (main_alpha < 128)).sum()) / (PX_PER_MM * PX_PER_MM)
 
     # 그림자 (종이를 덮기 전에 바깥쪽 그림자를 그린다)
     shadow_polygon = None
     shadow_inside_mm = 0.0
+    # CASE: 그림자가 있는 경우
     if options.shadow_side is not None:
         rect_corners = transform_points(placement, [[0, 0], [paper_w, 0], [paper_w, paper_h], [0, paper_h]])
         start, end = side_endpoints(rect_corners, options.shadow_side)
@@ -736,6 +761,7 @@ def generate_sample(options: SampleOptions, seed: int) -> tuple:
             "inside_mm": shadow_inside_mm,
         },
         "overlap": options.overlap,
+        "overlap_visible_mm2": round(overlap_visible_mm2, 1),
         "options": {key: (list(value) if isinstance(value, tuple) else value) for key, value in options.__dict__.items()},
     }
     return scan, truth
@@ -748,8 +774,10 @@ def random_options(index: int, rng: random.Random) -> SampleOptions:
     # CASE: 종이 크기 (A4 / B5 / 그 밖의 크기)
     if size_choice < 0.45:
         options.paper_size_mm = (210.0, 297.0)
+    # B5
     elif size_choice < 0.8:
         options.paper_size_mm = (182.0, 257.0)
+    # 그 밖의 크기
     else:
         options.paper_size_mm = (rng.uniform(150, 215), rng.uniform(200, 300))
 
@@ -757,6 +785,7 @@ def random_options(index: int, rng: random.Random) -> SampleOptions:
     for _ in range(50):
         options.background_color_name = rng.choice(list(BACKGROUND_COLORS))
         distance = color_distance_lab(PAPER_COLORS[options.paper_color_name], BACKGROUND_COLORS[options.background_color_name])
+        # CASE: 종이와 여백 색이 충분히 다름 → 확정 (요구사항: 둘은 항상 다름)
         if distance >= 8:
             break
     options.low_contrast = distance < 20
@@ -764,37 +793,48 @@ def random_options(index: int, rng: random.Random) -> SampleOptions:
     # 기울기: 대부분 작고, 일부는 최대 30도
     if rng.random() < 0.6:
         options.angle_deg = rng.uniform(-5, 5)
+    # 40%: 5~30도로 크게 기울임
     else:
         options.angle_deg = rng.choice([-1, 1]) * rng.uniform(5, 30)
 
     # 주된 특징을 차례대로 돌려 골고루 만든다
     primary = index % 10
+    # CASE 1: 사다리꼴
     if primary == 1:
         options.shape = rng.choice(["trapezoid_tb", "trapezoid_lr"])
         options.wing_text = rng.random() < 0.5
+    # CASE 2: 찢어짐
     elif primary == 2:
         options.shape = "torn"
+    # CASE 3: 그림자
     elif primary == 3:
         options.shadow_side = rng.choice(["top", "bottom", "left", "right"])
         options.shadow_on_paper = rng.random() < 0.3
         options.shadow_inside_mm = rng.uniform(1.8, 3.0) if options.shadow_on_paper else 0.0
+    # CASE 4: 이미지 끝에 걸림
     elif primary == 4:
         first = rng.choice(["top", "bottom"])
         options.cut_sides = [first] if rng.random() < 0.5 else [first, rng.choice(["left", "right"])]
+    # CASE 5: 포스트잇
     elif primary == 5:
         options.postit = True
+    # CASE 6: 우측 하단 검정 영역
     elif primary == 6:
         options.dark_corner = True
+    # CASE 7: 겹친 문서
     elif primary == 7:
         options.overlap = True
+    # CASE 8: 종이 끝 1mm 이내 넘버링
     elif primary == 8:
         options.stamp_near_edge = True
+    # CASE 9: 우측 하단이 아닌 넘버링
     elif primary == 9:
         options.stamp_position = rng.choice(["bottom_left", "top_right", "top_left", "bottom_center"])
 
     # 부가 특징은 확률적으로 섞는다
     options.edge_text = rng.random() < 0.35
     options.stamp_faint = rng.random() < 0.25
+    # CASE: 직사각형 종이에 10% 확률로 그림자 추가
     if options.shadow_side is None and options.shape == "rect" and rng.random() < 0.1:
         options.shadow_side = rng.choice(["top", "bottom", "left", "right"])
     options.jpeg_quality = rng.randint(80, 95)

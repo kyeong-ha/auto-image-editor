@@ -64,6 +64,7 @@ def make_rotated_frame(shape: tuple, paper_angle_deg: float) -> RotatedFrame:
 
 def bounding_box(points: np.ndarray) -> tuple | None:
     """점들을 감싸는 상자 (x0, y0, x1, y1)."""
+    # CASE: 점이 없음 → 상자 없음
     if points is None or len(points) == 0:
         return None
     return (float(points[:, 0].min()), float(points[:, 1].min()), float(points[:, 0].max()), float(points[:, 1].max()))
@@ -71,8 +72,10 @@ def bounding_box(points: np.ndarray) -> tuple | None:
 
 def union_box(first: tuple | None, second: tuple | None) -> tuple | None:
     """두 상자를 모두 감싸는 상자."""
+    # CASE: 첫 상자가 없음 → 두 번째 상자 그대로
     if first is None:
         return second
+    # CASE: 두 번째 상자가 없음 → 첫 상자 그대로
     if second is None:
         return first
     return (min(first[0], second[0]), min(first[1], second[1]), max(first[2], second[2]), max(first[3], second[3]))
@@ -102,6 +105,7 @@ class RectCostCalculator:
 
 def best_start(costs: np.ndarray, low: int, high: int) -> int:
     """[start, high) 구간 비용 합이 가장 작은 start를 low~high 사이에서 고른다 (앞쪽 경계용)."""
+    # CASE: 고를 범위가 없음 (조건 때문에 더 움직일 수 없음)
     if high <= low:
         return high
     segment = costs[low:high]
@@ -111,6 +115,7 @@ def best_start(costs: np.ndarray, low: int, high: int) -> int:
 
 def best_end(costs: np.ndarray, low: int, high: int) -> int:
     """[low, end) 구간 비용 합이 가장 작은 end를 low~high 사이에서 고른다 (뒤쪽 경계용)."""
+    # CASE: 고를 범위가 없음 (조건 때문에 더 움직일 수 없음)
     if high <= low:
         return low
     segment = costs[low:high]
@@ -143,6 +148,7 @@ def optimize_rect(paper: np.ndarray, required: tuple | None) -> tuple:
             max(outer[2], required_int[2]),
             max(outer[3], required_int[3]),
         )
+    # CASE: 반드시 들어가야 하는 영역이 없음 (글자·넘버링 없음)
     else:
         required_int = None
 
@@ -165,11 +171,13 @@ def optimize_rect(paper: np.ndarray, required: tuple | None) -> tuple:
         # 오른쪽 경계
         right_limit = max(required_int[2], x0 + 1) if required_int else x0 + 1
         x1 = best_end(column_costs, right_limit, outer[2])
+        # CASE: 더 바뀌지 않음 → 끝
         if (x0, y0, x1, y1) == previous:
             break
 
     # 변마다 글자·넘버링 때문에 더 못 잘랐는지 판정: 조건이 없을 때의 최적 위치가 더 안쪽이면 제약된 것
     constrained = {side: False for side in SIDE_ORDER}
+    # CASE: 글자·넘버링 조건이 있을 때만 판정
     if required_int is not None:
         paper_per_row = calculator.row_paper(x0, x1)
         row_costs = (x1 - x0 - paper_per_row) - PAPER_KEEP_WEIGHT * paper_per_row
@@ -200,11 +208,13 @@ def plan_crop_at_angle(
     inside_image = cv2.warpAffine(np.full(paper_mask.shape, 255, dtype=np.uint8), frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
 
     content_box = None
+    # CASE: 글자가 있음 → 글자를 감싸는 상자 + 안전 여유
     if content_points is not None and len(content_points) > 0:
         x0, y0, x1, y1 = bounding_box(transform_points(frame.matrix, content_points))
         margin = text_margin_mm * px_per_mm
         content_box = (x0 - margin, y0 - margin, x1 + margin, y1 + margin)
     numbering_box = None
+    # CASE: 넘버링이 있음 → 넘버링 상자 + 1mm
     if numbering_polygon is not None:
         x0, y0, x1, y1 = bounding_box(transform_points(frame.matrix, numbering_polygon))
         margin = numbering_margin_mm * px_per_mm
@@ -221,6 +231,7 @@ def plan_crop_at_angle(
     # 넘버링 여백 때문에 종이 밖이 들어갔는지 확인
     # 글자 때문에 더 못 자른 변 (넘버링 때문인 경우는 기울기 재보정 대상이 아님)
     text_constrained = {side: False for side in SIDE_ORDER}
+    # CASE: 글자가 있을 때만 판정
     if content_box is not None:
         content_int = (math.floor(content_box[0]), math.floor(content_box[1]), math.ceil(content_box[2]), math.ceil(content_box[3]))
         text_constrained = {
@@ -231,6 +242,7 @@ def plan_crop_at_angle(
         }
 
     numbering_outside = False
+    # CASE: 넘버링이 있을 때만 판정
     if numbering_box is not None:
         rows = np.where(paper.any(axis=1))[0]
         columns = np.where(paper.any(axis=0))[0]
@@ -273,6 +285,7 @@ def plan_crop(
     best_plan = base_plan
     steps = int(round(search_range_deg / search_step_deg))
     for index in range(-steps, steps + 1):
+        # CASE: 원래 기울기는 이미 계산함 → 건너뜀
         if index == 0:
             continue
         adjust = index * search_step_deg
@@ -283,11 +296,13 @@ def plan_crop(
             abs(plan.background_in_image_mm2 - best_plan.background_in_image_mm2) <= 0.5
             and abs(adjust) < abs(best_plan.angle_adjust_deg)
         )
+        # CASE: 여백이 더 줄었거나, 같으면 덜 돌린 쪽 → 이것으로 바꾼다
         if better or same_but_smaller_change:
             best_plan = plan
 
     # 줄어든 여백이 아주 적으면 원래 기울기를 유지한다
     reduction = base_plan.background_in_image_mm2 - best_plan.background_in_image_mm2
+    # CASE: 줄어든 여백이 적음 → 원래 기울기 유지
     if reduction < max(1.0, 0.15 * base_plan.background_in_image_mm2):
         return base_plan
     return best_plan
