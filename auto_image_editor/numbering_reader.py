@@ -1,6 +1,7 @@
 """넘버링(도장 번호) 찾기와 읽기.
 
 - OCR 엔진은 RapidOCR(ONNX)을 쓰며, 모델 파일은 프로그램에 들어 있는 것만 쓴다 (인터넷 사용 없음).
+- OCR 계산기(ONNX Runtime)의 사용 통계(텔레메트리) 기능은 끈다 (아래 disable_onnxruntime_telemetry 참고).
 - 우측 하단부터 찾고, 없으면 다른 모서리와 문서 전체로 넓힌다.
 - 어두운 배경이나 연한 잉크에 대비해 대비를 높인 이미지로도 다시 읽어 본다.
 """
@@ -17,6 +18,11 @@ import cv2
 import numpy as np
 
 from .settings import NUMBERING_PATTERN
+
+# ONNX Runtime은 기본으로 사용 통계(기기·OS 정보, 프로그램 경로, 모델 이름, 처리 시간)를 Microsoft로 보내려 한다.
+# 이미지는 보내지 않지만 PC 밖으로 아무것도 나가지 않도록 끈다.
+# Linux·Mac 판은 이 환경 변수를 ONNX Runtime을 불러오기 "전에" 설정해야 꺼진다 (여러 장 동시 처리용 작업 프로세스도 물려받음).
+os.environ["ORT_DISABLE_TELEMETRY"] = "1"
 
 # OCR이 자주 헷갈리는 글자 바로잡기
 CHARACTER_FIXES = {
@@ -103,6 +109,13 @@ def normalize_text(text: str) -> str:
     return "".join(character for character in cleaned if character not in " .,'`\"")
 
 
+def disable_onnxruntime_telemetry() -> None:
+    """ONNX Runtime의 사용 통계 기록을 끈다 (Windows 판은 Windows 진단 데이터로 남기는 기능이라 이 함수로 끈다)."""
+    import onnxruntime
+
+    onnxruntime.disable_telemetry_events()
+
+
 class NumberingReader:
     """OCR 엔진을 감싸 넘버링을 읽는다. 엔진은 처음 쓸 때 한 번만 준비한다."""
 
@@ -115,6 +128,8 @@ class NumberingReader:
         """OCR 엔진을 준비한다 (프로그램에 들어 있는 모델 파일만 사용)."""
         # CASE: 처음 쓸 때만 엔진을 만든다
         if self._engine is None:
+            # 엔진(모델)을 만들기 전에 사용 통계 기록을 끈다
+            disable_onnxruntime_telemetry()
             from rapidocr import RapidOCR
 
             models = model_directory()

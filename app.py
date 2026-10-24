@@ -5,10 +5,16 @@
     python app.py 폴더경로 [--workers 2]
 """
 
-import argparse
-import multiprocessing
-import sys
-from pathlib import Path
+import os
+
+# 문자 인식 계산기(ONNX Runtime)가 사용 통계를 Microsoft로 보내지 않도록 다른 모듈을 불러오기 전에 끈다.
+# (작업 프로세스들도 이 설정을 물려받는다. 자세한 내용은 auto_image_editor/numbering_reader.py)
+os.environ["ORT_DISABLE_TELEMETRY"] = "1"
+
+import argparse  # noqa: E402  (위 설정을 먼저 해야 하므로 import가 아래에 있다)
+import multiprocessing  # noqa: E402
+import sys  # noqa: E402
+from pathlib import Path  # noqa: E402
 
 
 def run_command_line(argv: list) -> int:

@@ -27,6 +27,24 @@ def remove_small_components(mask: np.ndarray, min_area_px: int) -> np.ndarray:
     return (keep[labels] * 255).astype(np.uint8)
 
 
+def remove_thin_across_side(mask: np.ndarray, side: str, min_thickness_px: float) -> np.ndarray:
+    """변을 가로지르는 방향의 두께가 얇은 덩어리를 지운다.
+
+    기울어진 종이 끝을 바로 세우면 종이 끝 줄의 밝기가 물결처럼 오르내려 변을 따라 가는 잉크처럼 보인다.
+    글자는 변을 가로지르는 방향으로 글자 높이(1.5mm 이상)만큼 두껍지만, 이 물결은 1~3픽셀이라 두께로 구별한다.
+    """
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    # CASE 1: 위/아래 변 → 세로 높이가 두께
+    if side in ("top", "bottom"):
+        thickness = stats[:, cv2.CC_STAT_HEIGHT]
+    # CASE 2: 왼쪽/오른쪽 변 → 가로 폭이 두께
+    else:
+        thickness = stats[:, cv2.CC_STAT_WIDTH]
+    keep = thickness >= min_thickness_px
+    keep[0] = False
+    return (keep[labels] * 255).astype(np.uint8)
+
+
 def detect_content_points(
     work_bgr: np.ndarray,
     paper_mask: np.ndarray,
@@ -76,6 +94,8 @@ def detect_content_points(
             else:
                 band_ink[: band_rows[0] + end_margin] = 0
                 band_ink[band_rows[-1] + 1 - end_margin:] = 0
+        # 종이 끝의 물결(가는 줄)은 글자가 아니므로 지운다 (글자는 변을 가로지르는 방향으로 0.8mm 넘게 두껍다)
+        band_ink = remove_thin_across_side(band_ink, side, 0.8 * px_per_mm)
         ink = cv2.bitwise_or(ink, band_ink)
 
     min_area = max(3, int(round(0.1 * px_per_mm * px_per_mm)))
