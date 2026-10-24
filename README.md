@@ -71,6 +71,7 @@ python -m tools.evaluate --data 합성폴더 --report 보고서.md --failures �
 pyinstaller ScanCropper.spec --noconfirm   # exe 빌드 (Windows에서 실행해야 Windows용이 나옴)
 ```
 
+- 정확도 보고서 (합성 이미지 기준): [docs/accuracy-report.md](docs/accuracy-report.md)
 - 처리 흐름과 설계: [docs/design.md](docs/design.md)
 - 요구사항: [docs/requirements.md](docs/requirements.md)
 - 기준값(1mm 여백, 평행 허용 2°, 확신도 0.8 등): `auto_image_editor/settings.py`
