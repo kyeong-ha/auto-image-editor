@@ -1,0 +1,25 @@
+# 개인정보 보호: 이미지·문서 파일은 저장소에 올리지 않는다
+# (테스트용 이미지는 커밋하지 않고 테스트 실행 시 코드로 생성한다)
+*.[jJ][pP][gG]
+*.[jJ][pP][eE][gG]
+*.[pP][nN][gG]
+*.[tT][iI][fF]
+*.[tT][iI][fF][fF]
+*.[bB][mM][pP]
+*.[pP][dD][fF]
+
+# 처리 결과·로그
+결과_*/
+*.log
+*.xlsx
+*.csv
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 빌드 산출물
+build/
+dist/
