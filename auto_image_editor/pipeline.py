@@ -145,6 +145,45 @@ def shadow_segments(detection: PaperDetection, mapping: ScaleMapping) -> list:
     return segments
 
 
+def numbering_surroundings_off_paper(
+    work_bgr: np.ndarray,
+    numbering_polygon: np.ndarray,
+    paper_quad: np.ndarray,
+    paper_lab: np.ndarray,
+    px_per_mm: float,
+) -> float:
+    """넘버링 상자의 네 변 바로 바깥(1.5mm 띠)마다, 종이 위에 있으면서 종이 색이 아닌 부분의 비율을 재서 가장 큰 값을 돌려준다.
+
+    포스트잇이 도장 한쪽 끝을 가렸거나 검정 영역에 일부가 묻혔으면, 그쪽 띠가 종이 색이 아니다.
+    종이 바깥(여백)은 빼고 보므로 종이 끝 가까이 찍힌 정상 도장에는 영향이 없다.
+    """
+    from .paper_detector import polygon_to_mask, to_lab
+
+    shape = work_bgr.shape[:2]
+    lab = to_lab(cv2.GaussianBlur(work_bgr, (0, 0), 1.0))
+    paper_area = polygon_to_mask(paper_quad, shape) > 0
+    corners = cv2.boxPoints(cv2.minAreaRect(np.asarray(numbering_polygon, dtype=np.float32))).astype(np.float64)
+    center = corners.mean(axis=0)
+    gap = 0.3 * px_per_mm
+    width = 1.5 * px_per_mm
+    worst = 0.0
+    for index in range(4):
+        start, end = corners[index], corners[(index + 1) % 4]
+        normal = np.array([-(end - start)[1], (end - start)[0]])
+        normal /= max(np.linalg.norm(normal), 1e-6)
+        # 바깥쪽을 향하게 맞춘다
+        if np.dot((start + end) / 2 - center, normal) < 0:
+            normal = -normal
+        strip = np.array([start + normal * gap, end + normal * gap, end + normal * (gap + width), start + normal * (gap + width)])
+        strip_pixels = (polygon_to_mask(strip, shape) > 0) & paper_area
+        # CASE: 종이 위에 있는 띠가 거의 없음 (종이 끝 바깥) → 이 변은 판단하지 않음
+        if strip_pixels.sum() < 10:
+            continue
+        off_paper = np.linalg.norm(lab[strip_pixels] - paper_lab, axis=1) > 15.0
+        worst = max(worst, float(off_paper.mean()))
+    return worst
+
+
 def decide_status(
     result: ProcessResult,
     detection: PaperDetection,
@@ -152,6 +191,7 @@ def decide_status(
     numbering: NumberingResult | None,
     settings: Settings,
     paper_area_ratio: float,
+    numbering_off_paper_ratio: float = 0.0,
 ) -> None:
     """검수가 필요한 사유를 모아 결과 분류를 정한다."""
     reasons = []
@@ -173,6 +213,9 @@ def decide_status(
     # CASE: 서로 다른 넘버링 후보가 여러 모서리에서 나옴
     elif numbering.ambiguous:
         reasons.append(f"넘버링 후보가 여러 개임 ({numbering.text} 외)")
+    # CASE: 넘버링 둘레가 종이 색이 아님 (포스트잇에 가려졌거나 검정 영역에 묻혀 일부를 못 읽었을 수 있음)
+    elif numbering_off_paper_ratio > settings.numbering_surroundings_limit:
+        reasons.append(f"넘버링 주변이 종이 색이 아님 - 가려졌거나 어두운 영역이라 일부를 못 읽었을 수 있음 ({numbering.text})")
     # CASE: 넘버링이 모서리가 아닌 곳에서만 발견됨 (본문 숫자를 잘못 읽었을 수 있음)
     elif numbering.region_name.startswith("문서 전체"):
         reasons.append(f"넘버링 위치가 일반적이지 않음 ({numbering.text})")
@@ -279,7 +322,11 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     }
 
     paper_area_ratio = float((detection.paper_mask > 0).mean())
-    decide_status(result, detection, decision, numbering, settings, paper_area_ratio)
+    off_paper_ratio = 0.0
+    # CASE: 넘버링을 찾았을 때만 둘레가 종이 색인지 확인한다
+    if numbering is not None:
+        off_paper_ratio = numbering_surroundings_off_paper(work_bgr, numbering.polygon, detection.quad, detection.paper_lab, work_px_per_mm)
+    decide_status(result, detection, decision, numbering, settings, paper_area_ratio, off_paper_ratio)
     result.elapsed_sec = time.perf_counter() - started
     return result
 
