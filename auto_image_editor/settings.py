@@ -33,6 +33,10 @@ class Settings:
     numbering_margin_mm: float = 1.0
     # 넘버링 인식 결과를 믿을 최소 확신도 (0~1)
     numbering_min_score: float = 0.80
+    # 넘버링 도장이 찍히는 모서리 구역: 가로 끝에서 이 폭, 세로 끝에서 이 높이 안 (mm)
+    # (이 밖에서 찾은 숫자는 쪽번호·날짜 같은 본문 숫자일 수 있어 검수 대상으로 보낸다)
+    numbering_zone_width_mm: float = 50.0
+    numbering_zone_height_mm: float = 35.0
 
     # 두 변을 평행(또는 수직)으로 볼 각도 차이 한계 (도)
     parallel_tolerance_deg: float = 2.0

@@ -703,6 +703,7 @@ def generate_sample(options: SampleOptions, seed: int) -> tuple:
         shadow_polygon = apply_shadow(scan, start.copy(), end.copy(), paper_center, width_start, width_end, strength * 0.8, shadow_inside_mm, draw_outside=False)
 
     # 포스트잇 (종이 위에 붙어 바깥으로 튀어나옴)
+    numbering_covered = False
     if options.postit:
         size = mm_to_px(rng.uniform(50, 76))
         side = rng.choice(["top", "right", "bottom", "left"])
@@ -729,6 +730,10 @@ def generate_sample(options: SampleOptions, seed: int) -> tuple:
         postit_layer[:] = postit_color
         postit_alpha = polygon_mask(postit_scan, scan_w, scan_h)
         scan = composite(scan, postit_layer, postit_alpha)
+        # 포스트잇이 넘버링을 가리면 넘버링을 읽을 수 없으므로 정답에 표시한다
+        numbering_scan = transform_points(placement, layout.numbering_box).astype(np.float32)
+        covered_area, _ = cv2.intersectConvexConvex(numbering_scan, postit_scan.astype(np.float32))
+        numbering_covered = covered_area > 0
 
     # 스캐너 효과: 약한 흐림과 잡음
     scan = cv2.GaussianBlur(scan, (0, 0), rng.uniform(0.5, 1.0))
@@ -752,7 +757,7 @@ def generate_sample(options: SampleOptions, seed: int) -> tuple:
         "numbering": {
             "text": layout.numbering_text,
             "box": numbering_box_scan.round(2).tolist(),
-            "hard": layout.numbering_hard,
+            "hard": bool(layout.numbering_hard or numbering_covered),
             "faint": options.stamp_faint,
         },
         "shadow": None if shadow_polygon is None else {

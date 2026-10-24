@@ -229,6 +229,39 @@ def write_report(records: list, report_path: Path) -> None:
             f"- 평균 처리 시간: {np.mean([record['elapsed'] for record in records]):.2f}초/장",
         ]
 
+    # 완료 파일 신뢰도: 완료로 분류된 파일에 문제가 없는지 (가장 중요)
+    done_normal = [record for record in normal if record["status"] == STATUS_DONE]
+    done_overlap = [record for record in records if "angle_error" not in record and record["status"] == STATUS_DONE]
+    problem_counts = {
+        "틀린 넘버링": sum(not record["numbering_ok"] for record in done_normal),
+        "글자 잘림": sum(not record["words_ok"] for record in done_normal),
+        "넘버링 1mm 부족": sum(not record["numbering_margin_ok"] for record in done_normal),
+        "기울기 1° 초과": sum(not record["angle_ok"] for record in done_normal),
+    }
+    problem_files = sum(
+        not (record["numbering_ok"] and record["words_ok"] and record["numbering_margin_ok"] and record["angle_ok"])
+        for record in done_normal
+    )
+    loose = sum(not record["tight_ok"] for record in done_normal)
+    lines += [
+        "",
+        "## 완료 파일 신뢰도 (가장 중요한 지표)",
+        "",
+        f"- 겹치지 않은 문서 {len(normal)}장 중 완료로 자동 처리: {len(done_normal)}장 (자동 처리율 {len(done_normal) / max(len(normal), 1) * 100:.1f}%)",
+        f"- 완료 파일 중 문제가 있는 파일: {problem_files}장 ({', '.join(f'{name} {count}' for name, count in problem_counts.items())})",
+        f"- 완료 파일 중 정답보다 여백을 1.5mm 넘게 남긴 파일 (내용 손실 없음): {loose}장",
+        f"- 겹친 문서를 완료로 처리: {len(done_overlap)}장 / 겹친 문서 {total - len(normal)}장",
+    ]
+    reason_counts = defaultdict(int)
+    for record in records:
+        if record["status"] != STATUS_DONE and record["reasons"]:
+            for reason in record["reasons"].split(" / "):
+                reason_counts[reason.split(" (")[0].split(" - ")[0]] += 1
+    if reason_counts:
+        lines += ["", "## 검수필요로 보낸 사유", "", "| 사유 | 장수 |", "|---|---|"]
+        for reason, count in sorted(reason_counts.items(), key=lambda item: -item[1]):
+            lines.append(f"| {reason} | {count} |")
+
     # 특징별 통과율
     by_feature = defaultdict(list)
     for record in records:
@@ -249,6 +282,31 @@ def write_report(records: list, report_path: Path) -> None:
     report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def load_records(csv_path: Path) -> list:
+    """정확도 결과표(CSV)를 읽어 보고서용 기록으로 되돌린다."""
+    records = []
+    with open(csv_path, encoding="utf-8-sig") as handle:
+        for row in csv.DictReader(handle):
+            record = {}
+            for key, value in row.items():
+                # CASE: 빈 칸 → 그 항목이 없던 기록 (겹친 문서는 세부 지표가 없음)
+                if value == "":
+                    if key in ("reasons", "numbering_read", "tight_detail"):
+                        record[key] = ""
+                    continue
+                # CASE: 참/거짓
+                if value in ("True", "False"):
+                    record[key] = value == "True"
+                    continue
+                # CASE: 숫자 (넘버링·파일명은 글자로 둔다)
+                try:
+                    record[key] = value if key in ("numbering_truth", "numbering_read", "file") else float(value)
+                except ValueError:
+                    record[key] = value
+            records.append(record)
+    return records
+
+
 def main() -> None:
     """명령줄 인자를 받아 정확도를 측정한다."""
     parser = argparse.ArgumentParser(description="합성 이미지 정확도 측정")
@@ -257,7 +315,14 @@ def main() -> None:
     parser.add_argument("--failures", default=None, help="실패한 경우 확인용 이미지를 저장할 폴더")
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     parser.add_argument("--only", nargs="*", default=None, help="특정 파일만 (예: sample_003.jpg)")
+    parser.add_argument("--from-csv", default=None, help="이미 측정한 결과(CSV)로 보고서만 다시 쓴다")
     args = parser.parse_args()
+
+    # CASE: 측정은 다시 하지 않고 기존 결과표로 보고서만 다시 쓴다
+    if args.from_csv:
+        write_report(load_records(Path(args.from_csv)), Path(args.report))
+        print(Path(args.report).read_text(encoding="utf-8"))
+        return
 
     images = sorted(Path(args.data).glob("*.jpg"))
     # CASE: 특정 파일만 검사

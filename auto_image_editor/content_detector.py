@@ -2,7 +2,7 @@
 
 자를 때 글자가 잘리지 않게 하기 위해, 문서 안의 잉크(주변보다 어두운 가는 획)를 찾는다.
 - 문서 색이 주황·갈색이어도 동작하도록 주변 밝기와 비교한다 (블랙햇 연산).
-- 그림자(경계선) 띠 안의 글자는, 변을 따라 길게 이어지는 그림자와 구별하기 위해
+- 종이 바로 바깥 띠(종이 위까지 걸친 그림자 등) 안의 글자는, 변을 따라 길게 이어지는 그림자와 구별하기 위해
   변 방향으로 긴 커널을 써서 찾는다.
 - 결과는 원본 작업 좌표의 볼록 껍질 점들이다. 어떤 각도로 돌려도 글자를 감싸는 상자는
   이 점들만으로 정확히 구할 수 있어, 기울기를 다시 맞춰 볼 때 다시 계산할 필요가 없다.
@@ -30,7 +30,7 @@ def remove_small_components(mask: np.ndarray, min_area_px: int) -> np.ndarray:
 def detect_content_points(
     work_bgr: np.ndarray,
     paper_mask: np.ndarray,
-    shadow_band_masks: dict,
+    edge_band_masks: dict,
     paper_angle_deg: float,
     px_per_mm: float,
 ) -> np.ndarray:
@@ -48,9 +48,9 @@ def detect_content_points(
     blackhat = cv2.morphologyEx(gray_rotated, cv2.MORPH_BLACKHAT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size)))
     ink = ((blackhat > INK_THRESHOLD) & (paper_inner > 0)).astype(np.uint8) * 255
 
-    # 그림자 띠 안의 글자: 그림자는 변을 따라 길게 이어지므로 변 방향 긴 커널로 닫으면 그림자는 남고 글자만 빠진다
+    # 종이 바로 바깥 띠(그림자 등) 안의 글자: 그림자는 변을 따라 길게 이어지므로 변 방향 긴 커널로 닫으면 그림자는 남고 글자만 빠진다
     long_size = max(9, int(round(6.0 * px_per_mm)) | 1)
-    for side, band_mask in shadow_band_masks.items():
+    for side, band_mask in edge_band_masks.items():
         band_rotated = cv2.warpAffine(band_mask, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
         # 종이 영역을 줄인 폭만큼 띠를 안쪽으로 넓혀, 그림자 경계에 걸친 글자 끝도 놓치지 않게 한다
         band_rotated = cv2.dilate(band_rotated, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_size * 2 + 1, erode_size * 2 + 1)))

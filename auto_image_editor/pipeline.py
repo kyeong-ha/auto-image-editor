@@ -120,7 +120,15 @@ def read_numbering(
         return region, to_caller
 
     paper_box = paper_box_in_frame(paper_mask, frame)
-    result = find_numbering(reader, extract_region, paper_box, work_px_per_mm * factor, settings.numbering_min_score)
+    result = find_numbering(
+        reader,
+        extract_region,
+        paper_box,
+        work_px_per_mm * factor,
+        settings.numbering_min_score,
+        settings.numbering_zone_width_mm,
+        settings.numbering_zone_height_mm,
+    )
     return result
 
 
@@ -156,6 +164,15 @@ def decide_status(
     # CASE: 넘버링을 읽었지만 확신도가 낮음
     elif numbering.score < settings.numbering_min_score:
         reasons.append(f"넘버링 확신도 낮음 ({numbering.text}, {numbering.score:.2f})")
+    # CASE: 넘버링 주변에 다른 글자가 있음 (본문 숫자를 잘못 읽었을 수 있음)
+    elif not numbering.isolated:
+        reasons.append(f"넘버링 주변에 다른 글자가 있어 본문 숫자일 수 있음 ({numbering.text})")
+    # CASE: 넘버링이 모서리 구역(도장 자리) 밖에 있음 (쪽번호·날짜 같은 본문 숫자일 수 있음)
+    elif not numbering.in_corner_zone:
+        reasons.append(f"넘버링이 모서리 구역 밖에 있어 본문 숫자일 수 있음 ({numbering.text})")
+    # CASE: 서로 다른 넘버링 후보가 여러 모서리에서 나옴
+    elif numbering.ambiguous:
+        reasons.append(f"넘버링 후보가 여러 개임 ({numbering.text} 외)")
     # CASE: 넘버링이 모서리가 아닌 곳에서만 발견됨 (본문 숫자를 잘못 읽었을 수 있음)
     elif numbering.region_name.startswith("문서 전체"):
         reasons.append(f"넘버링 위치가 일반적이지 않음 ({numbering.text})")
@@ -207,7 +224,7 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
         # 변으로 정할 수 없음 → 넘버링 글자줄 기준 (대략적인 기울기로 세운 뒤 넘버링을 찾는다)
         numbering = read_numbering(reader, full_bgr, mapping, detection.paper_mask, detection.coarse_angle_deg, work_px_per_mm, settings)
         # CASE 1: 넘버링을 믿을 만하게 읽음 → 넘버링 글자줄 기준
-        if numbering is not None and numbering.score >= settings.numbering_min_score:
+        if numbering is not None and numbering.score >= settings.numbering_min_score and numbering.trustworthy:
             angle = detection.coarse_angle_deg + numbering.angle_deg
             decision = AngleDecision(angle, angle_selector.BASIS_NUMBERING, f"넘버링 {numbering.text} 글자줄", True)
             result.notes.append("넘버링 기준으로 기울기 보정 (도장 자체가 기울어 찍혔을 수 있음)")
@@ -219,7 +236,7 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     numbering = read_numbering(reader, full_bgr, mapping, detection.paper_mask, decision.angle_deg, work_px_per_mm, settings) or numbering
 
     # 6. 글자 영역
-    content_points = detect_content_points(work_bgr, detection.paper_mask, detection.shadow_band_masks, decision.angle_deg, work_px_per_mm)
+    content_points = detect_content_points(work_bgr, detection.paper_mask, detection.edge_band_masks, decision.angle_deg, work_px_per_mm)
 
     # 7. 자를 영역
     plan = plan_crop(

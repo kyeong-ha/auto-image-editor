@@ -25,24 +25,39 @@ CHARACTER_FIXES = {
     "−": "-", "–": "-", "—": "-", "_": "-", "~": "-", "一": "-", "ー": "-",
 }
 
-# 넘버링을 찾아볼 영역 (문서 크기에 대한 비율: x0, y0, x1, y1)와 기준 모서리
+# 넘버링을 찾아볼 영역 (문서 크기에 대한 비율: x0, y0, x1, y1), 기준 모서리,
+# 도장 구역 방향 (가로: 1=오른쪽 끝, 0=왼쪽 끝 / 세로: 1=아래 끝, 0=위 끝).
+# 도장 구역이 None인 영역(하단 가운데: 쪽번호가 흔한 자리, 문서 전체)에서 찾은 숫자는 믿지 않고 검수 대상으로 보낸다.
 SEARCH_REGIONS = [
-    ("우측 하단", (0.55, 0.78, 1.0, 1.0), (1.0, 1.0)),
-    ("좌측 하단", (0.0, 0.78, 0.45, 1.0), (0.0, 1.0)),
-    ("우측 상단", (0.55, 0.0, 1.0, 0.22), (1.0, 0.0)),
-    ("좌측 상단", (0.0, 0.0, 0.45, 0.22), (0.0, 0.0)),
-    ("하단 가운데", (0.25, 0.78, 0.75, 1.0), (0.5, 1.0)),
-    ("문서 전체", (0.0, 0.0, 1.0, 1.0), (1.0, 1.0)),
+    ("우측 하단", (0.55, 0.78, 1.0, 1.0), (1.0, 1.0), (1, 1)),
+    ("좌측 하단", (0.0, 0.78, 0.45, 1.0), (0.0, 1.0), (0, 1)),
+    ("우측 상단", (0.55, 0.0, 1.0, 0.22), (1.0, 0.0), (1, 0)),
+    ("좌측 상단", (0.0, 0.0, 0.45, 0.22), (0.0, 0.0), (0, 0)),
+    ("하단 가운데", (0.25, 0.78, 0.75, 1.0), (0.5, 1.0), None),
+    ("문서 전체", (0.0, 0.0, 1.0, 1.0), (1.0, 1.0), None),
 ]
 
 
 @dataclass
 class OcrItem:
-    """OCR로 읽은 글자 한 덩어리."""
+    """OCR로 찾은 글자 한 덩어리."""
 
     box: np.ndarray  # 네 꼭짓점 (입력 이미지 좌표)
-    text: str
+    text: str | None  # 읽은 글자 (긴 줄처럼 넘버링일 수 없어 읽지 않은 덩어리는 None)
     score: float
+
+
+# 넘버링 후보로 읽어 볼 글자 상자의 최대 가로세로 비 (이보다 긴 상자는 본문 줄이라 읽지 않는다)
+MAX_CANDIDATE_ASPECT = 9.0
+
+
+def crop_text_box(image_bgr: np.ndarray, box: np.ndarray) -> np.ndarray:
+    """글자 상자(네 꼭짓점)를 똑바른 직사각형 이미지로 잘라 낸다."""
+    width = int(round(max(np.linalg.norm(box[0] - box[1]), np.linalg.norm(box[2] - box[3]))))
+    height = int(round(max(np.linalg.norm(box[0] - box[3]), np.linalg.norm(box[1] - box[2]))))
+    target = np.float32([[0, 0], [width, 0], [width, height], [0, height]])
+    matrix = cv2.getPerspectiveTransform(box.astype(np.float32), target)
+    return cv2.warpPerspective(image_bgr, matrix, (max(width, 1), max(height, 1)), borderMode=cv2.BORDER_REPLICATE)
 
 
 @dataclass
@@ -54,6 +69,14 @@ class NumberingResult:
     polygon: np.ndarray  # 넘버링 영역 네 꼭짓점 (호출한 쪽이 넘겨 준 좌표계)
     region_name: str
     angle_deg: float  # 넘버링 글자줄의 기울기 (넘겨 준 이미지 기준)
+    isolated: bool = True  # 주변(옆·위·아래)에 다른 글자가 없는지 (본문 숫자와 구별)
+    in_corner_zone: bool = True  # 문서 모서리 구역(도장이 찍히는 자리) 안에 있는지
+    ambiguous: bool = False  # 서로 다른 넘버링 후보가 여러 모서리에서 나왔는지
+
+    @property
+    def trustworthy(self) -> bool:
+        """본문 숫자가 아니라 넘버링 도장이라고 믿을 만한지 (확신도는 따로 본다)."""
+        return self.isolated and self.in_corner_zone and not self.ambiguous
 
 
 def model_directory() -> Path:
@@ -107,18 +130,38 @@ class NumberingReader:
         return self._engine
 
     def read_items(self, image_bgr: np.ndarray) -> list:
-        """이미지에서 글자 덩어리들을 읽는다."""
+        """이미지에서 글자 덩어리들의 위치를 찾고, 넘버링이 될 수 있는 짧은 덩어리만 글자를 읽는다.
+
+        주변 글자 확인에는 위치만 있으면 되므로, 긴 본문 줄은 읽지 않아 시간을 아낀다.
+        """
         height, width = image_bgr.shape[:2]
         # CASE: 아주 좁거나 길쭉한 이미지 → OCR이 이미지를 크게 늘려 메모리를 많이 쓰므로 읽지 않는다
         if min(height, width) < 16 or max(height, width) > 25 * min(height, width):
             return []
-        result = self._get_engine()(image_bgr)
+        engine = self._get_engine()
+        detected = engine(image_bgr, use_det=True, use_cls=False, use_rec=False)
         # CASE: 글자를 하나도 못 찾음
-        if result is None or result.boxes is None or result.txts is None:
+        if detected is None or detected.boxes is None or len(detected.boxes) == 0:
             return []
+        boxes = [np.asarray(box, dtype=np.float64) for box in detected.boxes]
+        short_indexes = []
+        for index, box in enumerate(boxes):
+            box_width = max(np.linalg.norm(box[0] - box[1]), np.linalg.norm(box[2] - box[3]))
+            box_height = max(np.linalg.norm(box[0] - box[3]), np.linalg.norm(box[1] - box[2]), 1.0)
+            # CASE: 짧은 상자 → 넘버링일 수 있으니 읽는다
+            if box_width / box_height <= MAX_CANDIDATE_ASPECT:
+                short_indexes.append(index)
+        texts = {}
+        if short_indexes:
+            from rapidocr.ch_ppocr_rec.typings import TextRecInput
+
+            crops = [crop_text_box(image_bgr, boxes[index]) for index in short_indexes]
+            recognized = engine._load_rec_model()(TextRecInput(img=crops, return_word_box=False))
+            for index, text, score in zip(short_indexes, recognized.txts, recognized.scores):
+                texts[index] = (str(text), float(score))
         return [
-            OcrItem(box=np.asarray(box, dtype=np.float64), text=str(text), score=float(score))
-            for box, text, score in zip(result.boxes, result.txts, result.scores)
+            OcrItem(box=box, text=texts[index][0] if index in texts else None, score=texts[index][1] if index in texts else 0.0)
+            for index, box in enumerate(boxes)
         ]
 
 
@@ -143,22 +186,28 @@ def enhanced_variants(image_bgr: np.ndarray, stroke_px: float) -> list:
 
 
 def is_isolated(item: OcrItem, items: list) -> bool:
-    """글자 덩어리 옆(같은 줄)에 다른 글자가 바로 붙어 있지 않은지 확인한다."""
+    """글자 덩어리 주변(같은 줄 옆, 바로 윗줄·아랫줄)에 다른 글자가 없는지 확인한다.
+
+    도장은 여백에 따로 찍히지만, 본문 숫자는 같은 줄이나 위·아래 줄에 다른 글자가 있다.
+    """
     height = max(np.ptp(item.box[:, 1]), 1.0)
     x0, x1 = item.box[:, 0].min(), item.box[:, 0].max()
-    y_center = item.box[:, 1].mean()
+    y0, y1 = item.box[:, 1].min(), item.box[:, 1].max()
+    y_center = (y0 + y1) / 2
     for other in items:
-        # CASE: 자기 자신 → 건너뜀
-        if other is item:
-            continue
-        other_y = other.box[:, 1].mean()
-        # CASE: 다른 줄의 글자 → 상관없음
-        if abs(other_y - y_center) > height * 0.8:
+        # CASE: 자기 자신이거나, 읽었는데 글자가 없는 덩어리 → 건너뜀 (읽지 않은 긴 줄은 글자로 본다)
+        if other is item or (other.text is not None and not any(character.isalnum() for character in other.text)):
             continue
         other_x0, other_x1 = other.box[:, 0].min(), other.box[:, 0].max()
-        gap = max(other_x0 - x1, x0 - other_x1)
+        other_y0, other_y1 = other.box[:, 1].min(), other.box[:, 1].max()
+        horizontal_gap = max(other_x0 - x1, x0 - other_x1)
+        vertical_gap = max(other_y0 - y1, y0 - other_y1)
+        same_row = abs((other_y0 + other_y1) / 2 - y_center) <= height * 0.8
         # CASE: 같은 줄에 바로 붙은 글자가 있음 → 본문 일부일 수 있음
-        if gap < height * 1.5:
+        if same_row and horizontal_gap < height * 1.5:
+            return False
+        # CASE: 바로 윗줄·아랫줄에 겹쳐 놓인 글자가 있음 → 문단 안의 숫자일 수 있음
+        if horizontal_gap < height * 0.5 and vertical_gap < height * 0.8:
             return False
     return True
 
@@ -221,29 +270,62 @@ def tighten_to_ink(image_bgr: np.ndarray, box: np.ndarray, stroke_px: float) -> 
     return np.array([[left, top], [right, top], [right, bottom], [left, bottom]], dtype=np.float64) + [x0, y0]
 
 
-def pick_candidate(items: list, region_size: tuple, anchor: tuple) -> tuple | None:
+def pick_candidate(items: list, core_box: tuple, anchor_point: tuple, zone_box: tuple) -> tuple | None:
     """형식에 맞는 글자 덩어리 중 넘버링으로 가장 그럴듯한 것을 고른다.
 
-    우선순위: 옆에 다른 글자가 없는 것 → 확신도 → 기준 모서리에 가까운 것
+    core_box 안에 중심이 있는 것만 후보로 보고(주변 글자 판단에는 영역 밖 글자도 쓴다),
+    우선순위는 도장답다(모서리 구역 안 + 주변에 글자 없음) → 주변에 글자 없음 → 확신도 → 기준 모서리에 가까움.
+    돌려주는 값: (글자 덩어리, 정리한 문자열, 외따로 찍혔는지, 모서리 구역 안인지) 또는 None
     """
-    width, height = region_size
-    anchor_point = np.array([anchor[0] * width, anchor[1] * height])
-    diagonal = math.hypot(width, height)
+    core_x0, core_y0, core_x1, core_y1 = core_box
+    zone_x0, zone_y0, zone_x1, zone_y1 = zone_box
+    diagonal = math.hypot(core_x1 - core_x0, core_y1 - core_y0)
     best = None
     for item in items:
+        # CASE: 읽지 않은 긴 줄 → 넘버링 후보가 아님
+        if item.text is None:
+            continue
         text = normalize_text(item.text)
         # CASE: 넘버링 형식이 아님 → 후보에서 제외
         if not NUMBERING_PATTERN.match(text):
             continue
-        distance = np.linalg.norm(item.box.mean(axis=0) - anchor_point) / diagonal
-        rank = (is_isolated(item, items), round(item.score, 2), -distance)
+        center_x, center_y = item.box.mean(axis=0)
+        # CASE: 탐색 영역 바깥(주변 확인용으로 넓게 읽은 부분)에 있음 → 후보에서 제외
+        if not (core_x0 <= center_x <= core_x1 and core_y0 <= center_y <= core_y1):
+            continue
+        isolated = is_isolated(item, items)
+        in_zone = zone_x0 <= center_x <= zone_x1 and zone_y0 <= center_y <= zone_y1
+        distance = math.hypot(center_x - anchor_point[0], center_y - anchor_point[1]) / diagonal
+        rank = (isolated and in_zone, isolated, round(item.score, 2), -distance)
         # CASE: 지금까지 후보보다 더 그럴듯함
         if best is None or rank > best[0]:
-            best = (rank, item, text)
+            best = (rank, item, text, isolated, in_zone)
     # CASE: 형식에 맞는 글자가 없음
     if best is None:
         return None
-    return best[1], best[2]
+    return best[1:]
+
+
+def corner_zone(paper_box: tuple, direction: tuple | None, px_per_mm: float, zone_width_mm: float, zone_height_mm: float) -> tuple:
+    """도장이 찍히는 모서리 구역 (바로 세운 좌표계). 구역이 없는 영역이면 빈 구역을 돌려준다."""
+    # CASE: 믿을 만한 도장 구역이 없는 영역 → 어떤 후보도 구역 안에 들지 않도록 빈 구역
+    if direction is None:
+        return (float("inf"), float("inf"), float("-inf"), float("-inf"))
+    paper_x0, paper_y0, paper_x1, paper_y1 = paper_box
+    horizontal, vertical = direction
+    zone_w = zone_width_mm * px_per_mm
+    zone_h = zone_height_mm * px_per_mm
+    # CASE: 가로 방향 (오른쪽 끝 / 왼쪽 끝)
+    if horizontal == 1:
+        x_range = (paper_x1 - zone_w, float("inf"))
+    else:
+        x_range = (float("-inf"), paper_x0 + zone_w)
+    # CASE: 세로 방향 (아래 끝 / 위 끝)
+    if vertical == 1:
+        y_range = (paper_y1 - zone_h, float("inf"))
+    else:
+        y_range = (float("-inf"), paper_y0 + zone_h)
+    return x_range[0], y_range[0], x_range[1], y_range[1]
 
 
 def find_numbering(
@@ -252,43 +334,78 @@ def find_numbering(
     paper_box: tuple,
     px_per_mm: float,
     min_score: float,
+    zone_width_mm: float = 50.0,
+    zone_height_mm: float = 35.0,
 ) -> NumberingResult | None:
     """문서에서 넘버링을 찾는다.
 
     extract_region(x0, y0, x1, y1) → (영역 이미지, 영역 좌표 → 호출한 쪽 좌표 변환 함수)
     paper_box: 바로 세운 좌표계에서의 문서 범위 (x0, y0, x1, y1)
+
+    주변에 다른 글자가 없고(본문 숫자가 아님) 확신도가 충분한 후보를 찾으면 바로 돌려준다.
+    끝까지 그런 후보가 없으면 가장 나은 후보를 돌려주고, 처리 흐름에서 검수 대상으로 보낸다.
     """
     paper_x0, paper_y0, paper_x1, paper_y1 = paper_box
     paper_w, paper_h = paper_x1 - paper_x0, paper_y1 - paper_y0
     extra = 3.0 * px_per_mm
+    context = 12.0 * px_per_mm  # 주변 글자를 보려고 더 넓게 읽는 폭
     stroke_px = 0.5 * px_per_mm
-    best_uncertain = None
+    best_fallback = None
+    confident = []  # 도장답고 확신도도 충분한 후보 (모서리별)
 
-    for region_name, (fx0, fy0, fx1, fy1), anchor in SEARCH_REGIONS:
-        x0 = paper_x0 + fx0 * paper_w - (extra if fx0 == 0.0 else 0)
-        y0 = paper_y0 + fy0 * paper_h - (extra if fy0 == 0.0 else 0)
-        x1 = paper_x0 + fx1 * paper_w + (extra if fx1 == 1.0 else 0)
-        y1 = paper_y0 + fy1 * paper_h + (extra if fy1 == 1.0 else 0)
+    for region_name, (fx0, fy0, fx1, fy1), anchor, zone_direction in SEARCH_REGIONS:
+        # CASE: 모서리에서 확실한 후보를 이미 찾았으면 문서 전체는 보지 않는다
+        if region_name == "문서 전체" and confident:
+            break
+        core_x0 = paper_x0 + fx0 * paper_w - (extra if fx0 == 0.0 else 0)
+        core_y0 = paper_y0 + fy0 * paper_h - (extra if fy0 == 0.0 else 0)
+        core_x1 = paper_x0 + fx1 * paper_w + (extra if fx1 == 1.0 else 0)
+        core_y1 = paper_y0 + fy1 * paper_h + (extra if fy1 == 1.0 else 0)
+        x0 = max(core_x0 - context, paper_x0 - extra)
+        y0 = max(core_y0 - context, paper_y0 - extra)
+        x1 = min(core_x1 + context, paper_x1 + extra)
+        y1 = min(core_y1 + context, paper_y1 + extra)
         region_image, to_caller = extract_region(x0, y0, x1, y1)
-        region_size = (region_image.shape[1], region_image.shape[0])
+        # 읽은 영역 이미지 좌표로 바꾼 탐색 영역과 기준 모서리
+        scale_x = region_image.shape[1] / max(x1 - x0, 1e-6)
+        scale_y = region_image.shape[0] / max(y1 - y0, 1e-6)
+        core_box = ((core_x0 - x0) * scale_x, (core_y0 - y0) * scale_y, (core_x1 - x0) * scale_x, (core_y1 - y0) * scale_y)
+        anchor_point = (
+            core_box[0] + anchor[0] * (core_box[2] - core_box[0]),
+            core_box[1] + anchor[1] * (core_box[3] - core_box[1]),
+        )
+        zone_x0, zone_y0, zone_x1, zone_y1 = corner_zone(paper_box, zone_direction, px_per_mm, zone_width_mm, zone_height_mm)
+        zone_box = ((zone_x0 - x0) * scale_x, (zone_y0 - y0) * scale_y, (zone_x1 - x0) * scale_x, (zone_y1 - y0) * scale_y)
 
         for variant_name, variant in enhanced_variants(region_image, stroke_px):
-            picked = pick_candidate(reader.read_items(variant), region_size, anchor)
+            picked = pick_candidate(reader.read_items(variant), core_box, anchor_point, zone_box)
             # CASE: 이 이미지에서는 넘버링을 못 찾음 → 다음 이미지로
             if picked is None:
                 continue
-            item, text = picked
+            item, text, isolated, in_zone = picked
             result = NumberingResult(
                 text=text,
                 score=item.score,
                 polygon=to_caller(tighten_to_ink(region_image, item.box, stroke_px)),
                 region_name=f"{region_name}({variant_name})",
                 angle_deg=text_line_angle(region_image, item.box),
+                isolated=isolated,
+                in_corner_zone=in_zone,
             )
-            # CASE 1: 확신도가 충분함 → 바로 결정
-            if item.score >= min_score:
-                return result
-            # CASE 2: 확신도가 낮음 → 더 나은 결과가 있는지 계속 찾아보고, 없으면 이것을 돌려준다
-            if best_uncertain is None or item.score > best_uncertain.score:
-                best_uncertain = result
-    return best_uncertain
+            # CASE 1: 도장답고 확신도도 충분함 → 이 모서리는 결정
+            if result.trustworthy and item.score >= min_score:
+                # 우측 하단(가장 흔한 위치)에서 찾으면 바로 끝낸다
+                if region_name == SEARCH_REGIONS[0][0]:
+                    return result
+                confident.append(result)
+                break
+            # CASE 2: 확실하지 않음 → 더 나은 결과를 계속 찾아보고, 없으면 가장 나은 것을 돌려준다
+            if best_fallback is None or (result.trustworthy, isolated, item.score) > (best_fallback.trustworthy, best_fallback.isolated, best_fallback.score):
+                best_fallback = result
+
+    # CASE: 확실한 후보가 있음 → 값이 하나면 그것, 서로 다르면 첫 후보를 돌려주되 검수 대상으로 표시
+    if confident:
+        chosen = confident[0]
+        chosen.ambiguous = len({candidate.text for candidate in confident}) > 1
+        return chosen
+    return best_fallback

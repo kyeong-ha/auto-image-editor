@@ -61,7 +61,7 @@ class PaperDetection:
     overlap_detail: str = ""
     border_touch_ratio: float = 0.0  # 문서 외곽선 중 이미지 끝에 닿은 비율
     shape_reliable: bool = True  # 네 변으로 만든 종이 모양이 정상인지
-    shadow_band_masks: dict = field(default_factory=dict)  # 변 이름 → 그림자 띠 마스크
+    edge_band_masks: dict = field(default_factory=dict)  # 변 이름 → 종이 바로 바깥 가장자리 띠 마스크
 
 
 def to_lab(bgr: np.ndarray) -> np.ndarray:
@@ -762,21 +762,24 @@ def detect_paper(work_bgr: np.ndarray, px_per_mm: float, shadow_min_width_mm: fl
     missing = remove_false_tears(cv2.bitwise_and(quad_mask, cv2.bitwise_not(component)), background_distance_map, px_per_mm)
     paper_mask = cv2.bitwise_and(quad_mask, cv2.bitwise_not(missing))
 
-    # 그림자 띠 마스크 (그림자 아래 글자를 찾을 때 쓴다)
-    shadow_band_masks = {}
-    for side, side_line in sides.items():
-        # CASE: 그림자가 있는 변만
-        if side_line.has_shadow:
-            outer = side_line.line.offset(-(side_line.shadow_width_mm + 0.5) * px_per_mm, toward=paper_center)
-            band_lines = dict(lines)
-            band_lines[side] = outer
-            band_quad = build_quad(band_lines)
-            # CASE: 그림자 띠 모양을 만들 수 있을 때만
-            if band_quad is not None:
-                band = polygon_to_mask(band_quad, component.shape)
-                band = cv2.bitwise_and(band, cv2.bitwise_not(polygon_to_mask(quad, component.shape)))
-                # 다른 변을 따라 생기는 1픽셀 폭 찌꺼기를 지운다
-                shadow_band_masks[side] = cv2.morphologyEx(band, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    # 가장자리 띠 마스크: 종이 모양 바로 바깥의 좁은 띠 중 여백이 아닌 곳.
+    # 종이 위까지 걸친 그림자(검정 바탕에서는 그림자로 판정되지 않을 수 있음) 아래의 글자를 찾을 때 쓴다.
+    edge_band_masks = {}
+    quad_area_mask = polygon_to_mask(quad, component.shape)
+    for side, line in lines.items():
+        side_line = sides.get(side)
+        has_shadow = side_line is not None and side_line.has_shadow
+        band_width_mm = side_line.shadow_width_mm + 0.5 if has_shadow else 3.0
+        band_lines = dict(lines)
+        band_lines[side] = line.offset(-band_width_mm * px_per_mm, toward=paper_center)
+        band_quad = build_quad(band_lines)
+        # CASE: 띠 모양을 만들 수 있을 때만
+        if band_quad is not None:
+            band = polygon_to_mask(band_quad, component.shape)
+            band = cv2.bitwise_and(band, cv2.bitwise_not(quad_area_mask))
+            band = cv2.bitwise_and(band, component)
+            # 다른 변을 따라 생기는 1픽셀 폭 찌꺼기를 지운다
+            edge_band_masks[side] = cv2.morphologyEx(band, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
 
     overlap, overlap_detail = detect_overlap(component, sides, lines, work_lab, background, paper_lab, px_per_mm)
     # CASE: 바깥으로 튀어나온 영역이 없으면, 색이 비슷해 한 덩어리로 붙은 종이의 가장자리를 확인
@@ -802,6 +805,6 @@ def detect_paper(work_bgr: np.ndarray, px_per_mm: float, shadow_min_width_mm: fl
         overlap_suspected=overlap,
         overlap_detail=overlap_detail,
         border_touch_ratio=border_ratio,
-        shadow_band_masks=shadow_band_masks,
+        edge_band_masks=edge_band_masks,
         shape_reliable=shape_reliable,
     )
