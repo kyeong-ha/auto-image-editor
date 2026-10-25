@@ -168,6 +168,10 @@ def evaluate_one(image_path: str, failure_dir: str | None) -> dict:
     if truth["numbering"]["hard"]:
         record["status_ok"] = (result.status == STATUS_DONE and numbering_correct) or result.status == STATUS_REVIEW
         numbering_requirement = True
+    # CASE: 넘버링이 우측 하단이 아님 → 우측 하단만 찾으므로 "넘버링 미인식"으로 검수 폴더에 가야 정답
+    elif options.get("stamp_position", "bottom_right") != "bottom_right":
+        record["status_ok"] = result.status == STATUS_REVIEW
+        numbering_requirement = True
     # CASE: 일반 넘버링 → 완료로 분류되고 정확히 읽어야 정답
     else:
         record["status_ok"] = result.status == STATUS_DONE

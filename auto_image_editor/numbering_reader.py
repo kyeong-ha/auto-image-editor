@@ -31,17 +31,11 @@ CHARACTER_FIXES = {
     "−": "-", "–": "-", "—": "-", "_": "-", "~": "-", "一": "-", "ー": "-",
 }
 
-# 넘버링을 찾아볼 영역 (문서 크기에 대한 비율: x0, y0, x1, y1), 기준 모서리,
-# 도장 구역 방향 (가로: 1=오른쪽 끝, 0=왼쪽 끝 / 세로: 1=아래 끝, 0=위 끝).
-# 도장 구역이 None인 영역(하단 가운데: 쪽번호가 흔한 자리, 문서 전체)에서 찾은 숫자는 믿지 않고 검수 대상으로 보낸다.
-SEARCH_REGIONS = [
-    ("우측 하단", (0.55, 0.78, 1.0, 1.0), (1.0, 1.0), (1, 1)),
-    ("좌측 하단", (0.0, 0.78, 0.45, 1.0), (0.0, 1.0), (0, 1)),
-    ("우측 상단", (0.55, 0.0, 1.0, 0.22), (1.0, 0.0), (1, 0)),
-    ("좌측 상단", (0.0, 0.0, 0.45, 0.22), (0.0, 0.0), (0, 0)),
-    ("하단 가운데", (0.25, 0.78, 0.75, 1.0), (0.5, 1.0), None),
-    ("문서 전체", (0.0, 0.0, 1.0, 1.0), (1.0, 1.0), None),
-]
+# 넘버링은 문서 우측 하단에서만 찾는다. 찾는 영역과 도장 모서리 구역의 크기는 설정(문서 폭·높이에 대한 비율)으로 정한다.
+# 읽을 때는 주변 글자를 확인하려고 찾는 영역보다 이만큼 더 넓게 읽고 (mm),
+SEARCH_CONTEXT_MM = 12.0
+# 종이 끝에 걸쳐 찍힌 도장도 읽도록 종이 밖으로 이만큼 더 본다 (mm)
+SEARCH_OUTSIDE_MM = 3.0
 
 
 @dataclass
@@ -73,16 +67,14 @@ class NumberingResult:
     text: str
     score: float
     polygon: np.ndarray  # 넘버링 영역 네 꼭짓점 (호출한 쪽이 넘겨 준 좌표계)
-    region_name: str
     angle_deg: float  # 넘버링 글자줄의 기울기 (넘겨 준 이미지 기준)
     isolated: bool = True  # 주변(옆·위·아래)에 다른 글자가 없는지 (본문 숫자와 구별)
     in_corner_zone: bool = True  # 문서 모서리 구역(도장이 찍히는 자리) 안에 있는지
-    ambiguous: bool = False  # 서로 다른 넘버링 후보가 여러 모서리에서 나왔는지
 
     @property
     def trustworthy(self) -> bool:
         """본문 숫자가 아니라 넘버링 도장이라고 믿을 만한지 (확신도는 따로 본다)."""
-        return self.isolated and self.in_corner_zone and not self.ambiguous
+        return self.isolated and self.in_corner_zone
 
 
 def model_directory() -> Path:
@@ -321,26 +313,21 @@ def pick_candidate(items: list, core_box: tuple, anchor_point: tuple, zone_box: 
     return best[1:]
 
 
-def corner_zone(paper_box: tuple, direction: tuple | None, px_per_mm: float, zone_width_mm: float, zone_height_mm: float) -> tuple:
-    """도장이 찍히는 모서리 구역 (바로 세운 좌표계). 구역이 없는 영역이면 빈 구역을 돌려준다."""
-    # CASE: 믿을 만한 도장 구역이 없는 영역 → 어떤 후보도 구역 안에 들지 않도록 빈 구역
-    if direction is None:
-        return (float("inf"), float("inf"), float("-inf"), float("-inf"))
+def bottom_right_area(paper_box: tuple, width_ratio: float, height_ratio: float) -> tuple:
+    """문서 우측 하단에서 폭·높이의 비율만큼 차지하는 영역 (바로 세운 좌표계 x0, y0, x1, y1).
+
+    문서 크기에 대한 비율이라 세로·가로 문서와 다른 종이 크기에서도 같은 자리를 가리킨다.
+    비율은 0~1로 제한한다 (설정 파일에 1보다 큰 값을 적어도 문서 밖으로 나가지 않게).
+    """
+    width_ratio = min(max(width_ratio, 0.0), 1.0)
+    height_ratio = min(max(height_ratio, 0.0), 1.0)
     paper_x0, paper_y0, paper_x1, paper_y1 = paper_box
-    horizontal, vertical = direction
-    zone_w = zone_width_mm * px_per_mm
-    zone_h = zone_height_mm * px_per_mm
-    # CASE: 가로 방향 (오른쪽 끝 / 왼쪽 끝)
-    if horizontal == 1:
-        x_range = (paper_x1 - zone_w, float("inf"))
-    else:
-        x_range = (float("-inf"), paper_x0 + zone_w)
-    # CASE: 세로 방향 (아래 끝 / 위 끝)
-    if vertical == 1:
-        y_range = (paper_y1 - zone_h, float("inf"))
-    else:
-        y_range = (float("-inf"), paper_y0 + zone_h)
-    return x_range[0], y_range[0], x_range[1], y_range[1]
+    return (
+        paper_x1 - width_ratio * (paper_x1 - paper_x0),
+        paper_y1 - height_ratio * (paper_y1 - paper_y0),
+        paper_x1,
+        paper_y1,
+    )
 
 
 def find_numbering(
@@ -349,78 +336,61 @@ def find_numbering(
     paper_box: tuple,
     px_per_mm: float,
     min_score: float,
-    zone_width_mm: float = 50.0,
-    zone_height_mm: float = 35.0,
+    search_ratio: tuple = (0.40, 0.25),
+    zone_ratio: tuple = (0.25, 0.15),
 ) -> NumberingResult | None:
-    """문서에서 넘버링을 찾는다.
+    """문서 우측 하단에서 넘버링을 찾는다. 다른 위치는 찾지 않는다.
 
     extract_region(x0, y0, x1, y1) → (영역 이미지, 영역 좌표 → 호출한 쪽 좌표 변환 함수)
     paper_box: 바로 세운 좌표계에서의 문서 범위 (x0, y0, x1, y1)
+    px_per_mm: paper_box 좌표계에서 1mm의 픽셀 수
+    search_ratio: 찾는 영역 (문서 폭의 비율, 문서 높이의 비율)
+    zone_ratio: 도장이라고 믿을 모서리 구역 (문서 폭의 비율, 문서 높이의 비율)
 
     주변에 다른 글자가 없고(본문 숫자가 아님) 확신도가 충분한 후보를 찾으면 바로 돌려준다.
-    끝까지 그런 후보가 없으면 가장 나은 후보를 돌려주고, 처리 흐름에서 검수 대상으로 보낸다.
+    그런 후보가 없으면 가장 나은 후보를 돌려주고(처리 흐름에서 검수 대상으로 보낸다), 후보가 아예 없으면 None.
     """
     paper_x0, paper_y0, paper_x1, paper_y1 = paper_box
-    paper_w, paper_h = paper_x1 - paper_x0, paper_y1 - paper_y0
-    extra = 3.0 * px_per_mm
-    context = 12.0 * px_per_mm  # 주변 글자를 보려고 더 넓게 읽는 폭
-    stroke_px = 0.5 * px_per_mm
-    best_fallback = None
-    confident = []  # 도장답고 확신도도 충분한 후보 (모서리별)
+    outside = SEARCH_OUTSIDE_MM * px_per_mm
+    context = SEARCH_CONTEXT_MM * px_per_mm
+    search_x0, search_y0, _, _ = bottom_right_area(paper_box, *search_ratio)
+    # 후보로 볼 영역: 찾는 영역 + 종이 밖으로 조금 (종이 끝에 걸친 도장)
+    core_x0, core_y0, core_x1, core_y1 = search_x0, search_y0, paper_x1 + outside, paper_y1 + outside
+    # 읽는 영역: 후보 영역 둘레의 글자까지 (본문 숫자인지 판단용)
+    x0 = max(core_x0 - context, paper_x0 - outside)
+    y0 = max(core_y0 - context, paper_y0 - outside)
+    x1, y1 = core_x1, core_y1
+    region_image, to_caller = extract_region(x0, y0, x1, y1)
 
-    for region_name, (fx0, fy0, fx1, fy1), anchor, zone_direction in SEARCH_REGIONS:
-        # CASE: 모서리에서 확실한 후보를 이미 찾았으면 문서 전체는 보지 않는다
-        if region_name == "문서 전체" and confident:
-            break
-        core_x0 = paper_x0 + fx0 * paper_w - (extra if fx0 == 0.0 else 0)
-        core_y0 = paper_y0 + fy0 * paper_h - (extra if fy0 == 0.0 else 0)
-        core_x1 = paper_x0 + fx1 * paper_w + (extra if fx1 == 1.0 else 0)
-        core_y1 = paper_y0 + fy1 * paper_h + (extra if fy1 == 1.0 else 0)
-        x0 = max(core_x0 - context, paper_x0 - extra)
-        y0 = max(core_y0 - context, paper_y0 - extra)
-        x1 = min(core_x1 + context, paper_x1 + extra)
-        y1 = min(core_y1 + context, paper_y1 + extra)
-        region_image, to_caller = extract_region(x0, y0, x1, y1)
-        # 읽은 영역 이미지 좌표로 바꾼 탐색 영역과 기준 모서리
-        scale_x = region_image.shape[1] / max(x1 - x0, 1e-6)
-        scale_y = region_image.shape[0] / max(y1 - y0, 1e-6)
-        core_box = ((core_x0 - x0) * scale_x, (core_y0 - y0) * scale_y, (core_x1 - x0) * scale_x, (core_y1 - y0) * scale_y)
-        anchor_point = (
-            core_box[0] + anchor[0] * (core_box[2] - core_box[0]),
-            core_box[1] + anchor[1] * (core_box[3] - core_box[1]),
+    # 읽은 영역 이미지 좌표로 바꾼 후보 영역·기준 모서리·도장 구역
+    scale_x = region_image.shape[1] / max(x1 - x0, 1e-6)
+    scale_y = region_image.shape[0] / max(y1 - y0, 1e-6)
+    core_box = ((core_x0 - x0) * scale_x, (core_y0 - y0) * scale_y, (core_x1 - x0) * scale_x, (core_y1 - y0) * scale_y)
+    anchor_point = (core_box[2], core_box[3])
+    zone_x0, zone_y0, _, _ = bottom_right_area(paper_box, *zone_ratio)
+    zone_box = ((zone_x0 - x0) * scale_x, (zone_y0 - y0) * scale_y, float("inf"), float("inf"))
+    # 도장 획 굵기 (약 0.5mm)를 읽은 영역 이미지의 픽셀 수로
+    stroke_px = 0.5 * px_per_mm * scale_x
+
+    best = None
+    for _, variant in enhanced_variants(region_image, stroke_px):
+        picked = pick_candidate(reader.read_items(variant), core_box, anchor_point, zone_box)
+        # CASE: 이 이미지에서는 넘버링을 못 찾음 → 다음 이미지로
+        if picked is None:
+            continue
+        item, text, isolated, in_zone = picked
+        result = NumberingResult(
+            text=text,
+            score=item.score,
+            polygon=to_caller(tighten_to_ink(region_image, item.box, stroke_px)),
+            angle_deg=text_line_angle(region_image, item.box),
+            isolated=isolated,
+            in_corner_zone=in_zone,
         )
-        zone_x0, zone_y0, zone_x1, zone_y1 = corner_zone(paper_box, zone_direction, px_per_mm, zone_width_mm, zone_height_mm)
-        zone_box = ((zone_x0 - x0) * scale_x, (zone_y0 - y0) * scale_y, (zone_x1 - x0) * scale_x, (zone_y1 - y0) * scale_y)
-
-        for variant_name, variant in enhanced_variants(region_image, stroke_px):
-            picked = pick_candidate(reader.read_items(variant), core_box, anchor_point, zone_box)
-            # CASE: 이 이미지에서는 넘버링을 못 찾음 → 다음 이미지로
-            if picked is None:
-                continue
-            item, text, isolated, in_zone = picked
-            result = NumberingResult(
-                text=text,
-                score=item.score,
-                polygon=to_caller(tighten_to_ink(region_image, item.box, stroke_px)),
-                region_name=f"{region_name}({variant_name})",
-                angle_deg=text_line_angle(region_image, item.box),
-                isolated=isolated,
-                in_corner_zone=in_zone,
-            )
-            # CASE 1: 도장답고 확신도도 충분함 → 이 모서리는 결정
-            if result.trustworthy and item.score >= min_score:
-                # 우측 하단(가장 흔한 위치)에서 찾으면 바로 끝낸다
-                if region_name == SEARCH_REGIONS[0][0]:
-                    return result
-                confident.append(result)
-                break
-            # CASE 2: 확실하지 않음 → 더 나은 결과를 계속 찾아보고, 없으면 가장 나은 것을 돌려준다
-            if best_fallback is None or (result.trustworthy, isolated, item.score) > (best_fallback.trustworthy, best_fallback.isolated, best_fallback.score):
-                best_fallback = result
-
-    # CASE: 확실한 후보가 있음 → 값이 하나면 그것, 서로 다르면 첫 후보를 돌려주되 검수 대상으로 표시
-    if confident:
-        chosen = confident[0]
-        chosen.ambiguous = len({candidate.text for candidate in confident}) > 1
-        return chosen
-    return best_fallback
+        # CASE 1: 도장답고 확신도도 충분함 → 바로 끝낸다
+        if result.trustworthy and item.score >= min_score:
+            return result
+        # CASE 2: 확실하지 않음 → 다른 보정 이미지에서 더 나은 결과를 찾아보고, 없으면 가장 나은 것을 돌려준다
+        if best is None or (result.trustworthy, isolated, item.score) > (best.trustworthy, best.isolated, best.score):
+            best = result
+    return best

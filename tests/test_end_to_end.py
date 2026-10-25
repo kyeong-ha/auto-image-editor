@@ -23,6 +23,8 @@ CASES = {
         angle_deg=2.5, shape="torn_small", paper_color_name="mino", background_color_name="mino_similar",
         paper_opacity=0.88, fibers=True, show_through=True,
     ),
+    # 가로 문서: 넘버링 영역이 문서 크기에 대한 비율이라 가로 문서의 우측 하단 도장도 찾는다
+    "가로문서": SampleOptions(angle_deg=-2.0, paper_size_mm=(297.0, 210.0), paper_color_name="white", background_color_name="dark_gray"),
 }
 
 
@@ -77,3 +79,17 @@ def test_overlapping_documents_go_to_review(tmp_path, reader):
     save_sample(image, truth, path, 92)
     result = process_loaded(read_image(path, 300), Settings(), reader, path)
     assert result.status == STATUS_REVIEW, (seed, result.reasons)
+
+
+def test_numbering_outside_bottom_right_is_not_found(tmp_path, reader):
+    """넘버링은 우측 하단에서만 찾으므로, 좌측 상단에 찍힌 넘버링은 '넘버링 미인식'으로 검수 대상이다."""
+    options = SampleOptions(angle_deg=1.5, stamp_position="top_left", paper_color_name="white", background_color_name="mid_gray")
+    image, truth = generate_sample(options, seed=3031)
+    path = tmp_path / "좌측상단.jpg"
+    save_sample(image, truth, path, 92)
+    result = process_loaded(read_image(path, 300), Settings(), reader, path)
+    # 좌측 상단의 진짜 넘버링은 읽지 않고, 넘버링 문제로 검수 대상이 된다
+    # (운영체제 글꼴에 따라 우측 하단 본문 숫자를 후보로 읽을 수도 있지만 그때도 믿지 않아 검수 대상이다)
+    assert result.status == STATUS_REVIEW, result.reasons
+    assert result.numbering != truth["numbering"]["text"]
+    assert any("넘버링" in reason for reason in result.reasons), result.reasons

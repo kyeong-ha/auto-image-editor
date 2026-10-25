@@ -39,10 +39,14 @@ class Settings:
     numbering_margin_mm: float = 1.0
     # 넘버링 인식 결과를 믿을 최소 확신도 (0~1)
     numbering_min_score: float = 0.80
-    # 넘버링 도장이 찍히는 모서리 구역: 가로 끝에서 이 폭, 세로 끝에서 이 높이 안 (mm)
-    # (이 밖에서 찾은 숫자는 쪽번호·날짜 같은 본문 숫자일 수 있어 검수 대상으로 보낸다)
-    numbering_zone_width_mm: float = 50.0
-    numbering_zone_height_mm: float = 35.0
+    # 넘버링을 찾는 영역: 문서 우측 하단에서 문서 폭의 이 비율, 문서 높이의 이 비율 안 (0~1)
+    # (우측 하단만 찾는다. 문서 크기에 대한 비율이라 가로 문서·다른 종이 크기에도 같은 자리를 본다)
+    numbering_search_width_ratio: float = 0.40
+    numbering_search_height_ratio: float = 0.25
+    # 넘버링 도장이라고 믿을 모서리 구역: 문서 우측 하단에서 문서 폭의 이 비율, 문서 높이의 이 비율 안 (0~1)
+    # (찾는 영역 안이어도 이 구역 밖에서 찾은 숫자는 쪽번호·날짜 같은 본문 숫자일 수 있어 검수 대상으로 보낸다)
+    numbering_zone_width_ratio: float = 0.25
+    numbering_zone_height_ratio: float = 0.15
     # 넘버링 상자 한 변 바로 바깥(종이 위 1.5mm 띠)에서 종이 색이 아닌 부분이 이 비율을 넘으면
     # 포스트잇·검정 영역에 일부가 가려졌을 수 있어 검수 대상으로 보낸다
     numbering_surroundings_limit: float = 0.5

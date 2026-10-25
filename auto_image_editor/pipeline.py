@@ -27,7 +27,7 @@ from .content_detector import detect_content_points
 from .crop_planner import CropPlan, make_rotated_frame, plan_crop
 from .geometry import compose_affine, invert_affine, rotation_about, transform_points, translation
 from .image_io import LoadedImage, read_image
-from .numbering_reader import NumberingReader, NumberingResult, find_numbering
+from .numbering_reader import NumberingReader, NumberingResult, bottom_right_area, find_numbering
 from .paper_detector import PaperDetection, detect_paper
 from .settings import STATUS_DONE, STATUS_ERROR, STATUS_REVIEW, Settings
 
@@ -124,10 +124,10 @@ def read_numbering(
         reader,
         extract_region,
         paper_box,
-        work_px_per_mm * factor,
+        work_px_per_mm,  # paper_box가 작업 좌표이므로 작업 좌표 기준 1mm 픽셀 수
         settings.numbering_min_score,
-        settings.numbering_zone_width_mm,
-        settings.numbering_zone_height_mm,
+        (settings.numbering_search_width_ratio, settings.numbering_search_height_ratio),
+        (settings.numbering_zone_width_ratio, settings.numbering_zone_height_ratio),
     )
     return result
 
@@ -201,9 +201,8 @@ def hidden_area_in_main_corner(
     from .paper_detector import to_lab
 
     frame = make_rotated_frame(paper_mask.shape, paper_angle_deg)
-    x0, y0, x1, y1 = paper_box_in_frame(paper_mask, frame)
-    zone_x0 = max(x0, x1 - settings.numbering_zone_width_mm * px_per_mm)
-    zone_y0 = max(y0, y1 - settings.numbering_zone_height_mm * px_per_mm)
+    paper_box = paper_box_in_frame(paper_mask, frame)
+    zone_x0, zone_y0, x1, y1 = bottom_right_area(paper_box, settings.numbering_zone_width_ratio, settings.numbering_zone_height_ratio)
     rotated_bgr = cv2.warpAffine(work_bgr, frame.matrix, frame.size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     rotated_paper = cv2.warpAffine(paper_mask, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
     columns = slice(int(zone_x0), int(math.ceil(x1)))
@@ -234,9 +233,9 @@ def decide_status(
     # CASE: 2장이 겹쳐 스캔된 것으로 보임
     if detection.overlap_suspected:
         reasons.append(f"겹친 문서 의심 - {detection.overlap_detail}")
-    # CASE: 넘버링을 못 읽음
+    # CASE: 넘버링을 못 읽음 (우측 하단만 찾는다)
     if numbering is None:
-        reasons.append("넘버링 미인식")
+        reasons.append("넘버링 미인식 - 우측 하단에서 찾지 못함")
     # CASE: 넘버링을 읽었지만 확신도가 낮음
     elif numbering.score < settings.numbering_min_score:
         reasons.append(f"넘버링 확신도 낮음 ({numbering.text}, {numbering.score:.2f})")
@@ -246,15 +245,9 @@ def decide_status(
     # CASE: 넘버링이 모서리 구역(도장 자리) 밖에 있음 (쪽번호·날짜 같은 본문 숫자일 수 있음)
     elif not numbering.in_corner_zone:
         reasons.append(f"넘버링이 모서리 구역 밖에 있어 본문 숫자일 수 있음 ({numbering.text})")
-    # CASE: 서로 다른 넘버링 후보가 여러 모서리에서 나옴
-    elif numbering.ambiguous:
-        reasons.append(f"넘버링 후보가 여러 개임 ({numbering.text} 외)")
     # CASE: 넘버링 둘레가 종이 색이 아님 (포스트잇에 가려졌거나 검정 영역에 묻혀 일부를 못 읽었을 수 있음)
     elif numbering_off_paper_ratio > settings.numbering_surroundings_limit:
         reasons.append(f"넘버링 주변이 종이 색이 아님 - 가려졌거나 어두운 영역이라 일부를 못 읽었을 수 있음 ({numbering.text})")
-    # CASE: 넘버링이 모서리가 아닌 곳에서만 발견됨 (본문 숫자를 잘못 읽었을 수 있음)
-    elif numbering.region_name.startswith("문서 전체"):
-        reasons.append(f"넘버링 위치가 일반적이지 않음 ({numbering.text})")
     # CASE: 우측 하단(넘버링이 보통 찍히는 곳)에 검정 영역·포스트잇 같은 큰 덩어리가 있음
     # (진짜 넘버링이 그 안에 가려져 못 읽었고, 근처의 다른 숫자를 넘버링으로 잘못 골랐을 수 있음)
     elif main_corner_hidden_ratio > settings.numbering_hidden_corner_limit:

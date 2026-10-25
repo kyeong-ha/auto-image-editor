@@ -169,9 +169,10 @@ PRETEST_CASES = [
     ),
     PretestCase(
         "20_stamp_top_left_low_contrast", "넘버링이 좌측 상단 + 종이와 여백 색이 비슷한 회색",
-        "우측 하단이 아닌 넘버링도 찾는지, 색 차이가 작은 외곽을 찾는지",
+        "넘버링은 우측 하단만 찾으므로 '넘버링 미인식'으로 검수필요에 가는지, 색 차이가 작은 외곽을 찾는지",
         plain(paper_color_name="gray", background_color_name="light_gray", low_contrast=True, stamp_position="top_left",
               angle_deg=-3.5), 1020,
+        STATUS_REVIEW, "넘버링 미인식",
     ),
 ]
 

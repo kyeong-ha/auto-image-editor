@@ -2,9 +2,11 @@
 
 import numpy as np
 
-from auto_image_editor.numbering_reader import OcrItem, SEARCH_REGIONS, corner_zone, find_numbering, is_isolated
+from auto_image_editor.numbering_reader import SEARCH_CONTEXT_MM, OcrItem, bottom_right_area, find_numbering, is_isolated
 
 PX_PER_MM = 10.0
+PORTRAIT = (0, 0, 2100, 2970)  # A4 세로 (1px = 0.1mm)
+LANDSCAPE = (0, 0, 2970, 2100)  # A4 가로
 
 
 def box(x0: float, y0: float, x1: float, y1: float) -> np.ndarray:
@@ -33,21 +35,14 @@ def test_not_isolated_with_word_beside():
     assert not is_isolated(number, [number, word])
 
 
-def test_corner_zone_bottom_right():
-    """우측 하단 구역은 오른쪽 끝 50mm, 아래 끝 35mm 이내다."""
-    x0, y0, x1, y1 = corner_zone((0, 0, 2100, 2970), (1, 1), PX_PER_MM, 50, 35)
-    assert x0 == 2100 - 500 and y0 == 2970 - 350
-    assert x1 == float("inf") and y1 == float("inf")
-
-
-def test_corner_zone_none_is_empty():
-    """믿을 구역이 없는 영역(하단 가운데 등)은 어떤 점도 구역 안에 들지 않는다."""
-    x0, y0, x1, y1 = corner_zone((0, 0, 2100, 2970), None, PX_PER_MM, 50, 35)
-    assert x0 > x1 and y0 > y1
+def test_bottom_right_area_is_ratio_of_document():
+    """우측 하단 영역은 문서 폭·높이에 대한 비율로 정해져 세로·가로 문서에 같은 비율로 적용된다."""
+    assert bottom_right_area(PORTRAIT, 0.25, 0.15) == (2100 - 525, 2970 - 445.5, 2100, 2970)
+    assert bottom_right_area(LANDSCAPE, 0.25, 0.15) == (2970 - 742.5, 2100 - 315, 2970, 2100)
 
 
 class FakeReader:
-    """정해진 영역에서만 글자를 돌려주는 가짜 OCR."""
+    """호출 순서에 따라 정해 둔 글자를 돌려주는 가짜 OCR."""
 
     def __init__(self, items_by_call: dict) -> None:
         self.items_by_call = items_by_call
@@ -60,38 +55,59 @@ class FakeReader:
         return items
 
 
-def run_find(items_by_call: dict):
-    """가짜 OCR로 넘버링 찾기를 실행한다 (영역 좌표 = 문서 좌표, 1px = 0.1mm)."""
+def region_origin(paper_box: tuple) -> tuple:
+    """읽는 영역 이미지의 왼쪽 위가 문서 좌표로 어디인지 (찾는 영역에서 주변 글자 확인 폭만큼 더 넓게 읽는다)."""
+    search_x0, search_y0, _, _ = bottom_right_area(paper_box, 0.40, 0.25)
+    context = SEARCH_CONTEXT_MM * PX_PER_MM
+    return search_x0 - context, search_y0 - context
+
+
+def run_find(paper_box: tuple, document_items: list) -> tuple:
+    """가짜 OCR로 넘버링 찾기를 실행한다. document_items는 문서 좌표의 글자 (원본 이미지 OCR에서만 나온다).
+
+    돌려주는 값: (찾기 결과, OCR 호출 수)
+    """
+    origin_x, origin_y = region_origin(paper_box)
+    items = [OcrItem(item.box - [origin_x, origin_y], item.text, item.score) for item in document_items]
+    reader = FakeReader({0: items})
+
     def extract_region(x0, y0, x1, y1):
         width, height = int(x1 - x0), int(y1 - y0)
         image = np.full((max(height, 20), max(width, 20), 3), 255, dtype=np.uint8)
         return image, lambda points: np.asarray(points) + [x0, y0]
 
-    return find_numbering(FakeReader(items_by_call), extract_region, (0, 0, 2100, 2970), PX_PER_MM, 0.8)
-
-
-def region_call(region_name: str) -> int:
-    """해당 영역의 첫 번째(원본 이미지) OCR 호출 순번."""
-    names = [region[0] for region in SEARCH_REGIONS]
-    return names.index(region_name) * 3
+    result = find_numbering(reader, extract_region, paper_box, PX_PER_MM, 0.8, (0.40, 0.25), (0.25, 0.15))
+    return result, reader.calls
 
 
 def test_stamp_in_bottom_right_corner_is_trusted():
-    """우측 하단 모서리 구역에 외따로 찍힌 번호는 믿는다."""
-    # 우측 하단 영역 이미지는 문서 좌표 (x≥1155-120, y≥2316-120)에서 시작하므로 그만큼 빼서 준다
-    region_x0 = 0.55 * 2100 - 120
-    region_y0 = 0.78 * 2970 - 120
-    stamp = OcrItem(box(1900 - region_x0, 2850 - region_y0, 2000 - region_x0, 2890 - region_y0), "0012", 0.99)
-    result = run_find({region_call("우측 하단"): [stamp]})
+    """우측 하단 모서리 구역에 외따로 찍힌 번호는 믿고, 첫 이미지에서 바로 끝낸다."""
+    stamp = OcrItem(box(1900, 2850, 2000, 2890), "0012", 0.99)
+    result, calls = run_find(PORTRAIT, [stamp])
     assert result is not None and result.text == "0012"
+    assert result.trustworthy
+    assert calls == 1
+
+
+def test_stamp_on_landscape_document_is_trusted():
+    """가로 문서에서도 우측 하단 모서리 구역의 번호를 믿는다."""
+    stamp = OcrItem(box(2780, 1990, 2880, 2030), "0345", 0.99)
+    result, _ = run_find(LANDSCAPE, [stamp])
+    assert result is not None and result.text == "0345"
     assert result.trustworthy
 
 
-def test_number_at_bottom_center_is_not_trusted():
-    """하단 가운데(쪽번호 자리)에서만 찾은 숫자는 믿지 않는다."""
-    region_x0 = 0.25 * 2100 - 120
-    region_y0 = 0.78 * 2970 - 120
-    page_number = OcrItem(box(1000 - region_x0, 2900 - region_y0, 1080 - region_x0, 2930 - region_y0), "2019", 0.99)
-    result = run_find({region_call("하단 가운데"): [page_number]})
+def test_number_outside_corner_zone_is_not_trusted():
+    """찾는 영역 안이지만 모서리 구역(오른쪽 25%·아래 15%) 밖에 있는 숫자는 믿지 않는다."""
+    number = OcrItem(box(1300, 2300, 1400, 2340), "2019", 0.99)
+    result, _ = run_find(PORTRAIT, [number])
     assert result is not None and result.text == "2019"
+    assert not result.in_corner_zone
     assert not result.trustworthy
+
+
+def test_nothing_in_bottom_right_means_not_found():
+    """우측 하단에 넘버링이 없으면 다른 곳은 찾지 않고 '못 찾음'이다 (보정 이미지 3장만 읽는다)."""
+    result, calls = run_find(PORTRAIT, [])
+    assert result is None
+    assert calls == 3
