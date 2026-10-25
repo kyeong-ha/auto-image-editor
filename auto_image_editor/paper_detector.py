@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
 
 import cv2
@@ -336,6 +337,56 @@ def first_run(flags: np.ndarray, start: int, run_length: int) -> int:
     return -1
 
 
+def paper_start_from_inside(
+    paper_like: np.ndarray,
+    outer: int,
+    run_length: int,
+    real_paper: np.ndarray | None = None,
+    real_run_length: int = 0,
+) -> int:
+    """종이가 시작되는 위치를 찾는다 (paper_like는 바깥(0번)→안쪽 순서). 없으면 -1.
+
+    바깥에서 들어오며 처음 종이 색을 만나는 곳을 쓰면, 종이보다 밝은 여백에 생긴 그림자가 어두워지다가
+    종이 색과 같아지는 지점을 종이 끝으로 착각한다 (예: 흰 여백 위 회색 종이). 그래서
+    1. 안쪽 끝에서 바깥으로 나가며 종이 색이 run_length칸 넘게 끊기는 곳(그림자·여백)을 찾고,
+    2. 그 끊긴 곳부터 다시 안쪽으로 들어가며 종이 색이 run_length칸 이어지는 첫 위치를 종이 시작으로 본다
+       (2번은 바깥에서 찾던 기준과 같아, 그림자가 없는 보통 문서에서는 결과가 같다).
+    real_paper: 그 자리 종이 색과 아주 가까운 '확실한 종이' 표시. 끊긴 곳 바깥에 확실한 종이가 real_run_length칸 넘게
+    이어지면, 그 끊김은 그림자가 아니라 종이 안의 가는 선·글자 줄이므로 무시하고 더 바깥을 본다.
+    (그림자가 종이 색을 지나며 생기는 가짜 종이 구간은 색이 계속 변해 확실한 종이로 길게 이어지지 않는다)
+    """
+    count = len(paper_like)
+    # 끊긴 곳 바깥에 확실한 종이가 있는지 빠르게 보려고, 가장 바깥의 확실한 종이 구간 시작을 미리 찾는다
+    first_real = -1
+    # CASE: 확실한 종이 표시를 받음 → 가장 바깥의 확실한 종이 구간
+    if real_paper is not None and real_run_length > 0:
+        first_real = first_run(real_paper, outer, real_run_length)
+    # 안쪽 끝부터 종이 색이 run_length칸 이어지는 첫 위치 (안쪽 끝에 글자가 있으면 그 바깥부터)
+    start = -1
+    run = 0
+    for index in range(count - 1, outer - 1, -1):
+        run = run + 1 if paper_like[index] else 0
+        # CASE: 종이 색이 충분히 이어짐 → 여기서부터 바깥으로 나간다
+        if run >= run_length:
+            start = index
+            break
+    # CASE: 안쪽에서 종이 색을 찾지 못함
+    if start < 0:
+        return -1
+    gap = 0
+    for index in range(start - 1, outer - 1, -1):
+        gap = gap + 1 if not paper_like[index] else 0
+        # CASE: 종이 색이 run_length칸 끊김
+        if gap >= run_length:
+            # CASE 1: 끊긴 곳 바깥에 확실한 종이가 있음 → 종이 안의 선·글자 줄이라 무시하고 더 바깥을 본다
+            if 0 <= first_real and first_real + real_run_length <= index:
+                continue
+            # CASE 2: 그림자·여백 → 끊긴 곳부터 안쪽으로 종이가 시작되는 곳을 찾는다
+            return first_run(paper_like, index, run_length)
+    # CASE: 바깥 경계까지 (그림자로 볼) 끊긴 곳이 없음 → 바깥 경계부터 찾는다
+    return first_run(paper_like, outer, run_length)
+
+
 def refine_side(
     side_line: SideLine,
     work_lab: np.ndarray,
@@ -396,7 +447,27 @@ def refine_side(
         background_like &= score < middle
         paper_like = (score >= middle) & (np.linalg.norm(lab_values - paper_lab, axis=2) < max(paper_tolerance, 6.0)) & valid_values
 
+    # 위치마다 종이 안쪽 4~8mm의 색을 그 자리 종이 기준으로 삼은 '엄격한' 종이 판정도 만든다.
+    # 종이 위에 걸친 옅은 그림자는 문서 전체 기준 허용치 안에 들어 종이로 잘못 보이기 때문이다.
+    # 허용치는 그 자리 종이 자체의 흔들림(결·잡음)에 맞춘다 (미농지처럼 결이 있는 종이는 넉넉하게).
+    deep = (offsets <= -4.0 * px_per_mm) & (offsets >= -8.0 * px_per_mm)
+    deep_values = np.where(valid_values[:, deep, None], lab_values[:, deep, :], np.nan)
+    with np.errstate(all="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # 안쪽이 모두 이미지 밖인 위치는 기준 없음(nan)
+        local_paper = np.nanmedian(deep_values, axis=1)  # (표본 수, 3)
+        spread = np.nanmedian(np.linalg.norm(deep_values - local_paper[:, None, :], axis=2), axis=1)
+    local_tolerance = np.maximum(3.0, 4.0 * np.nan_to_num(spread, nan=3.0))
+    near_local_paper = np.linalg.norm(lab_values - np.nan_to_num(local_paper)[:, None, :], axis=2) < local_tolerance[:, None]
+    has_local = ~np.isnan(local_paper[:, 0])
+    # CASE: 안쪽에서 종이 색을 못 잰 위치 → 문서 전체 기준만 쓴다
+    strict_paper_like = paper_like & (near_local_paper | ~has_local[:, None])
+    # 엄격한 판정은 종이 끝을 이만큼 넘게 안쪽으로 옮길 때만 쓴다
+    # (종이 위 그림자는 1mm 넘게 넓고, 보통 종이 끝의 어두운 테두리는 0.3mm 안쪽이라 보통 문서는 그대로 둔다)
+    strict_shift_limit = 0.6 * px_per_mm / step
+
     paper_run = max(2, int(round(0.5 * px_per_mm / step)))
+    # 끊긴 곳 바깥에 이만큼(1mm) 확실한 종이가 이어지면 그 끊김은 종이 안의 선·글자 줄로 본다
+    real_paper_run = max(paper_run + 1, int(round(1.0 * px_per_mm / step)))
     inner_points, outer_points, widths, darkness = [], [], [], []
     for index in range(sample_count):
         # CASE 1: 가장 바깥 위치가 여백이 아님 (문서가 이미지 끝에 닿았거나 포스트잇 등) → 이 위치는 쓰지 않음
@@ -406,7 +477,12 @@ def refine_side(
         # CASE: 여백 색이 끝나는 곳이 없음 → 쓰지 않음
         if outer < 0:
             continue
-        inner = first_run(paper_like[index], outer, paper_run)
+        # 종이 시작 위치는 안쪽에서 바깥으로 종이 색이 끊긴 곳을 찾은 뒤 정한다 (그림자에 속지 않도록)
+        inner = paper_start_from_inside(paper_like[index], outer, paper_run, strict_paper_like[index], real_paper_run)
+        strict_inner = paper_start_from_inside(strict_paper_like[index], outer, paper_run, strict_paper_like[index], real_paper_run)
+        # CASE: 엄격한 판정의 종이 시작이 0.6mm 넘게 안쪽 → 종이 위에 넓고 옅은 그림자가 있음 → 그 안쪽을 종이 끝으로 본다
+        if inner >= 0 and strict_inner - inner >= strict_shift_limit:
+            inner = strict_inner
         # CASE 2: 종이 색이 나타나지 않음 (글자가 끝에 붙어 있거나 어두운 영역) → 쓰지 않음
         if inner < 0:
             continue

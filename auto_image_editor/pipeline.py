@@ -186,6 +186,17 @@ def numbering_surroundings_off_paper(
     return worst
 
 
+def shadow_band_mask(detection: PaperDetection) -> np.ndarray | None:
+    """그림자로 판정된 변들의 그림자 띠를 합친 마스크(원본 작업 좌표). 그림자가 없으면 None."""
+    mask = None
+    for side, band in detection.edge_band_masks.items():
+        side_line = detection.sides.get(side)
+        # CASE: 그림자로 판정된 변의 띠만 합친다
+        if side_line is not None and side_line.has_shadow:
+            mask = band.copy() if mask is None else cv2.bitwise_or(mask, band)
+    return mask
+
+
 def hidden_area_in_main_corner(
     work_bgr: np.ndarray,
     paper_mask: np.ndarray,
@@ -327,6 +338,7 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
         settings.numbering_margin_mm,
         settings.angle_search_range_deg,
         settings.angle_search_step_deg,
+        shadow_band_mask(detection),
     )
 
     # 8. 원본에서 한 번만 회전·자르기

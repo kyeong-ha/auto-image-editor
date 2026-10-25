@@ -6,6 +6,7 @@ make_synthetic.py로 만든 이미지(정답 JSON 포함)를 처리하고 아래
 - 넘버링 상하좌우에 1mm 이상 남았는지
 - 넘버링을 정확히 읽었는지
 - 정답 기준 자르기 위치와 1.5mm 이내로 딱 맞는지 (여백을 덜 잘랐거나 문서를 더 잘랐는지)
+- 잘려 나간 종이가 가장 깊은 곳에서 몇 mm인지 (요구사항: 내용이 잘리지 않는다면 종이는 3mm까지만 자를 수 있음)
 - 결과 분류가 맞는지 (겹친 문서 → 검수필요, 그 외 → 완료)
 가장 중요한 지표: "틀린 넘버링을 완료로 처리한 수"는 0이어야 한다.
 
@@ -37,6 +38,7 @@ from auto_image_editor.settings import STATUS_DONE, STATUS_REVIEW, Settings
 
 ANGLE_TOLERANCE_DEG = 1.0
 TIGHTNESS_TOLERANCE_MM = 1.5
+PAPER_CUT_LIMIT_MM = 3.0  # 내용이 잘리지 않는다면 종이는 이만큼까지만 잘라도 된다
 
 _reader = None
 
@@ -84,6 +86,23 @@ def side_differences_mm(result, plan, mapping: ScaleMapping, px_per_mm_work: flo
         "left": (x0 - (top_left[0] + bottom_left[0]) / 2) / px_per_mm_work,
         "right": ((top_right[0] + bottom_right[0]) / 2 - x1) / px_per_mm_work,
     }
+
+
+def paper_cut_depth_mm(truth: dict, result, mapping: ScaleMapping, work_shape: tuple, work_px_per_mm: float) -> float:
+    """결과에서 잘려 나간 종이 중 가장 깊은 곳이 자른 선에서 몇 mm인지 잰다 (그림자 영역은 종이로 보지 않는다)."""
+    to_work = mapping.full_to_work
+    paper = polygon_to_mask(transform_points(to_work, truth["paper_polygon"]), work_shape)
+    # CASE: 그림자가 있으면 그림자 영역은 잘라야 하는 부분이라 종이에서 뺀다
+    if truth.get("shadow"):
+        shadow = polygon_to_mask(transform_points(to_work, truth["shadow"]["polygon"]), work_shape)
+        paper = cv2.bitwise_and(paper, cv2.bitwise_not(shadow))
+    crop = polygon_to_mask(transform_points(to_work, result.geometry["crop_polygon"]), work_shape)
+    cut_paper = (paper > 0) & (crop == 0)
+    # CASE: 잘려 나간 종이가 없음
+    if not cut_paper.any():
+        return 0.0
+    distance_to_crop = cv2.distanceTransform((crop == 0).astype(np.uint8), cv2.DIST_L2, 5)
+    return float(distance_to_crop[cut_paper].max() / work_px_per_mm)
 
 
 def truth_path_for(image_path: Path) -> Path:
@@ -163,6 +182,9 @@ def evaluate_one(image_path: str, failure_dir: str | None) -> dict:
     record["tight_max_mm"] = round(max(abs(value) for value in differences.values()), 2)
     record["tight_detail"] = " ".join(f"{side}:{value:+.1f}" for side, value in differences.items())
     record["tight_ok"] = record["tight_max_mm"] <= TIGHTNESS_TOLERANCE_MM
+    work_shape = (int(round(mapping.work_center[1] * 2)), int(round(mapping.work_center[0] * 2)))  # 작업 이미지 (높이, 너비)
+    record["paper_cut_mm"] = round(paper_cut_depth_mm(truth, result, mapping, work_shape, work_px_per_mm), 2)
+    record["paper_cut_ok"] = record["paper_cut_mm"] <= PAPER_CUT_LIMIT_MM
 
     # 결과 분류: 넘버링이 거의 안 보이는 경우는 검수 폴더로 가도 정답으로 본다
     if truth["numbering"]["hard"]:

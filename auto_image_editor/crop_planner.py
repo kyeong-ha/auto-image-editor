@@ -46,6 +46,10 @@ class CropPlan:
     background_in_image_mm2: float = 0.0  # 그중 원본 이미지 안에 있는 여백 넓이 (스캐너가 찍은 실제 여백)
     numbering_outside_paper: bool = False  # 넘버링 1mm 때문에 종이 밖 여백이 들어갔는지
     angle_adjust_deg: float = 0.0  # 기울기 재보정량
+    # 기울기 재보정을 시작할지 판단할 때 쓰는 여백 넓이: 원본 이미지 안 여백 중
+    # 종이 바로 옆 1mm(종이 끝에 걸친 글자 때문에 생긴 얇은 줄)와 그림자 띠(그 아래 글자 때문에 남긴 그림자)는 뺀다
+    background_far_mm2: float = 0.0
+    paper_lost_mm2: float = 0.0  # 자르면서 잘려 나가는 종이 넓이
 
 
 def make_rotated_frame(shape: tuple, paper_angle_deg: float) -> RotatedFrame:
@@ -197,11 +201,14 @@ def plan_crop_at_angle(
     paper_angle_deg: float,
     px_per_mm: float,
     numbering_margin_mm: float,
-    text_margin_mm: float = 0.3,
+    text_margin_mm: float = 0.5,
+    shadow_mask: np.ndarray | None = None,
 ) -> CropPlan:
     """주어진 기울기로 바로 세웠을 때의 자르기 영역을 계산한다.
 
     text_margin_mm: 글자 가장자리의 흐린 픽셀까지 확실히 남기기 위한 안전 여유
+        (작업 이미지(150dpi)에서는 글자 끝의 옅은 픽셀이 0.2mm 안팎 덜 잡히므로 0.5mm를 둔다)
+    shadow_mask: 원본 작업 좌표의 그림자 띠 (재보정 판단용 여백 넓이에서 뺀다). 없으면 None
     """
     frame = make_rotated_frame(paper_mask.shape, paper_angle_deg)
     paper = cv2.warpAffine(paper_mask, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
@@ -227,6 +234,18 @@ def plan_crop_at_angle(
     paper_px = calculator.paper_count(x0, y0, x1, y1)
     background_px = area - paper_px
     background_in_image_px = RectCostCalculator(inside_image).paper_count(x0, y0, x1, y1) - paper_px
+    paper_lost_px = calculator.paper_count(0, 0, paper.shape[1], paper.shape[0]) - paper_px
+    # 재보정 판단용 여백: 종이(와 그림자 띠)에서 1mm 넘게 떨어진 여백만 센다
+    allowed = paper
+    # CASE: 그림자 띠가 있음 → 그림자 띠도 종이처럼 본다 (그림자 아래 글자 때문에 남긴 그림자로 문서를 기울이지 않도록)
+    if shadow_mask is not None:
+        allowed = cv2.bitwise_or(paper, cv2.warpAffine(shadow_mask, frame.matrix, frame.size, flags=cv2.INTER_NEAREST))
+    near_size = max(3, int(round(1.0 * px_per_mm)) * 2 + 1)
+    allowed_near = cv2.dilate(allowed, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (near_size, near_size)))
+    background_far_px = max(
+        0.0,
+        RectCostCalculator(inside_image).paper_count(x0, y0, x1, y1) - RectCostCalculator(allowed_near).paper_count(x0, y0, x1, y1),
+    )
 
     # 넘버링 여백 때문에 종이 밖이 들어갔는지 확인
     # 글자 때문에 더 못 자른 변 (넘버링 때문인 경우는 기울기 재보정 대상이 아님)
@@ -259,6 +278,8 @@ def plan_crop_at_angle(
         background_mm2=background_px / (px_per_mm * px_per_mm),
         background_in_image_mm2=background_in_image_px / (px_per_mm * px_per_mm),
         numbering_outside_paper=numbering_outside,
+        background_far_mm2=background_far_px / (px_per_mm * px_per_mm),
+        paper_lost_mm2=paper_lost_px / (px_per_mm * px_per_mm),
     )
 
 
@@ -271,17 +292,28 @@ def plan_crop(
     numbering_margin_mm: float,
     search_range_deg: float,
     search_step_deg: float,
+    shadow_mask: np.ndarray | None = None,
 ) -> CropPlan:
-    """자르기 영역을 정한다. 글자 때문에 여백이 남으면 ±search_range 안에서 기울기를 다시 맞춰 본다."""
-    base_plan = plan_crop_at_angle(paper_mask, content_points, numbering_polygon, paper_angle_deg, px_per_mm, numbering_margin_mm)
+    """자르기 영역을 정한다. 글자 때문에 여백이 남으면 ±search_range 안에서 기울기를 다시 맞춰 본다.
+
+    shadow_mask: 원본 작업 좌표의 그림자 띠. 그림자 아래 글자 때문에 남긴 그림자는 재보정 이유로 보지 않는다.
+    """
+    base_plan = plan_crop_at_angle(
+        paper_mask, content_points, numbering_polygon, paper_angle_deg, px_per_mm, numbering_margin_mm, shadow_mask=shadow_mask
+    )
 
     # 기울기 재보정은 스캐너가 찍은 실제 여백(원본 이미지 안)을 기준으로 판단한다.
     # 문서가 이미지 끝에 걸려 생기는 이미지 밖 빈 영역에 맞추려고 문서를 기울이지 않기 위함.
-    # CASE 1: 글자 때문에 여백이 남지 않음 → 기울기 재보정 불필요
-    if not any(base_plan.text_constrained.values()) or base_plan.background_in_image_mm2 <= 1.0:
+    # 종이 끝에 걸친 글자 때문에 생긴 1mm 이하의 얇은 줄과, 그림자 아래 글자 때문에 남긴 그림자도 재보정 이유로 보지 않는다.
+    # CASE 1: 글자 때문에 남은 여백이 없거나 아주 적음 → 기울기 재보정 불필요
+    if not any(base_plan.text_constrained.values()) or base_plan.background_far_mm2 <= 1.0:
         return base_plan
 
     # CASE 2: 글자 때문에 여백이 남음 → 허용 오차 안에서 더 딱 맞는 기울기를 찾는다
+    # 기울기가 실제로 틀렸다면 맞는 기울기에서 여백과 잘려 나가는 종이가 함께 줄어든다.
+    # 찢어진 모서리·종이 위 그림자 때문에 생긴 여백은 문서를 돌려도 반대쪽 종이를 더 많이 잘라 낼 뿐이므로,
+    # 여백과 잘려 나가는 종이를 합친 넓이가 원래 기울기보다 커지는 각도는 쓰지 않는다.
+    misfit_limit = base_plan.background_in_image_mm2 + base_plan.paper_lost_mm2
     best_plan = base_plan
     steps = int(round(search_range_deg / search_step_deg))
     for index in range(-steps, steps + 1):
@@ -291,6 +323,9 @@ def plan_crop(
         adjust = index * search_step_deg
         plan = plan_crop_at_angle(paper_mask, content_points, numbering_polygon, paper_angle_deg + adjust, px_per_mm, numbering_margin_mm)
         plan.angle_adjust_deg = adjust
+        # CASE: 여백을 줄인 것보다 종이를 더 많이 잘라 냄 → 기울기가 맞아진 것이 아니므로 쓰지 않는다
+        if plan.background_in_image_mm2 + plan.paper_lost_mm2 > misfit_limit:
+            continue
         better = plan.background_in_image_mm2 < best_plan.background_in_image_mm2 - 0.5
         same_but_smaller_change = (
             abs(plan.background_in_image_mm2 - best_plan.background_in_image_mm2) <= 0.5

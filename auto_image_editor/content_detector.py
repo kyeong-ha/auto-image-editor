@@ -2,8 +2,12 @@
 
 자를 때 글자가 잘리지 않게 하기 위해, 문서 안의 잉크(주변보다 어두운 가는 획)를 찾는다.
 - 문서 색이 주황·갈색이어도 동작하도록 주변 밝기와 비교한다 (블랙햇 연산).
+- 작업 이미지를 돌리지 않고 기울어진 원래 모습 그대로에서 찾는다.
+  축소 이미지를 돌리면 종이 끝 줄의 밝기가 물결처럼 오르내려(리플) 가는 잉크처럼 잡히기 때문이다.
+  찾은 잉크(흑백 표시)만 바로 세운 좌표로 옮긴다. 흑백 표시는 옮겨도 새 점이 생기지 않는다.
 - 종이 바로 바깥 띠(종이 위까지 걸친 그림자 등) 안의 글자는, 변을 따라 길게 이어지는 그림자와 구별하기 위해
-  변 방향으로 긴 커널을 써서 찾는다.
+  변 기울기대로 비스듬히 놓은 긴 직선 커널로 찾는다.
+- 종이 결·찢어진 보풀·얼룩 같은 작고 외딴 점은 글자로 보지 않는다 (여백을 남기는 원인).
 - 결과는 원본 작업 좌표의 볼록 껍질 점들이다. 어떤 각도로 돌려도 글자를 감싸는 상자는
   이 점들만으로 정확히 구할 수 있어, 기울기를 다시 맞춰 볼 때 다시 계산할 필요가 없다.
 """
@@ -18,6 +22,14 @@ from .geometry import invert_affine, transform_points
 
 INK_THRESHOLD = 18  # 주변보다 이만큼 어두우면 잉크로 본다 (0~255)
 
+# 작고 외딴 점: 이보다 작고(mm²) 주변 SPECK_GAP_MM 안에 점이 아닌 잉크가 없으면 글자로 보지 않는다
+SPECK_MAX_AREA_MM2 = 0.3
+SPECK_GAP_MM = 2.0
+# 가늘고 짧은 외딴 줄(포스트잇·종이 끝을 따라 생기는 얼룩): 이보다 작고, 이보다 가늘고, 이보다 짧으면 글자로 보지 않는다
+SLIVER_MAX_AREA_MM2 = 0.6
+SLIVER_MAX_THICKNESS_MM = 0.35
+SLIVER_MAX_LENGTH_MM = 2.0
+
 
 def remove_small_components(mask: np.ndarray, min_area_px: int) -> np.ndarray:
     """먼지 같은 아주 작은 점을 지운다."""
@@ -27,22 +39,62 @@ def remove_small_components(mask: np.ndarray, min_area_px: int) -> np.ndarray:
     return (keep[labels] * 255).astype(np.uint8)
 
 
-def remove_thin_across_side(mask: np.ndarray, side: str, min_thickness_px: float) -> np.ndarray:
-    """변을 가로지르는 방향의 두께가 얇은 덩어리를 지운다.
+def remove_isolated_specks(
+    mask: np.ndarray,
+    max_area_px: float,
+    gap_px: int,
+    sliver_area_px: float = 0.0,
+    sliver_thickness_px: float = 0.0,
+    sliver_length_px: float = 0.0,
+) -> np.ndarray:
+    """작고 외딴 점과 가늘고 짧은 외딴 줄을 지운다.
 
-    기울어진 종이 끝을 바로 세우면 종이 끝 줄의 밝기가 물결처럼 오르내려 변을 따라 가는 잉크처럼 보인다.
-    글자는 변을 가로지르는 방향으로 글자 높이(1.5mm 이상)만큼 두껍지만, 이 물결은 1~3픽셀이라 두께로 구별한다.
+    - 점: max_area_px보다 작은 덩어리
+    - 가늘고 짧은 줄: sliver_area_px보다 작고, 짧은 쪽이 sliver_thickness_px 이하, 긴 쪽이 sliver_length_px 미만인 덩어리
+    둘 다 주변 gap_px 안에 점이 아닌(max_area_px 이상) 잉크가 없을 때만 지운다.
+    종이 결·찢어진 보풀·그림자 얼룩이 종이 끝에 있으면 자르기 영역을 여백 쪽으로 밀어내기 때문이다.
+    글자의 점(i의 점, 마침표)은 옆 글자와 2mm 안에 있어 지워지지 않는다.
+    점끼리만 모인 점선 모양 얼룩은 서로를 이웃으로 보지 않아 함께 지워진다.
     """
     count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
-    # CASE 1: 위/아래 변 → 세로 높이가 두께
-    if side in ("top", "bottom"):
-        thickness = stats[:, cv2.CC_STAT_HEIGHT]
-    # CASE 2: 왼쪽/오른쪽 변 → 가로 폭이 두께
+    result = mask.copy()
+    height, width = mask.shape
+    for label in range(1, count):
+        x, y, w, h, area = stats[label]
+        thin_short = min(w, h) <= sliver_thickness_px and max(w, h) < sliver_length_px
+        # CASE: 점도 아니고 가늘고 짧은 줄도 아님 → 글자일 수 있어 그대로 둔다
+        if area >= max_area_px and not (area < sliver_area_px and thin_short):
+            continue
+        window = labels[max(0, y - gap_px):min(height, y + h + gap_px), max(0, x - gap_px):min(width, x + w + gap_px)]
+        neighbours = np.unique(window[(window > 0) & (window != label)])
+        # CASE: 가까이에 점이 아닌 잉크가 있음 → 글자의 일부(i의 점·마침표)일 수 있어 그대로 둔다
+        if len(neighbours) and (stats[neighbours, cv2.CC_STAT_AREA] >= max_area_px).any():
+            continue
+        box = result[y:y + h, x:x + w]
+        box[labels[y:y + h, x:x + w] == label] = 0
+    return result
+
+
+def make_line_kernel(direction: np.ndarray, length_px: int) -> np.ndarray:
+    """변 방향(direction)으로 비스듬히 놓인 1픽셀 두께 직선 커널을 만든다.
+
+    주축(가로 또는 세로)으로 한 칸씩 가면서 다른 축 위치를 정확한 기울기로 반올림한다.
+    양 끝점만 반올림해 선을 그리면 커널 각도가 실제 변과 0.5° 가까이 어긋나 종이 끝이 점선처럼 잡힌다.
+    """
+    half = length_px // 2
+    kernel = np.zeros((length_px, length_px), dtype=np.uint8)
+    direction_x, direction_y = np.asarray(direction, dtype=np.float64) / np.linalg.norm(direction)
+    steps = np.arange(-half, half + 1)
+    # CASE 1: 가로에 가까운 방향 → 가로로 한 칸씩, 세로 위치는 기울기대로
+    if abs(direction_x) >= abs(direction_y):
+        columns = half + steps
+        rows = half + np.round(steps * direction_y / direction_x).astype(int)
+    # CASE 2: 세로에 가까운 방향 → 세로로 한 칸씩, 가로 위치는 기울기대로
     else:
-        thickness = stats[:, cv2.CC_STAT_WIDTH]
-    keep = thickness >= min_thickness_px
-    keep[0] = False
-    return (keep[labels] * 255).astype(np.uint8)
+        rows = half + steps
+        columns = half + np.round(steps * direction_x / direction_y).astype(int)
+    kernel[rows, columns] = 1
+    return kernel
 
 
 def detect_content_points(
@@ -52,54 +104,91 @@ def detect_content_points(
     paper_angle_deg: float,
     px_per_mm: float,
 ) -> np.ndarray:
-    """문서 안 글자들을 감싸는 볼록 껍질 점들(원본 작업 좌표)을 돌려준다. 글자가 없으면 빈 배열."""
-    frame = make_rotated_frame(paper_mask.shape, paper_angle_deg)
-    gray = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2GRAY)
-    gray_rotated = cv2.warpAffine(gray, frame.matrix, frame.size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-    paper_rotated = cv2.warpAffine(paper_mask, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
+    """문서 안 글자들을 감싸는 볼록 껍질 점들(원본 작업 좌표)을 돌려준다. 글자가 없으면 빈 배열.
 
-    # 종이 끝 자체가 잉크로 잡히지 않도록 종이 영역을 살짝 줄인다
+    작업 이미지를 돌리지 않고 기울어진 원래 모습 그대로에서 잉크를 찾고, 잉크 표시만 바로 세운 좌표로 옮긴다.
+    """
+    frame = make_rotated_frame(paper_mask.shape, paper_angle_deg)
+    inverse_linear = np.linalg.inv(frame.matrix[:, :2])
+    gray = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2GRAY)
+
+    # 종이 끝 자체가 잉크로 잡히지 않도록 종이 영역을 살짝 줄인다.
+    # 이미지 바깥은 종이가 아닌 것으로 본다 (이미지 끝에 걸려 잘린 문서에서 이미지 테두리를 잉크로 잡지 않도록)
     erode_size = max(3, int(round(0.4 * px_per_mm * 2)) | 1)
-    paper_inner = cv2.erode(paper_rotated, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_size, erode_size)))
+    paper_inner = cv2.erode(
+        paper_mask,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_size, erode_size)),
+        borderType=cv2.BORDER_CONSTANT,
+        borderValue=0,
+    )
 
     kernel_size = max(5, int(round(2.5 * px_per_mm)) | 1)
-    blackhat = cv2.morphologyEx(gray_rotated, cv2.MORPH_BLACKHAT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size)))
-    ink = ((blackhat > INK_THRESHOLD) & (paper_inner > 0)).astype(np.uint8) * 255
+    long_size = max(9, int(round(6.0 * px_per_mm)) | 1)
+    # 이미지 테두리 밖은 테두리 픽셀을 이어 붙여 계산한다 (이미지 끝에 걸린 얇은 여백 줄이 글자처럼 잡히지 않게)
+    pad = long_size
+    gray_padded = cv2.copyMakeBorder(gray, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+    blackhat = cv2.morphologyEx(
+        gray_padded, cv2.MORPH_BLACKHAT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
+    )[pad:-pad, pad:-pad]
+    ink_original = ((blackhat > INK_THRESHOLD) & (paper_inner > 0)).astype(np.uint8) * 255
+    ink = cv2.warpAffine(ink_original, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
 
     # 종이 바로 바깥 띠(그림자 등) 안의 글자: 그림자는 변을 따라 길게 이어지므로 변 방향 긴 커널로 닫으면 그림자는 남고 글자만 빠진다
-    long_size = max(9, int(round(6.0 * px_per_mm)) | 1)
+    height, width = gray.shape
     for side, band_mask in edge_band_masks.items():
-        band_rotated = cv2.warpAffine(band_mask, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
         # 종이 영역을 줄인 폭만큼 띠를 안쪽으로 넓혀, 그림자 경계에 걸친 글자 끝도 놓치지 않게 한다
-        band_rotated = cv2.dilate(band_rotated, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_size * 2 + 1, erode_size * 2 + 1)))
-        # CASE 1: 위/아래 변의 그림자 → 가로로 긴 커널
+        band_original = cv2.dilate(band_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_size * 2 + 1, erode_size * 2 + 1)))
+        band_rows = np.where(band_original.any(axis=1))[0]
+        band_columns = np.where(band_original.any(axis=0))[0]
+        # CASE: 띠가 비어 있음 → 이 변은 건너뜀
+        if len(band_rows) == 0 or len(band_columns) == 0:
+            continue
+        # CASE 1: 위/아래 변 → 바로 세운 좌표의 가로 방향을 원래 이미지 방향으로 바꾼 직선 커널
         if side in ("top", "bottom"):
-            kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (long_size, 1))
-        # CASE 2: 왼쪽/오른쪽 변의 그림자 → 세로로 긴 커널
+            direction = inverse_linear @ np.array([1.0, 0.0])
+        # CASE 2: 왼쪽/오른쪽 변 → 바로 세운 좌표의 세로 방향을 원래 이미지 방향으로 바꾼 직선 커널
         else:
-            kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, long_size))
-        band_blackhat = cv2.morphologyEx(gray_rotated, cv2.MORPH_BLACKHAT, kernel)
-        band_ink = ((band_blackhat > INK_THRESHOLD) & (band_rotated > 0)).astype(np.uint8) * 255
-        # 그림자 띠 양 끝(그림자가 끝나는 곳)은 긴 커널 때문에 글자처럼 보이므로 제외한다
-        end_margin = long_size // 2 + int(round(1.0 * px_per_mm))
-        band_rows = np.where(band_rotated.any(axis=1))[0]
-        band_columns = np.where(band_rotated.any(axis=0))[0]
+            direction = inverse_linear @ np.array([0.0, 1.0])
+        kernel = make_line_kernel(direction, long_size)
+        # 계산량을 줄이려고 띠 주변(커널 길이만큼 여유)만 잘라서 계산한다
+        y0 = max(0, band_rows[0] - long_size)
+        y1 = min(height, band_rows[-1] + 1 + long_size)
+        x0 = max(0, band_columns[0] - long_size)
+        x1 = min(width, band_columns[-1] + 1 + long_size)
+        band_blackhat = cv2.morphologyEx(gray_padded[y0:y1 + 2 * pad, x0:x1 + 2 * pad], cv2.MORPH_BLACKHAT, kernel)[pad:-pad, pad:-pad]
+        band_ink_original = np.zeros_like(gray)
+        band_ink_original[y0:y1, x0:x1] = ((band_blackhat > INK_THRESHOLD) & (band_original[y0:y1, x0:x1] > 0)).astype(np.uint8) * 255
+
+        band_rotated = cv2.warpAffine(band_original, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
+        band_ink = cv2.warpAffine(band_ink_original, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
+        # 그림자 띠 양 끝(그림자가 끝나는 곳)은 긴 커널 때문에 글자처럼 보이므로 제외한다.
+        # 비스듬한 커널은 띠 끝에서 커널 길이만큼 떨어진 곳까지 가는 줄을 잡으므로 커널 전체 길이 + 1mm를 제외한다
+        end_margin = long_size + int(round(1.0 * px_per_mm))
+        rotated_rows = np.where(band_rotated.any(axis=1))[0]
+        rotated_columns = np.where(band_rotated.any(axis=0))[0]
         # CASE: 띠가 비어 있지 않을 때만 양 끝을 지운다
-        if len(band_rows) and len(band_columns):
+        if len(rotated_rows) and len(rotated_columns):
             # CASE 1: 위/아래 변 → 띠가 가로로 길다 → 왼쪽·오른쪽 끝 제외
             if side in ("top", "bottom"):
-                band_ink[:, : band_columns[0] + end_margin] = 0
-                band_ink[:, band_columns[-1] + 1 - end_margin:] = 0
+                band_ink[:, : rotated_columns[0] + end_margin] = 0
+                band_ink[:, rotated_columns[-1] + 1 - end_margin:] = 0
             # CASE 2: 왼쪽/오른쪽 변 → 띠가 세로로 길다 → 위·아래 끝 제외
             else:
-                band_ink[: band_rows[0] + end_margin] = 0
-                band_ink[band_rows[-1] + 1 - end_margin:] = 0
-        # 종이 끝의 물결(가는 줄)은 글자가 아니므로 지운다 (글자는 변을 가로지르는 방향으로 0.8mm 넘게 두껍다)
-        band_ink = remove_thin_across_side(band_ink, side, 0.8 * px_per_mm)
+                band_ink[: rotated_rows[0] + end_margin] = 0
+                band_ink[rotated_rows[-1] + 1 - end_margin:] = 0
         ink = cv2.bitwise_or(ink, band_ink)
 
     min_area = max(3, int(round(0.1 * px_per_mm * px_per_mm)))
     ink = remove_small_components(ink, min_area)
+    # 작고 외딴 점·가늘고 짧은 외딴 줄은 글자로 보지 않는다
+    ink = remove_isolated_specks(
+        ink,
+        SPECK_MAX_AREA_MM2 * px_per_mm * px_per_mm,
+        int(round(SPECK_GAP_MM * px_per_mm)),
+        sliver_area_px=SLIVER_MAX_AREA_MM2 * px_per_mm * px_per_mm,
+        sliver_thickness_px=SLIVER_MAX_THICKNESS_MM * px_per_mm,
+        sliver_length_px=SLIVER_MAX_LENGTH_MM * px_per_mm,
+    )
     rows_with_ink = np.where(ink.any(axis=1))[0]
     # CASE: 글자가 하나도 없음 (빈 문서)
     if len(rows_with_ink) == 0:
