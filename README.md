@@ -55,7 +55,7 @@
 (예: 넘버링 확신도 기준, 넘버링 모서리 구역 크기, 동시에 처리할 파일 수)
 
 ### 사전 테스트용 합성 이미지
-같은 Actions 실행 화면의 Artifacts에서 `pretest-images`를 내려받으면, 상황별 합성 이미지 20장(미농지 9장 포함)과
+같은 Actions 실행 화면의 Artifacts에서 `pretest-images`를 내려받으면, 상황별 합성 이미지 35장(미농지 12장 포함)과
 `정답표.csv`(넘버링 정답, 예상 결과, 확인할 점)가 들어 있습니다. 압축을 푼 폴더를 프로그램으로 처리해 정답표와 비교해 보세요.
 
 ## 개인정보 보호
@@ -84,7 +84,7 @@ python -m pytest -q tests             # 자동 테스트 (합성 이미지를 �
 # 합성 이미지로 정확도 측정
 python -m tools.make_synthetic --out 합성폴더 --count 100 --seed 2          # --mino: 미농지만
 python -m tools.evaluate --data 합성폴더 --report 보고서.md --failures 실패폴더
-python -m tools.make_pretest_set --out 사전테스트                           # 상황별 20장 + 정답표
+python -m tools.make_pretest_set --out 사전테스트                           # 상황별 35장 + 정답표
 
 pyinstaller ScanCropper.spec --noconfirm   # exe 빌드 (Windows에서 실행해야 Windows용이 나옴)
 ```

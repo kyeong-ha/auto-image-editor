@@ -1,7 +1,7 @@
-"""사전 테스트용 합성 이미지 20장 만들기.
+"""사전 테스트용 합성 이미지 만들기 (상황별 1장씩, 35장).
 
 실제 파일로 돌려 보기 전에 다른 Windows PC에서 프로그램을 시험해 볼 수 있도록
-서로 다른 상황 20가지를 한 장씩 만든다. 미농지(얇고 반투명한 종이) 상황을 중심으로 넣었다.
+서로 다른 상황을 한 장씩 만든다. 미농지(얇고 반투명한 종이) 상황을 중심으로 넣었다.
 
 만들어지는 것:
     출력폴더/01_mino_similar_margin.jpg ...   ← 이 폴더를 프로그램에서 고르면 된다
@@ -176,16 +176,95 @@ PRETEST_CASES = [
               angle_deg=-3.5), 1020,
         STATUS_REVIEW, "넘버링 미인식",
     ),
+    # ── 추가 상황 (2026-10-25) ───────────────────────────────
+    PretestCase(
+        "21_mino_table_only", "미농지 + 글 없이 표만 있는 문서",
+        "표의 가는 선이 잘리지 않았는지, 표 선을 종이 끝·그림자로 착각하지 않는지",
+        mino(content_style="table", angle_deg=1.8), 1021,
+    ),
+    PretestCase(
+        "22_mino_faded", "누렇게 빛바랜 미농지 (가장자리 변색·갈색 반점) + 흰 덮개",
+        "변색된 가장자리를 여백으로 보고 잘라 내지 않는지",
+        mino(paper_color_name="mino_faded", aged=True, background_color_name="white", angle_deg=-2.2), 1022,
+    ),
+    PretestCase(
+        "23_wide_landscape", "가로로 긴 문서 (297×120mm)",
+        "가로로 긴 문서도 기울기·자르기·우측 하단 넘버링을 찾는지",
+        plain(paper_size_mm=(297.0, 120.0), paper_color_name="beige", background_color_name="dark_gray", angle_deg=2.5), 1023,
+    ),
+    PretestCase(
+        "24_margin_left_right_only", "스캔 여백이 왼쪽·오른쪽에만 있음 (위·아래는 이미지 끝에 걸림)",
+        "위·아래 변이 안 보여도 좌·우 변으로 기울기를 정하고 자르는지",
+        plain(cut_sides=["top", "bottom"], paper_color_name="white", background_color_name="mid_gray", angle_deg=-1.0), 1024,
+    ),
+    PretestCase(
+        "25_pencil_edge_shadow", "연필 글씨 + 종이 끝 그림자 (그림자가 종이 위까지 걸치고 그 아래 연필 글씨)",
+        "옅은 연필 글씨가 잘리지 않았는지, 글씨가 없는 쪽 그림자는 빠졌는지",
+        plain(ink="pencil", shadow_side="right", shadow_on_paper=True, shadow_inside_mm=2.4, edge_text=True,
+              paper_color_name="white", background_color_name="light_gray", angle_deg=1.5), 1025,
+    ),
+    PretestCase(
+        "26_content_bleed", "원본 자체가 글자·표가 종이 끝에서 잘린 문서 (내용에 여백 없음)",
+        "종이 끝까지 있는 글자·표 선이 더 잘리지 않고 종이 끝에 맞춰 잘렸는지",
+        plain(content_bleed=True, paper_color_name="white", background_color_name="dark_gray", angle_deg=-1.8), 1026,
+    ),
+    PretestCase(
+        "27_white_on_white_outline", "흰 종이 + 흰 덮개, 네 변에 얇은 경계선",
+        "색 차이가 거의 없어도 경계선으로 종이 외곽을 찾는지",
+        plain(paper_color_name="white", background_color_name="white", outline_shadow=True, angle_deg=1.2), 1027,
+    ),
+    PretestCase(
+        "28_margin_right_bottom_only", "스캔 여백이 오른쪽·아래에만 있음 (위·왼쪽은 이미지 끝에 걸림)",
+        "두 변만 보여도 기울기를 정하고 자르는지",
+        plain(cut_sides=["top", "left"], paper_color_name="white", background_color_name="blue_gray", angle_deg=0.8), 1028,
+    ),
+    PretestCase(
+        "29_fold_line", "가운데가 접혔던 자국이 있는 문서",
+        "접힌 선을 종이 끝이나 그림자로 착각하지 않는지",
+        plain(fold_line=True, paper_color_name="beige", background_color_name="mid_gray", angle_deg=-0.7), 1029,
+    ),
+    PretestCase(
+        "30_punch_holes", "왼쪽에 펀치 구멍 2개 (구멍으로 덮개가 보임)",
+        "구멍 때문에 왼쪽 변이 안쪽으로 잘리지 않는지",
+        plain(punch_holes=True, paper_color_name="white", background_color_name="dark_gray", angle_deg=2.0), 1030,
+    ),
+    PretestCase(
+        "31_coffee_stain", "커피 얼룩이 있는 문서",
+        "얼룩을 종이 밖이나 다른 종이로 착각하지 않는지",
+        plain(stain=True, paper_color_name="white", background_color_name="mid_gray", angle_deg=-1.2), 1031,
+    ),
+    PretestCase(
+        "32_staple", "왼쪽 위에 스테이플러 심",
+        "스테이플러 심 때문에 기울기·자르기가 틀어지지 않는지",
+        plain(staple=True, paper_color_name="white", background_color_name="light_gray", angle_deg=0.9), 1032,
+    ),
+    PretestCase(
+        "33_receipt_small", "작은 문서 (영수증 크기 80×160mm), 넘버링이 오른쪽 끝에서 18mm",
+        "작은 문서도 외곽과 넘버링을 찾는지. 작은 문서는 모서리 구역(오른쪽 25% = 20mm)도 작아져 "
+        "모서리에서 조금 떨어진 도장은 '모서리 구역 밖'으로 검수필요 (현재 기준)",
+        plain(paper_size_mm=(80.0, 160.0), paper_color_name="white", background_color_name="dark_gray", angle_deg=3.0), 1033,
+        STATUS_REVIEW, "넘버링이 모서리 구역 밖",
+    ),
+    PretestCase(
+        "34_red_stamp", "빨간 인주로 찍힌 넘버링",
+        "빨간 넘버링도 정확히 읽는지",
+        plain(stamp_ink="red", paper_color_name="white", background_color_name="mid_gray", angle_deg=-0.5), 1034,
+    ),
+    PretestCase(
+        "35_mino_pencil", "미농지 + 연필 글씨",
+        "미농지 위 옅은 연필 글씨가 종이 끝에서 잘리지 않았는지",
+        mino(ink="pencil", edge_text=True, angle_deg=-1.5), 1035,
+    ),
 ]
 
-README_TEXT = """사전 테스트용 합성 이미지 20장
+README_TEXT = """사전 테스트용 합성 이미지 {count}장
 ================================
 
 실제 문서가 아니라 프로그램으로 만든 가짜 스캔 이미지입니다. 개인정보가 없습니다.
 (300dpi JPG, 장마다 다른 상황)
 
 [시험 방법]
-1. 이 폴더(이미지 20장이 있는 폴더)를 Windows PC의 아무 곳에 둡니다.
+1. 이 폴더(이미지 {count}장이 있는 폴더)를 Windows PC의 아무 곳에 둡니다.
    예: C:\\스캔시험\\사전테스트
 2. ScanCropper.exe를 실행하고 [폴더 선택]으로 이 폴더를 고른 뒤 [시작]을 누릅니다.
 3. 이 폴더 안에 "결과_날짜_시간" 폴더가 생깁니다.
@@ -199,15 +278,11 @@ README_TEXT = """사전 테스트용 합성 이미지 20장
 - 실제 기울기는 정답표의 "실제 기울기(°)"이고, 결과표의 보정 각도와 1° 이내로 같아야 합니다.
   (부호는 서로 반대로 표시될 수 있습니다)
 - 기대와 다른 결과가 있으면 파일 이름과 처리결과.csv의 해당 줄을 알려 주세요.
-
-[알려진 한계]
-- 14번: 그림자 아래 글자를 살리느라 그림자를 남기는 것은 정상입니다. 다만 지금은 종이 바깥쪽 그림자도
-  약 4~5mm 함께 남습니다 (회색 종이처럼 종이가 여백보다 어두울 때, 옅어지는 그림자를 종이로 보는 한계. 내용은 잘리지 않음).
 """
 
 
 def build_pretest_set(out_dir: Path) -> list:
-    """사전 테스트 이미지 20장과 정답표·안내문을 만들고, 정답표 줄 목록을 돌려준다."""
+    """사전 테스트 이미지(상황별 1장씩)와 정답표·안내문을 만들고, 정답표 줄 목록을 돌려준다."""
     out_dir.mkdir(parents=True, exist_ok=True)
     truth_dir = out_dir / "truth_json"
     truth_dir.mkdir(exist_ok=True)
@@ -235,13 +310,13 @@ def build_pretest_set(out_dir: Path) -> list:
         writer = csv.DictWriter(file, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    (out_dir / "읽어주세요.txt").write_text(README_TEXT, encoding="utf-8-sig")
+    (out_dir / "읽어주세요.txt").write_text(README_TEXT.format(count=len(PRETEST_CASES)), encoding="utf-8-sig")
     return rows
 
 
 def main() -> None:
     """명령줄 인자를 받아 사전 테스트 세트를 만든다."""
-    parser = argparse.ArgumentParser(description="사전 테스트용 합성 이미지 20장 만들기")
+    parser = argparse.ArgumentParser(description="사전 테스트용 합성 이미지 만들기 (상황별 1장씩)")
     parser.add_argument("--out", required=True, help="출력 폴더")
     args = parser.parse_args()
     build_pretest_set(Path(args.out))

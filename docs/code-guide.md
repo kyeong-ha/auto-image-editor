@@ -70,8 +70,8 @@
 | `auto_image_editor/review_image.py` | 90 | 확인용 이미지(찾은 외곽·넘버링·자른 영역을 그린 그림) |
 | `auto_image_editor/settings.py` | 160 | 기준값 모음, `settings.txt` 읽기 |
 | `settings.txt` | | 사용자가 기준값을 바꾸는 파일 (exe 옆에 둠) |
-| `tools/make_synthetic.py` | 1080 | 합성(가짜) 스캔 이미지 + 정답 만들기 |
-| `tools/make_pretest_set.py` | 240 | 사전 테스트용 상황별 20장 + 정답표 |
+| `tools/make_synthetic.py` | 1270 | 합성(가짜) 스캔 이미지 + 정답 만들기 |
+| `tools/make_pretest_set.py` | 330 | 사전 테스트용 상황별 35장 + 정답표 |
 | `tools/evaluate.py` | 360 | 합성 이미지로 정확도 자동 측정 |
 | `tests/` | | 자동 테스트 (`python -m pytest -q tests`) |
 | `ScanCropper.spec` | | exe 만들기 설정 (PyInstaller) |

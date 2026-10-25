@@ -57,7 +57,7 @@ jobs:
           path: ScanCropper-windows.zip
           retention-days: 30
 
-      # 사전 테스트용 합성 이미지 20장 (미농지 등 상황별 1장씩)을 만들고 자동 채점 결과를 기록에 남긴다
+      # 사전 테스트용 합성 이미지 35장 (미농지 등 상황별 1장씩)을 만들고 자동 채점 결과를 기록에 남긴다
       - name: 사전 테스트 이미지 만들기와 채점
         env:
           PYTHONUTF8: "1"

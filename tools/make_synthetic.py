@@ -55,6 +55,8 @@ PAPER_COLORS = {
     "brown": (176, 134, 92),
     "gray": (190, 190, 186),
     "mino": (240, 237, 227),
+    # 오래되어 누렇게 빛바랜 미농지 (사전 테스트용, 무작위 세트에서는 고르지 않는다)
+    "mino_faded": (233, 222, 192),
 }
 
 # 여백(스캐너 덮개) 색 후보 (RGB)
@@ -141,6 +143,17 @@ class SampleOptions:
     paper_opacity: float = 1.0  # 1보다 작으면 반투명: 여백(덮개) 색이 종이를 통해 비친다
     fibers: bool = False  # 섬유 결·구름 무늬, 찢어진 곳의 보풀
     show_through: bool = False  # 뒷면 글자가 좌우 반전되어 옅게 비침
+    # 추가 상황 (사전 테스트용). 기본값이면 아무것도 하지 않고 난수도 쓰지 않아 기존 세트가 그대로 만들어진다
+    content_style: str = "text"  # text(본문 글) / table(표만 있는 문서)
+    ink: str = "print"  # print(인쇄 글자) / pencil(연필 글씨: 옅은 회색, 줄이 조금씩 흔들리고 결이 거침)
+    aged: bool = False  # 빛바램: 가장자리부터 누렇게 변색, 갈색 반점
+    content_bleed: bool = False  # 원본 자체가 글자·표가 종이 끝에서 잘려 있음 (내용에 여백이 없음)
+    outline_shadow: bool = False  # 네 변 모두에 얇은 경계선(그림자)
+    fold_line: bool = False  # 가운데 가로로 접힌 자국
+    punch_holes: bool = False  # 왼쪽 펀치 구멍 2개 (구멍으로 덮개가 보임)
+    stain: bool = False  # 커피 얼룩
+    staple: bool = False  # 왼쪽 위 스테이플러 심
+    stamp_ink: str = "black"  # 넘버링 도장 잉크 색: black / red / blue
 
 
 @dataclass
@@ -332,6 +345,82 @@ def add_show_through(paper: np.ndarray, width: int, height: int, rng: random.Ran
     return np.clip(paper_float * (1 - weight) + ink_color * weight, 0, 255).astype(np.uint8)
 
 
+def add_aging(paper: np.ndarray, rng: random.Random) -> np.ndarray:
+    """오래되어 빛바랜 종이: 가장자리부터 누렇게 바래고, 고르지 않게 변색되며, 갈색 반점이 군데군데 생긴다."""
+    height, width = paper.shape[:2]
+    rows = np.arange(height, dtype=np.float32)
+    columns = np.arange(width, dtype=np.float32)
+    edge_distance = np.minimum(np.minimum(rows, height - 1 - rows)[:, None], np.minimum(columns, width - 1 - columns)[None, :])
+    fade = np.clip(1 - edge_distance / mm_to_px(rng.uniform(12, 20)), 0, 1) ** 1.5
+    # 고르지 않은 변색: 25mm 정도 크기의 큰 얼룩 무늬
+    cell = int(mm_to_px(25))
+    blotch = np.array([[rng.random() for _ in range(width // cell + 2)] for _ in range(height // cell + 2)], dtype=np.float32)
+    blotch = cv2.resize(blotch, (width, height), interpolation=cv2.INTER_CUBIC)
+    yellowing = fade * rng.uniform(0.6, 1.0) + np.clip(blotch, 0, 1) * 0.5
+    tint = np.array([-6, -14, -34], dtype=np.float32)  # RGB: 파랑이 많이 빠져 누렇게 보인다
+    aged = paper.astype(np.float32) + yellowing[..., None] * tint
+    # 갈색 반점 (오래된 종이의 얼룩)
+    spots = np.zeros((height, width), dtype=np.float32)
+    for _ in range(rng.randint(4, 9)):
+        center = (int(rng.uniform(0, width)), int(rng.uniform(0, height)))
+        cv2.circle(spots, center, int(mm_to_px(rng.uniform(0.8, 3.0))), rng.uniform(0.3, 0.7), -1)
+    spots = cv2.GaussianBlur(spots, (0, 0), mm_to_px(0.6))
+    aged += spots[..., None] * np.array([-20, -35, -55], dtype=np.float32)
+    return np.clip(aged, 0, 255).astype(np.uint8)
+
+
+def punch_hole_centers(width: int, height: int) -> list:
+    """왼쪽 펀치 구멍 2개의 중심 (종이 왼쪽 끝에서 12mm, 가운데에서 위아래로 40mm)."""
+    return [(mm_to_px(12), height / 2 - mm_to_px(40)), (mm_to_px(12), height / 2 + mm_to_px(40))]
+
+
+def add_fold_line(paper: np.ndarray, rng: random.Random) -> np.ndarray:
+    """가운데 가로로 접혔다 편 자국: 가는 어두운 선과 그 양쪽의 약한 명암."""
+    height, width = paper.shape[:2]
+    center = height * rng.uniform(0.45, 0.55)
+    slope = np.tan(np.radians(rng.uniform(-0.6, 0.6)))
+    rows = np.arange(height, dtype=np.float32)[:, None]
+    columns = np.arange(width, dtype=np.float32)[None, :]
+    distance = (rows - (center + (columns - width / 2) * slope)) / mm_to_px(1.0)
+    crease = -rng.uniform(12, 20) * np.exp(-(distance / 0.15) ** 2)
+    shading = rng.uniform(4, 7) * np.tanh(distance / 1.5) * np.exp(-np.abs(distance) / 3)
+    return np.clip(paper.astype(np.float32) + (crease + shading)[..., None], 0, 255).astype(np.uint8)
+
+
+def add_coffee_stain(paper: np.ndarray, rng: random.Random) -> np.ndarray:
+    """커피 얼룩: 가장자리가 진한 고리 모양의 옅은 갈색 얼룩 (종이 오른쪽 위 근처)."""
+    height, width = paper.shape[:2]
+    center = (int(width * rng.uniform(0.6, 0.85)), int(height * rng.uniform(0.15, 0.4)))
+    radius = int(mm_to_px(rng.uniform(15, 25)))
+    stain = np.zeros((height, width), dtype=np.float32)
+    cv2.circle(stain, center, radius, 0.35, -1)
+    cv2.circle(stain, center, radius, 1.0, max(2, int(mm_to_px(1.2))))
+    stain = cv2.GaussianBlur(stain, (0, 0), mm_to_px(0.5)) * rng.uniform(0.25, 0.4)
+    color = np.array([150, 100, 50], dtype=np.float32)
+    paper_float = paper.astype(np.float32)
+    return np.clip(paper_float * (1 - stain[..., None]) + color * stain[..., None], 0, 255).astype(np.uint8)
+
+
+def add_staple(paper: np.ndarray, rng: random.Random) -> None:
+    """왼쪽 위 모서리에 비스듬히 박힌 스테이플러 심 (회색 금속 선과 밝은 반사)."""
+    center = np.array([mm_to_px(rng.uniform(7, 10)), mm_to_px(rng.uniform(7, 10))])
+    angle = np.radians(rng.uniform(35, 55))
+    half = np.array([np.cos(angle), -np.sin(angle)]) * mm_to_px(6)
+    start, end = (center - half).astype(int), (center + half).astype(int)
+    cv2.line(paper, tuple(int(v) for v in start), tuple(int(v) for v in end), (95, 98, 105), max(3, int(mm_to_px(0.7))), cv2.LINE_AA)
+    cv2.line(paper, tuple(int(v) for v in start), tuple(int(v) for v in end), (190, 192, 198), 1, cv2.LINE_AA)
+
+
+def add_pencil_grain(paper: np.ndarray, paper_rgb: tuple, text_color: tuple, rng: random.Random) -> np.ndarray:
+    """연필 글씨의 거친 결: 글자 획의 일부를 종이 색 쪽으로 무작위로 옅게 한다."""
+    difference = np.abs(paper.astype(np.int16) - np.array(text_color, dtype=np.int16)).max(axis=2)
+    stroke = difference < 40
+    noise = np.random.default_rng(rng.randint(0, 2**31)).random(paper.shape[:2]).astype(np.float32)
+    lighten = np.where(stroke, noise * 0.45, 0)[..., None]
+    paper_float = paper.astype(np.float32)
+    return np.clip(paper_float + (np.array(paper_rgb, dtype=np.float32) - paper_float) * lighten, 0, 255).astype(np.uint8)
+
+
 def polygon_mask(polygon: np.ndarray, width: int, height: int) -> np.ndarray:
     """다각형 내부를 255로 채운 마스크를 만든다 (가장자리는 부드럽게)."""
     mask = np.zeros((height, width), dtype=np.uint8)
@@ -416,6 +505,12 @@ def render_stamp_layer(text: str, options: SampleOptions, rng: random.Random) ->
     # CASE 2: 보통 검정 도장
     else:
         ink_color = np.array([rng.randint(12, 40)] * 3, dtype=np.float32)
+    # CASE: 빨간 인주 도장 (RGB)
+    if options.stamp_ink == "red":
+        ink_color = np.array([196, 40, 52], dtype=np.float32)
+    # CASE: 파란 잉크 도장 (RGB)
+    elif options.stamp_ink == "blue":
+        ink_color = np.array([40, 70, 170], dtype=np.float32)
 
     ink_points = np.argwhere(ink > 0.25)[:, ::-1].astype(np.float32)
     ink_corners = cv2.boxPoints(cv2.minAreaRect(ink_points)).astype(np.float64)
@@ -487,9 +582,16 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
     # CASE: 뒷면 글자 비침
     if options.show_through:
         paper = add_show_through(paper, width, height, rng)
+    # CASE: 빛바랜 종이
+    if options.aged:
+        paper = add_aging(paper, rng)
 
     polygon = make_paper_polygon(width, height, options, rng)
     alpha = polygon_mask(polygon, width, height)
+    # CASE: 펀치 구멍 → 구멍 자리는 종이가 없어 덮개가 보인다 (글자도 피해 간다)
+    if options.punch_holes:
+        for center in punch_hole_centers(width, height):
+            cv2.circle(alpha, (int(center[0]), int(center[1])), int(mm_to_px(3)), 0, -1, cv2.LINE_AA)
     # CASE: 미농지가 찢어짐 → 찢어진 가장자리에 보풀을 그린다 (글자 영역 계산에는 넣지 않는다)
     fuzzy_alpha = alpha
     if options.fibers and options.shape in ("torn", "torn_small", "nick"):
@@ -541,6 +643,10 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
 
     text_value = rng.randint(15, 60)
     text_color = (text_value, text_value, text_value + rng.randint(0, 25))
+    # CASE: 연필 글씨 → 흑연처럼 옅은 회색
+    if options.ink == "pencil":
+        pencil_value = rng.randint(105, 135)
+        text_color = (pencil_value, pencil_value, pencil_value + 6)
     font_file = rng.choice(BODY_FONT_FILES)
     font_px = int(mm_to_px(rng.uniform(2.6, 4.2)))
     font = ImageFont.truetype(font_path(font_file), font_px)
@@ -548,6 +654,9 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
 
     def place_word(x: float, y: float, word: str, word_font, allowed_mask) -> tuple | None:
         """글자 하나를 놓을 수 있으면 그리고 잉크 상자를 돌려준다."""
+        # CASE: 연필 손글씨 → 글자마다 줄이 조금씩 오르내린다
+        if options.ink == "pencil":
+            y += mm_to_px(rng.uniform(-0.35, 0.35))
         box = draw.textbbox((x, y), word, font=word_font)
         # CASE: 허용 영역 밖이거나 도장·검정 영역과 겹침 → 놓지 않음
         if not box_inside_mask(box, allowed_mask) or box_overlaps(box, reserved_boxes):
@@ -556,25 +665,86 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
         word_boxes.append(box_corners(box))
         return box
 
+    def add_clipped_box(box: tuple) -> None:
+        """종이 밖으로 나간 부분을 잘라 낸 잉크 상자를 정답에 넣는다 (종이 끝에서 잘린 글자·선)."""
+        x0, y0, x1, y1 = max(box[0], 0), max(box[1], 0), min(box[2], width - 1), min(box[3], height - 1)
+        # CASE: 종이 안에 남은 부분이 있을 때만
+        if x1 > x0 and y1 > y0:
+            word_boxes.append(box_corners((x0, y0, x1, y1)))
+
+    def draw_table(x0: float, y0: float, x1: float, y1: float, row_count: int, column_count: int) -> None:
+        """표를 그린다 (가는 선 + 칸 안의 짧은 글). 종이 밖으로 나간 선은 종이 끝에서 잘린다."""
+        line_width = max(2, int(round(mm_to_px(rng.uniform(0.2, 0.35)))))
+        weights = [rng.uniform(0.6, 1.6) for _ in range(column_count)]
+        column_edges = [x0]
+        for weight in weights:
+            column_edges.append(column_edges[-1] + (x1 - x0) * weight / sum(weights))
+        row_edges = [y0 + (y1 - y0) * index / row_count for index in range(row_count + 1)]
+        for y in row_edges:
+            draw.line((x0, y, x1, y), fill=text_color, width=line_width)
+            add_clipped_box((x0, y - line_width / 2, x1, y + line_width / 2))
+        for x in column_edges:
+            draw.line((x, y0, x, y1), fill=text_color, width=line_width)
+            add_clipped_box((x - line_width / 2, y0, x + line_width / 2, y1))
+        cell_font = ImageFont.truetype(font_path(font_file), max(12, int((row_edges[1] - row_edges[0]) * 0.42)))
+        for top, bottom in zip(row_edges[:-1], row_edges[1:]):
+            for left, right in zip(column_edges[:-1], column_edges[1:]):
+                # CASE: 칸의 70%에만 글을 넣는다
+                if rng.random() < 0.7:
+                    word = rng.choice(FAKE_WORDS)
+                    place_word(left + mm_to_px(1.5), top + (bottom - top) * 0.25, word, cell_font, safe_mask)
+
     # 본문
     margin_left = mm_to_px(rng.uniform(12, 25))
     margin_right = mm_to_px(rng.uniform(12, 25))
     margin_top = mm_to_px(rng.uniform(15, 30))
     margin_bottom = mm_to_px(rng.uniform(20, 35))
-    y = margin_top
-    while y < height - margin_bottom - line_height:
-        # CASE 1: 문단 사이 빈 줄
-        if rng.random() < 0.12:
+    # CASE 1: 표만 있는 문서 → 위아래로 표 1~2개 (넘버링 자리는 비운다)
+    if options.content_style == "table":
+        table_bottom = min(height - margin_bottom, stamp_reserved[1] - mm_to_px(2))
+        table_count = rng.randint(1, 2)
+        gap = mm_to_px(rng.uniform(8, 15))
+        table_height = (table_bottom - margin_top - gap * (table_count - 1)) / table_count
+        for index in range(table_count):
+            top = margin_top + index * (table_height + gap)
+            row_count = max(3, int(table_height / mm_to_px(rng.uniform(7, 10))))
+            draw_table(margin_left, top, width - margin_right, top + table_height, row_count, rng.randint(3, 6))
+    # CASE 2: 원본 자체가 내용이 종이 끝에서 잘린 문서 → 본문은 아래에서 종이 끝에서 잘린 글줄로 채운다
+    elif options.content_bleed:
+        pass
+    # CASE 3: 보통 본문 글
+    else:
+        y = margin_top
+        while y < height - margin_bottom - line_height:
+            # CASE 3-1: 문단 사이 빈 줄
+            if rng.random() < 0.12:
+                y += line_height
+                continue
+            x = margin_left
+            line_end = width - margin_right - (0 if rng.random() < 0.6 else rng.uniform(0, width * 0.4))
+            while x < line_end:
+                word = rng.choice(FAKE_WORDS)
+                box = place_word(x, y, word, font, safe_mask)
+                word_width = draw.textlength(word + " ", font=font)
+                x += word_width
             y += line_height
-            continue
-        x = margin_left
-        line_end = width - margin_right - (0 if rng.random() < 0.6 else rng.uniform(0, width * 0.4))
-        while x < line_end:
-            word = rng.choice(FAKE_WORDS)
-            box = place_word(x, y, word, font, safe_mask)
-            word_width = draw.textlength(word + " ", font=font)
-            x += word_width
-        y += line_height
+
+    # 원본 자체가 내용이 종이 끝에서 잘린 문서: 위·왼쪽·오른쪽 밖으로 이어지는 표와 좌우 끝에서 잘린 글줄
+    if options.content_bleed:
+        bleed_bottom = mm_to_px(rng.uniform(35, 50))
+        draw_table(-mm_to_px(rng.uniform(4, 10)), -mm_to_px(rng.uniform(3, 7)), width + mm_to_px(rng.uniform(4, 10)), bleed_bottom, rng.randint(4, 6), rng.randint(4, 6))
+        y = bleed_bottom + mm_to_px(6)
+        while y < height - margin_bottom - line_height:
+            x = -mm_to_px(rng.uniform(3, 15))
+            while x < width + mm_to_px(5):
+                word = rng.choice(FAKE_WORDS)
+                box = draw.textbbox((x, y), word, font=font)
+                # CASE: 넘버링 자리와 겹치지 않을 때만 그린다
+                if not box_overlaps(box, reserved_boxes):
+                    draw.text((x, y), word, font=font, fill=text_color)
+                    add_clipped_box(box)
+                x += draw.textlength(word + " ", font=font)
+            y += line_height
 
     # 위쪽 가로줄 (문서 안에 인쇄된 선: 그림자와 헷갈리지 않아야 함)
     if rng.random() < 0.4:
@@ -648,6 +818,18 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
 
     # 넘버링 도장
     paper = np.array(pil_paper)
+    # CASE: 연필 글씨 → 획의 결을 거칠게
+    if options.ink == "pencil":
+        paper = add_pencil_grain(paper, paper_rgb, text_color, rng)
+    # CASE: 접힌 자국
+    if options.fold_line:
+        paper = add_fold_line(paper, rng)
+    # CASE: 커피 얼룩
+    if options.stain:
+        paper = add_coffee_stain(paper, rng)
+    # CASE: 스테이플러 심
+    if options.staple:
+        add_staple(paper, rng)
     stamp_on_paper(paper, stamp_ink, stamp_ink_color, stamp_origin)
     numbering_hard = False
     # CASE: 검정 영역이 있으면 도장이 그 안에 있는지 기록
@@ -866,6 +1048,14 @@ def generate_sample(options: SampleOptions, seed: int) -> tuple:
         strength = rng.uniform(0.3, 0.6)
         shadow_polygon = apply_shadow(scan, start.copy(), end.copy(), paper_center, width_start, width_end, strength, 0.0)
         shadow_params = (start, end, width_start, width_end, strength)
+
+    # CASE: 네 변 모두 얇은 경계선(그림자) → 흰 종이를 흰 덮개 위에 놓아도 종이 끝이 선으로 보인다
+    # (정답의 그림자 기록은 한 변만 담으므로 넣지 않는다. 경계선은 종이 바깥이라 정답 종이 외곽은 그대로)
+    if options.outline_shadow:
+        rect_corners = transform_points(placement, [[0, 0], [paper_w, 0], [paper_w, paper_h], [0, paper_h]])
+        for side in ("top", "right", "bottom", "left"):
+            start, end = side_endpoints(rect_corners, side)
+            apply_shadow(scan, start.copy(), end.copy(), paper_center, rng.uniform(0.6, 1.2), rng.uniform(0.6, 1.2), rng.uniform(0.25, 0.4), 0.0)
 
     paper_image = cv2.warpAffine(layout.image, placement, (scan_w, scan_h), flags=cv2.INTER_LINEAR)
     paper_alpha = cv2.warpAffine(layout.alpha, placement, (scan_w, scan_h), flags=cv2.INTER_LINEAR)
