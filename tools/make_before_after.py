@@ -27,7 +27,7 @@ from auto_image_editor.settings import STATUS_DONE, Settings
 # 문서에 넣을 상황 (파일 이름, 그림 제목)
 SHOWCASE = [
     ("01_mino_similar_margin", "미농지 + 여백 색이 비슷함"),
-    ("03_mino_torn_corner", "미농지 모서리가 살짝 찢어짐"),
+    ("03_mino_torn_corner", "미농지 모서리가 살짝 찢어짐 → 찢어진 자리가 여백으로 남아 검수필요"),
     ("05_mino_tilt_25", "미농지가 25° 기울어짐"),
     ("08_mino_shadow", "미농지 + 왼쪽 경계선(그림자)"),
     ("11_orange_tilt_30", "주황 종이 30° 기울어짐 + 검정 덮개"),

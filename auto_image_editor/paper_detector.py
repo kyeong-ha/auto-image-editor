@@ -63,6 +63,8 @@ class SideLine:
     has_shadow: bool = False
     shadow_width_mm: float = 0.0
     shadow_outer_line: Line | None = None
+    # 여백 색이 끝나는 곳과 종이 색이 시작되는 곳 사이 폭의 중앙값 (mm). 그림자·종이 위 옅은 그림자가 있으면 넓다
+    transition_width_mm: float = 0.0
 
 
 @dataclass
@@ -81,6 +83,8 @@ class PaperDetection:
     border_touch_ratio: float = 0.0  # 문서 외곽선 중 이미지 끝에 닿은 비율
     shape_reliable: bool = True  # 네 변으로 만든 종이 모양이 정상인지
     edge_band_masks: dict = field(default_factory=dict)  # 변 이름 → 종이 바로 바깥 가장자리 띠 마스크
+    # 변 이름 → 종이 바로 바깥, 여백 색이 끝나는 곳까지의 띠 (그림자·옅은 그림자. 결과에 남은 여백을 잴 때 여백으로 세지 않음)
+    transition_band_masks: dict = field(default_factory=dict)
 
 
 def to_lab(bgr: np.ndarray) -> np.ndarray:
@@ -518,6 +522,8 @@ def refine_side(
     side_line.line = refined_line
     side_line.angle_deg = side_angle_deg(refined_line.direction, side_line.side)
     side_line.refined = True
+    # 직선에 맞는 위치만 써서, 찢어진 홈처럼 한 군데만 깊은 곳에 끌려가지 않게 한다
+    side_line.transition_width_mm = float(np.median(widths[inliers]))
 
     # 그림자 판정: 바깥 경계와 안쪽 경계 사이가 대부분의 위치에서 넓고, 여백·종이 양쪽보다 어두우면 그림자
     # (단순히 흐려진 경계는 여백과 종이의 중간 밝기라서 양쪽보다 어둡지 않다)
@@ -948,6 +954,25 @@ def detect_paper(work_bgr: np.ndarray, px_per_mm: float, shadow_min_width_mm: fl
             # 다른 변을 따라 생기는 1픽셀 폭 찌꺼기를 지운다
             edge_band_masks[side] = cv2.morphologyEx(band, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
 
+    # 여백 색이 끝나는 곳까지의 띠: 종이와 여백 색이 비슷하면 위 띠(덩어리 안쪽만)가 옅은 그림자를 놓치므로 따로 만든다
+    transition_band_masks = {}
+    for side, line in lines.items():
+        side_line = sides.get(side)
+        # CASE: 정밀하게 다시 찾은 변이 아니거나 폭이 없음 → 띠 없음
+        if side_line is None or side_line.transition_width_mm <= 0:
+            continue
+        band_lines = dict(lines)
+        band_lines[side] = line.offset(-side_line.transition_width_mm * px_per_mm, toward=paper_center)
+        band_quad = build_quad(band_lines)
+        # CASE: 띠 모양을 만들 수 있을 때만
+        if band_quad is not None:
+            band = polygon_to_mask(band_quad, component.shape)
+            band = cv2.bitwise_and(band, cv2.bitwise_not(quad_area_mask))
+            # 실제 종이 바로 옆만 남긴다 (찢어진 모서리 옆은 종이가 없으니 띠도 없다)
+            reach = int(np.ceil(side_line.transition_width_mm * px_per_mm)) + 1
+            near_paper = cv2.dilate(paper_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * reach + 1, 2 * reach + 1)))
+            transition_band_masks[side] = cv2.bitwise_and(band, near_paper)
+
     overlap, overlap_detail = detect_overlap(component, sides, lines, work_lab, background, paper_lab, px_per_mm)
     # CASE: 바깥으로 튀어나온 영역이 없으면, 색이 비슷해 한 덩어리로 붙은 종이의 가장자리를 확인
     if not overlap:
@@ -973,5 +998,6 @@ def detect_paper(work_bgr: np.ndarray, px_per_mm: float, shadow_min_width_mm: fl
         overlap_detail=overlap_detail,
         border_touch_ratio=border_ratio,
         edge_band_masks=edge_band_masks,
+        transition_band_masks=transition_band_masks,
         shape_reliable=shape_reliable,
     )

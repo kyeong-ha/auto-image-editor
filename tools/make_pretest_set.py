@@ -80,8 +80,9 @@ PRETEST_CASES = [
     ),
     PretestCase(
         "03_mino_torn_corner", "미농지 모서리가 살짝 찢어짐 (보풀 있음)",
-        "찢어진 모서리 때문에 기울기나 자르기가 틀어지지 않았는지 (찢어진 자리는 여백 색으로 채워짐)",
+        "찢어진 모서리 때문에 기울기나 자르기가 틀어지지 않았는지. 글자 때문에 찢어진 자리가 여백으로 남아 검수필요",
         mino(shape="torn_small", angle_deg=2.5), 1003,
+        STATUS_REVIEW, "결과에 여백이 1.5mm 이상 남음",
     ),
     PretestCase(
         "04_mino_edge_nick", "미농지 변 가운데가 살짝 찢겨 파임 (보풀 있음)",
@@ -131,8 +132,9 @@ PRETEST_CASES = [
     ),
     PretestCase(
         "13_beige_torn_corner", "베이지 종이 모서리가 크게 찢어짐 (B5)",
-        "찢어진 모서리 때문에 기울기가 틀어지지 않았는지",
+        "찢어진 모서리 때문에 기울기가 틀어지지 않았는지. 글자 때문에 찢어진 자리가 여백으로 남아 검수필요",
         plain(paper_size_mm=B5, paper_color_name="beige", background_color_name="dark_gray", shape="torn", angle_deg=-6.0), 1013,
+        STATUS_REVIEW, "결과에 여백이 1.5mm 이상 남음",
     ),
     PretestCase(
         "14_gray_shadow_on_paper", "회색 종이, 그림자가 종이 안쪽까지 걸치고 그 아래 글자 있음",

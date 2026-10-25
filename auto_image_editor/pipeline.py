@@ -24,7 +24,7 @@ import numpy as np
 from . import angle_selector
 from .angle_selector import AngleDecision
 from .content_detector import detect_content_points
-from .crop_planner import CropPlan, make_rotated_frame, plan_crop
+from .crop_planner import CropPlan, RotatedFrame, make_rotated_frame, plan_crop
 from .geometry import compose_affine, invert_affine, rotation_about, transform_points, translation
 from .image_io import LoadedImage, read_image
 from .numbering_reader import NumberingReader, NumberingResult, bottom_right_area, find_numbering
@@ -197,6 +197,42 @@ def shadow_band_mask(detection: PaperDetection) -> np.ndarray | None:
     return mask
 
 
+def margin_depth_mm(allowed_mask: np.ndarray, frame: RotatedFrame, rect: tuple, px_per_mm: float) -> float:
+    """바로 세운 좌표의 자르기 영역(rect) 안에서 allowed_mask(종이 등, 원본 작업 좌표)가 아닌 곳이
+    allowed_mask에서 가장 멀리 떨어진 거리(mm)를 구한다. 그런 곳이 없으면 0.
+
+    원본 이미지 밖(바로 세우면 생기는 빈 모서리, 계산 영역 밖)도 allowed가 아닌 곳으로 센다.
+    """
+    allowed = cv2.warpAffine(allowed_mask, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
+    x0, y0, x1, y1 = (int(round(value)) for value in rect)
+    height, width = allowed.shape
+    pad = max(0, -x0, -y0, x1 - width, y1 - height)
+    # CASE: 자르기 영역이 계산 영역 밖으로 나감(원본 밖) → 바깥을 0(종이 아님)으로 채워 넓힌다
+    if pad > 0:
+        allowed = cv2.copyMakeBorder(allowed, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0)
+    distance_to_allowed = cv2.distanceTransform((allowed == 0).astype(np.uint8), cv2.DIST_L2, 5)
+    inside_crop = distance_to_allowed[y0 + pad:y1 + pad, x0 + pad:x1 + pad]
+    # CASE: 자르기 영역이 비어 있음
+    if inside_crop.size == 0:
+        return 0.0
+    return float(inside_crop.max()) / px_per_mm
+
+
+def leftover_margin_mm(detection: PaperDetection, plan: CropPlan, px_per_mm: float) -> float:
+    """자른 결과에 남는 여백이 종이에서 가장 멀리 떨어진 거리(mm)를 구한다. 여백이 없으면 0.
+
+    여백 = 자르기 영역 중 종이도 종이 가장자리 띠도 아닌 곳 (원본 이미지 밖을 여백 색으로 채우는 부분 포함).
+    가장자리 띠는 종이 바로 바깥에서 여백 색이 아닌 곳(그림자, 종이 위에 걸친 옅은 그림자)이다.
+    종이와 여백 색이 비슷하면 옅은 그림자를 놓치므로, 변마다 잰 '여백 색이 끝나는 곳까지의 폭' 띠도 더한다.
+    그림자 아래 글자 때문에 남긴 그림자는 여백으로 세지 않는다 (요구사항: 글자가 잘리면 그림자를 남긴다).
+    찢어진 모서리·사다리꼴 날개 바깥은 여백 색이라 띠에 들지 않아 여백으로 센다.
+    """
+    allowed = detection.paper_mask
+    for band in list(detection.edge_band_masks.values()) + list(detection.transition_band_masks.values()):
+        allowed = cv2.bitwise_or(allowed, band)
+    return margin_depth_mm(allowed, plan.frame, plan.rect, px_per_mm)
+
+
 def hidden_area_in_main_corner(
     work_bgr: np.ndarray,
     paper_mask: np.ndarray,
@@ -238,8 +274,12 @@ def decide_status(
     paper_area_ratio: float,
     numbering_off_paper_ratio: float = 0.0,
     main_corner_hidden_ratio: float = 0.0,
+    margin_mm: float = 0.0,
 ) -> None:
-    """검수가 필요한 사유를 모아 결과 분류를 정한다."""
+    """검수가 필요한 사유를 모아 결과 분류를 정한다.
+
+    margin_mm: 결과에 남는 여백이 종이에서 가장 멀리 떨어진 거리 (leftover_margin_mm)
+    """
     reasons = []
     # CASE: 2장이 겹쳐 스캔된 것으로 보임
     if detection.overlap_suspected:
@@ -289,6 +329,9 @@ def decide_status(
     # CASE: 문서 외곽 대부분이 이미지 끝에 닿음 (여백은 항상 있으므로 인식 오류 가능)
     if detection.border_touch_ratio > 0.6:
         reasons.append("문서가 이미지 끝에 너무 많이 닿아 있음")
+    # CASE: 결과에 여백이 기준 이상 남음 (글자·넘버링을 살리느라 못 자른 찢어진 모서리·날개, 원본 밖을 채운 부분 등)
+    if margin_mm >= settings.margin_review_mm:
+        reasons.append(f"결과에 여백이 {settings.margin_review_mm:g}mm 이상 남음 (최대 약 {margin_mm:.1f}mm)")
     result.reasons = reasons
     result.status = STATUS_REVIEW if reasons else STATUS_DONE
 
@@ -378,7 +421,8 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
         main_corner_hidden_ratio = hidden_area_in_main_corner(
             work_bgr, detection.paper_mask, detection.paper_lab, plan.frame.paper_angle_deg, work_px_per_mm, settings
         )
-    decide_status(result, detection, decision, numbering, settings, paper_area_ratio, off_paper_ratio, main_corner_hidden_ratio)
+    margin_mm = leftover_margin_mm(detection, plan, work_px_per_mm)
+    decide_status(result, detection, decision, numbering, settings, paper_area_ratio, off_paper_ratio, main_corner_hidden_ratio, margin_mm)
     result.elapsed_sec = time.perf_counter() - started
     return result
 
