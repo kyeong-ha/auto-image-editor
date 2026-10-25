@@ -1,0 +1,128 @@
+"""자르기 영역 계산 테스트 (단순한 도형 마스크로)."""
+
+import cv2
+import numpy as np
+
+from auto_image_editor.crop_planner import plan_crop, plan_crop_at_angle
+
+PX_PER_MM = 150 / 25.4
+
+
+def trapezoid_mask() -> np.ndarray:
+    """윗변이 짧은 사다리꼴 종이 (왼쪽 위 모서리가 20px 안쪽)."""
+    mask = np.zeros((400, 300), dtype=np.uint8)
+    cv2.fillPoly(mask, [np.array([[70, 50], [250, 50], [250, 350], [50, 350]], dtype=np.int32)], 255)
+    return mask
+
+
+def test_rectangle_is_cropped_to_paper():
+    """직사각형 종이는 종이 끝에 딱 맞게 자른다."""
+    mask = np.zeros((400, 300), dtype=np.uint8)
+    mask[50:350, 40:260] = 255
+    plan = plan_crop_at_angle(mask, None, None, 0.0, PX_PER_MM, 1.0)
+    assert plan.rect == (40, 50, 260, 350)
+    assert plan.background_mm2 == 0
+
+
+def test_blank_trapezoid_wing_is_cut():
+    """글자가 없는 사다리꼴 날개는 잘라낸다 (여백이 남지 않게)."""
+    plan = plan_crop_at_angle(trapezoid_mask(), None, None, 0.0, PX_PER_MM, 1.0)
+    x0 = plan.rect[0]
+    assert x0 >= 60  # 날개(50~70) 대부분을 잘라냄
+
+
+def test_text_in_trapezoid_wing_is_kept():
+    """날개에 글자가 있으면 여백이 남더라도 글자를 살린다."""
+    text = np.array([[53, 300], [60, 300], [60, 310], [53, 310]], dtype=np.float64)
+    plan = plan_crop_at_angle(trapezoid_mask(), text, None, 0.0, PX_PER_MM, 1.0, text_margin_mm=0.0)
+    assert plan.rect[0] <= 53
+    assert plan.constrained["left"]
+
+
+def test_numbering_keeps_one_mm_margin():
+    """넘버링 상하좌우에 1mm가 남아야 한다 (종이 밖이라도)."""
+    mask = np.zeros((400, 300), dtype=np.uint8)
+    mask[50:350, 40:260] = 255
+    numbering = np.array([[230, 340], [258, 340], [258, 349], [230, 349]], dtype=np.float64)
+    plan = plan_crop_at_angle(mask, None, numbering, 0.0, PX_PER_MM, 1.0)
+    margin = 1.0 * PX_PER_MM
+    assert plan.rect[2] >= 258 + margin - 1
+    assert plan.rect[3] >= 349 + margin - 1
+    assert plan.numbering_outside_paper
+
+
+def test_angle_search_stays_within_one_degree():
+    """기울기 재보정은 ±1° 안에서만 한다."""
+    text = np.array([[53, 300], [60, 300], [60, 310], [53, 310]], dtype=np.float64)
+    plan = plan_crop(trapezoid_mask(), text, None, 0.0, PX_PER_MM, 1.0, 1.0, 0.1)
+    assert abs(plan.angle_adjust_deg) <= 1.0 + 1e-9
+
+
+def text_under_left_shadow() -> tuple:
+    """왼쪽 그림자 띠(x 20~40) 안에 글자가 있는 직사각형 종이(x 40~260)와 그림자 띠 마스크."""
+    mask = np.zeros((400, 300), dtype=np.uint8)
+    mask[50:350, 40:260] = 255
+    shadow = np.zeros_like(mask)
+    shadow[50:350, 20:40] = 255
+    text = np.array([[25, 200], [35, 200], [35, 210], [25, 210]], dtype=np.float64)
+    return mask, shadow, text
+
+
+def test_shadow_left_for_text_is_not_far_background():
+    """그림자 아래 글자 때문에 남긴 그림자 띠는 재보정 판단용 여백(종이에서 1mm 넘게 떨어진 여백)으로 세지 않는다."""
+    mask, shadow, text = text_under_left_shadow()
+    without_shadow = plan_crop_at_angle(mask, text, None, 0.0, PX_PER_MM, 1.0)
+    with_shadow = plan_crop_at_angle(mask, text, None, 0.0, PX_PER_MM, 1.0, shadow_mask=shadow)
+    assert without_shadow.text_constrained["left"]
+    assert without_shadow.background_far_mm2 > 1.0
+    assert with_shadow.background_far_mm2 <= 1.0
+
+
+def test_no_angle_search_for_text_under_shadow():
+    """그림자 아래 글자로 남은 여백만 있으면 기울기를 다시 맞추지 않는다 (그림자에 맞춰 문서를 기울이지 않도록)."""
+    mask, shadow, text = text_under_left_shadow()
+    plan = plan_crop(mask, text, None, 0.0, PX_PER_MM, 1.0, 1.0, 0.1, shadow_mask=shadow)
+    assert plan.angle_adjust_deg == 0.0
+    assert plan.rect[0] <= 25
+
+
+def rotated_points(points: np.ndarray, angle_deg: float, center: tuple) -> np.ndarray:
+    """점들을 center를 중심으로 angle_deg만큼 돌린다."""
+    matrix = cv2.getRotationMatrix2D(center, angle_deg, 1.0)
+    return np.hstack([points, np.ones((len(points), 1))]) @ matrix.T
+
+
+def page_with_left_edge_text(angle_deg: float) -> tuple:
+    """A4 크기(약 200×290mm) 종이와 왼쪽 끝 1mm 안쪽의 세로 글자 줄을 angle_deg만큼 돌린다."""
+    center = (800.0, 1000.0)
+    paper = np.array([[200, 150], [1400, 150], [1400, 1850], [200, 1850]], dtype=np.float64)
+    text = np.array([[206, 300], [215, 300], [215, 1700], [206, 1700]], dtype=np.float64)
+    mask = np.zeros((2000, 1600), dtype=np.uint8)
+    cv2.fillPoly(mask, [np.round(rotated_points(paper, angle_deg, center)).astype(np.int32)], 255)
+    return mask, rotated_points(text, angle_deg, center)
+
+
+def test_small_angle_error_is_recorrected():
+    """기울기가 0.5° 틀려 끝 글자 때문에 쐐기 모양 여백이 남으면, 기울기를 다시 맞춰 여백을 없앤다."""
+    mask, text = page_with_left_edge_text(0.5)
+    base = plan_crop_at_angle(mask, text, None, 0.0, PX_PER_MM, 1.0)
+    plan = plan_crop(mask, text, None, 0.0, PX_PER_MM, 1.0, 0.8, 0.1)
+    assert base.text_constrained["left"] and base.background_far_mm2 > 1.0
+    assert abs(abs(plan.angle_adjust_deg) - 0.5) <= 0.1
+    assert plan.background_in_image_mm2 < base.background_in_image_mm2
+    assert plan.paper_lost_mm2 < base.paper_lost_mm2
+
+
+def test_torn_corner_does_not_tilt_document():
+    """찢어진 모서리 때문에 남은 여백은 문서를 돌려도 종이만 더 잘라 내므로 기울기를 다시 맞추지 않는다."""
+    mask = np.zeros((2000, 1600), dtype=np.uint8)
+    cv2.fillPoly(mask, [np.array([[200, 150], [1400, 150], [1400, 1850], [200, 1850]], dtype=np.int32)], 255)
+    cv2.fillPoly(mask, [np.array([[200, 150], [900, 150], [200, 175]], dtype=np.int32)], 0)  # 위 변 왼쪽이 얕고 길게 찢어짐
+    text = np.array([[1000, 155], [1300, 155], [1300, 170], [1000, 170]], dtype=np.float64)  # 오른쪽 위 끝 글자
+    base = plan_crop_at_angle(mask, text, None, 0.0, PX_PER_MM, 1.0)
+    plan = plan_crop(mask, text, None, 0.0, PX_PER_MM, 1.0, 0.8, 0.1)
+    assert base.text_constrained["top"] and base.background_far_mm2 > 1.0
+    # 돌리면 여백은 줄지만(213 → 109mm²) 잘려 나가는 종이가 훨씬 많이 늘어난다(45 → 1204mm²)
+    turned = plan_crop_at_angle(mask, text, None, 0.8, PX_PER_MM, 1.0)
+    assert turned.background_in_image_mm2 < 0.85 * base.background_in_image_mm2
+    assert plan.angle_adjust_deg == 0.0

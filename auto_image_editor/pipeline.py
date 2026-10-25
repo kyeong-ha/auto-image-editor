@@ -1,0 +1,509 @@
+"""파일 1장 처리 흐름.
+
+0. 불러오기 (DPI 확인, 문서 찾기용 축소 이미지 만들기)
+1~3. 문서 찾기: 여백 색 → 문서 영역 → 네 변과 경계선(그림자)
+4. 기울기 기준 정하기: 경계선 → 평행한 두 변 → 수직인 두 변 → 넘버링 → 가장 긴 변
+5. 넘버링 찾고 읽기
+6. 글자 영역 찾기
+7. 자를 영역 계산 (글자·넘버링 보존, 필요하면 ±1° 안에서 기울기 재보정)
+8. 원본에서 한 번만 회전·자르기
+9. 결과 분류 (완료 / 검수필요)
+"""
+
+from __future__ import annotations
+
+import math
+import time
+import traceback
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from . import angle_selector
+from .angle_selector import AngleDecision
+from .content_detector import detect_content_points
+from .crop_planner import CropPlan, RotatedFrame, make_rotated_frame, plan_crop
+from .geometry import compose_affine, invert_affine, rotation_about, transform_points, translation
+from .image_io import LoadedImage, read_image
+from .numbering_reader import NumberingReader, NumberingResult, bottom_right_area, find_numbering
+from .paper_detector import PaperDetection, detect_paper
+from .settings import STATUS_DONE, STATUS_ERROR, STATUS_REVIEW, Settings
+
+
+@dataclass
+class ProcessResult:
+    """파일 1장 처리 결과."""
+
+    source_path: Path
+    status: str
+    reasons: list = field(default_factory=list)  # 검수·오류 사유
+    notes: list = field(default_factory=list)  # 참고 설명
+    numbering: str | None = None
+    numbering_score: float = 0.0
+    paper_angle_deg: float | None = None  # 찾은 종이 기울기
+    correction_deg: float | None = None  # 바로잡느라 돌린 각도 (= -종이 기울기)
+    angle_basis: str = ""
+    angle_detail: str = ""
+    output_bgr: np.ndarray | None = None
+    geometry: dict = field(default_factory=dict)  # 원본 해상도 좌표의 검출 결과
+    elapsed_sec: float = 0.0
+    error_detail: str = ""  # 오류가 났을 때 개발자용 상세 내용
+
+
+class ScaleMapping:
+    """원본 해상도 좌표와 작업(축소) 이미지 좌표 사이의 변환."""
+
+    def __init__(self, full_shape: tuple, work_shape: tuple) -> None:
+        full_h, full_w = full_shape[:2]
+        work_h, work_w = work_shape[:2]
+        scale_x, scale_y = work_w / full_w, work_h / full_h
+        # 픽셀 중심 기준 변환: work = (full + 0.5) × scale - 0.5
+        self.full_to_work = np.array([[scale_x, 0, 0.5 * scale_x - 0.5], [0, scale_y, 0.5 * scale_y - 0.5]], dtype=np.float64)
+        self.work_to_full = invert_affine(self.full_to_work)
+        self.factor = 2.0 / (scale_x + scale_y)  # 작업 좌표 1픽셀 = 원본 몇 픽셀
+        self.work_center = np.array([work_w / 2.0, work_h / 2.0])
+
+    def rotated_full_matrix(self, frame) -> np.ndarray:
+        """원본 해상도 이미지 → (작업 좌표계 바로 세운 프레임을 factor배 키운) 좌표 변환."""
+        full_center = transform_points(self.work_to_full, [self.work_center])[0]
+        matrix = rotation_about(full_center, -frame.paper_angle_deg)
+        matrix[:, 2] += self.factor * frame.offset + self.factor * self.work_center - full_center
+        return matrix
+
+
+def make_work_image(full_bgr: np.ndarray, dpi: float, work_dpi: float) -> np.ndarray:
+    """문서 찾기용 축소 이미지를 만든다."""
+    scale = work_dpi / dpi
+    # CASE 1: 원본 해상도가 작업 해상도 이하 → 그대로 사용
+    if scale >= 1.0:
+        return full_bgr.copy()
+    # CASE 2: 줄여서 사용 (평균을 내며 줄여 잡음도 줄어든다)
+    height, width = full_bgr.shape[:2]
+    return cv2.resize(full_bgr, (max(1, int(round(width * scale))), max(1, int(round(height * scale)))), interpolation=cv2.INTER_AREA)
+
+
+def paper_box_in_frame(paper_mask: np.ndarray, frame) -> tuple:
+    """바로 세운 좌표계에서 종이가 차지하는 범위 (x0, y0, x1, y1)."""
+    rotated = cv2.warpAffine(paper_mask, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
+    rows = np.where(rotated.any(axis=1))[0]
+    columns = np.where(rotated.any(axis=0))[0]
+    return float(columns[0]), float(rows[0]), float(columns[-1] + 1), float(rows[-1] + 1)
+
+
+def read_numbering(
+    reader: NumberingReader,
+    full_bgr: np.ndarray,
+    mapping: ScaleMapping,
+    paper_mask: np.ndarray,
+    paper_angle_deg: float,
+    work_px_per_mm: float,
+    settings: Settings,
+) -> NumberingResult | None:
+    """주어진 기울기로 바로 세운 문서에서 넘버링을 찾는다. 결과 좌표는 원본 작업 좌표."""
+    frame = make_rotated_frame(paper_mask.shape, paper_angle_deg)
+    full_matrix = mapping.rotated_full_matrix(frame)
+    factor = mapping.factor
+    to_original_work = invert_affine(frame.matrix)
+
+    def extract_region(x0: float, y0: float, x1: float, y1: float) -> tuple:
+        """바로 세운 작업 좌표의 영역을 원본 해상도로 잘라 오고, 영역 좌표 → 원본 작업 좌표 변환을 함께 준다."""
+        size = (max(1, int(math.ceil((x1 - x0) * factor))), max(1, int(math.ceil((y1 - y0) * factor))))
+        matrix = compose_affine(translation(-x0 * factor, -y0 * factor), full_matrix)
+        region = cv2.warpAffine(full_bgr, matrix, size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+        def to_caller(points: np.ndarray) -> np.ndarray:
+            rotated_work = np.asarray(points, dtype=np.float64) / factor + np.array([x0, y0])
+            return transform_points(to_original_work, rotated_work)
+
+        return region, to_caller
+
+    paper_box = paper_box_in_frame(paper_mask, frame)
+    result = find_numbering(
+        reader,
+        extract_region,
+        paper_box,
+        work_px_per_mm,  # paper_box가 작업 좌표이므로 작업 좌표 기준 1mm 픽셀 수
+        settings.numbering_min_score,
+        (settings.numbering_search_width_ratio, settings.numbering_search_height_ratio),
+        (settings.numbering_zone_width_ratio, settings.numbering_zone_height_ratio),
+    )
+    return result
+
+
+def shadow_segments(detection: PaperDetection, mapping: ScaleMapping) -> list:
+    """확인용 이미지에 그릴 그림자 선분들 (원본 해상도 좌표)."""
+    segments = []
+    quad = detection.quad
+    corner_pairs = {"top": (0, 1), "right": (1, 2), "bottom": (2, 3), "left": (3, 0)}
+    for side, side_line in detection.sides.items():
+        # CASE: 그림자가 있는 변만 그린다
+        if side_line.has_shadow:
+            first, second = corner_pairs[side]
+            segments.append(transform_points(mapping.work_to_full, quad[[first, second]]))
+    return segments
+
+
+def numbering_surroundings_off_paper(
+    work_bgr: np.ndarray,
+    numbering_polygon: np.ndarray,
+    paper_quad: np.ndarray,
+    paper_lab: np.ndarray,
+    px_per_mm: float,
+) -> float:
+    """넘버링 상자의 네 변 바로 바깥(1.5mm 띠)마다, 종이 위에 있으면서 종이 색이 아닌 부분의 비율을 재서 가장 큰 값을 돌려준다.
+
+    포스트잇이 도장 한쪽 끝을 가렸거나 검정 영역에 일부가 묻혔으면, 그쪽 띠가 종이 색이 아니다.
+    종이 바깥(여백)은 빼고 보므로 종이 끝 가까이 찍힌 정상 도장에는 영향이 없다.
+    """
+    from .paper_detector import polygon_to_mask, to_lab
+
+    shape = work_bgr.shape[:2]
+    lab = to_lab(cv2.GaussianBlur(work_bgr, (0, 0), 1.0))
+    # 종이 경계의 흐린 부분(0.7mm)은 종이 색이 아니므로 빼고 본다 (종이 끝 가까이 찍힌 도장 오인 방지)
+    edge_margin = max(3, int(round(2 * 0.7 * px_per_mm)) | 1)
+    paper_area = cv2.erode(polygon_to_mask(paper_quad, shape), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (edge_margin, edge_margin))) > 0
+    corners = cv2.boxPoints(cv2.minAreaRect(np.asarray(numbering_polygon, dtype=np.float32))).astype(np.float64)
+    center = corners.mean(axis=0)
+    gap = 0.3 * px_per_mm
+    width = 1.5 * px_per_mm
+    worst = 0.0
+    for index in range(4):
+        start, end = corners[index], corners[(index + 1) % 4]
+        normal = np.array([-(end - start)[1], (end - start)[0]])
+        normal /= max(np.linalg.norm(normal), 1e-6)
+        # 바깥쪽을 향하게 맞춘다
+        if np.dot((start + end) / 2 - center, normal) < 0:
+            normal = -normal
+        strip = np.array([start + normal * gap, end + normal * gap, end + normal * (gap + width), start + normal * (gap + width)])
+        strip_pixels = (polygon_to_mask(strip, shape) > 0) & paper_area
+        # CASE: 종이 위에 있는 띠가 거의 없음 (종이 끝 바깥) → 이 변은 판단하지 않음
+        if strip_pixels.sum() < 10:
+            continue
+        off_paper = np.linalg.norm(lab[strip_pixels] - paper_lab, axis=1) > 15.0
+        worst = max(worst, float(off_paper.mean()))
+    return worst
+
+
+def shadow_band_mask(detection: PaperDetection) -> np.ndarray | None:
+    """그림자로 판정된 변들의 그림자 띠를 합친 마스크(원본 작업 좌표). 그림자가 없으면 None."""
+    mask = None
+    for side, band in detection.edge_band_masks.items():
+        side_line = detection.sides.get(side)
+        # CASE: 그림자로 판정된 변의 띠만 합친다
+        if side_line is not None and side_line.has_shadow:
+            mask = band.copy() if mask is None else cv2.bitwise_or(mask, band)
+    return mask
+
+
+def margin_depth_mm(allowed_mask: np.ndarray, frame: RotatedFrame, rect: tuple, px_per_mm: float) -> float:
+    """바로 세운 좌표의 자르기 영역(rect) 안에서 allowed_mask(종이 등, 원본 작업 좌표)가 아닌 곳이
+    allowed_mask에서 가장 멀리 떨어진 거리(mm)를 구한다. 그런 곳이 없으면 0.
+
+    원본 이미지 밖(바로 세우면 생기는 빈 모서리, 계산 영역 밖)도 allowed가 아닌 곳으로 센다.
+    """
+    allowed = cv2.warpAffine(allowed_mask, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
+    x0, y0, x1, y1 = (int(round(value)) for value in rect)
+    height, width = allowed.shape
+    pad = max(0, -x0, -y0, x1 - width, y1 - height)
+    # CASE: 자르기 영역이 계산 영역 밖으로 나감(원본 밖) → 바깥을 0(종이 아님)으로 채워 넓힌다
+    if pad > 0:
+        allowed = cv2.copyMakeBorder(allowed, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0)
+    distance_to_allowed = cv2.distanceTransform((allowed == 0).astype(np.uint8), cv2.DIST_L2, 5)
+    inside_crop = distance_to_allowed[y0 + pad:y1 + pad, x0 + pad:x1 + pad]
+    # CASE: 자르기 영역이 비어 있음
+    if inside_crop.size == 0:
+        return 0.0
+    return float(inside_crop.max()) / px_per_mm
+
+
+def leftover_margin_mm(detection: PaperDetection, plan: CropPlan, px_per_mm: float) -> float:
+    """자른 결과에 남는 여백이 종이에서 가장 멀리 떨어진 거리(mm)를 구한다. 여백이 없으면 0.
+
+    여백 = 자르기 영역 중 종이도 종이 가장자리 띠도 아닌 곳 (원본 이미지 밖을 여백 색으로 채우는 부분 포함).
+    가장자리 띠는 종이 바로 바깥에서 여백 색이 아닌 곳(그림자, 종이 위에 걸친 옅은 그림자)이다.
+    종이와 여백 색이 비슷하면 옅은 그림자를 놓치므로, 변마다 잰 '여백 색이 끝나는 곳까지의 폭' 띠도 더한다.
+    그림자 아래 글자 때문에 남긴 그림자는 여백으로 세지 않는다 (요구사항: 글자가 잘리면 그림자를 남긴다).
+    찢어진 모서리·사다리꼴 날개 바깥은 여백 색이라 띠에 들지 않아 여백으로 센다.
+    """
+    allowed = detection.paper_mask
+    for band in list(detection.edge_band_masks.values()) + list(detection.transition_band_masks.values()):
+        allowed = cv2.bitwise_or(allowed, band)
+    return margin_depth_mm(allowed, plan.frame, plan.rect, px_per_mm)
+
+
+def hidden_area_in_main_corner(
+    work_bgr: np.ndarray,
+    paper_mask: np.ndarray,
+    paper_lab: np.ndarray,
+    paper_angle_deg: float,
+    px_per_mm: float,
+    settings: Settings,
+) -> float:
+    """우측 하단 모서리 구역(넘버링이 보통 찍히는 곳)에서 종이 색이 아닌 큰 덩어리가 차지하는 비율을 구한다.
+
+    검정 영역·포스트잇처럼 넓게 칠해진 곳만 센다. 글자 획은 가늘어서 2mm 크기로 열기(opening)하면 사라진다.
+    """
+    from .paper_detector import to_lab
+
+    frame = make_rotated_frame(paper_mask.shape, paper_angle_deg)
+    paper_box = paper_box_in_frame(paper_mask, frame)
+    zone_x0, zone_y0, x1, y1 = bottom_right_area(paper_box, settings.numbering_zone_width_ratio, settings.numbering_zone_height_ratio)
+    rotated_bgr = cv2.warpAffine(work_bgr, frame.matrix, frame.size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    rotated_paper = cv2.warpAffine(paper_mask, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
+    columns = slice(int(zone_x0), int(math.ceil(x1)))
+    rows = slice(int(zone_y0), int(math.ceil(y1)))
+    zone_lab = to_lab(cv2.GaussianBlur(rotated_bgr, (0, 0), 1.0))[rows, columns]
+    zone_paper = rotated_paper[rows, columns] > 0
+    # CASE: 모서리 구역에 종이가 거의 없음 (찢어졌거나 잘림) → 판단하지 않음
+    if zone_paper.sum() < 100:
+        return 0.0
+    off_paper = (np.linalg.norm(zone_lab - paper_lab, axis=2) > 15.0).astype(np.uint8) * 255
+    kernel_size = max(3, int(round(2.0 * px_per_mm)) | 1)
+    large_blocks = cv2.morphologyEx(off_paper, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))) > 0
+    return float((large_blocks & zone_paper).sum() / zone_paper.sum())
+
+
+def decide_status(
+    result: ProcessResult,
+    detection: PaperDetection,
+    decision: AngleDecision,
+    numbering: NumberingResult | None,
+    settings: Settings,
+    paper_area_ratio: float,
+    numbering_off_paper_ratio: float = 0.0,
+    main_corner_hidden_ratio: float = 0.0,
+    margin_mm: float = 0.0,
+) -> None:
+    """검수가 필요한 사유를 모아 결과 분류를 정한다.
+
+    margin_mm: 결과에 남는 여백이 종이에서 가장 멀리 떨어진 거리 (leftover_margin_mm)
+    """
+    reasons = []
+    # CASE: 2장이 겹쳐 스캔된 것으로 보임
+    if detection.overlap_suspected:
+        reasons.append(f"겹친 문서 의심 - {detection.overlap_detail}")
+    # CASE: 넘버링을 못 읽음 (우측 하단만 찾는다)
+    if numbering is None:
+        reasons.append("넘버링 미인식 - 우측 하단에서 찾지 못함")
+    # CASE: 넘버링을 읽었지만 확신도가 낮음
+    elif numbering.score < settings.numbering_min_score:
+        reasons.append(f"넘버링 확신도 낮음 ({numbering.text}, {numbering.score:.2f})")
+    # CASE: 넘버링 주변에 다른 글자가 있음 (본문 숫자를 잘못 읽었을 수 있음)
+    elif not numbering.isolated:
+        reasons.append(f"넘버링 주변에 다른 글자가 있어 본문 숫자일 수 있음 ({numbering.text})")
+    # CASE: 넘버링이 모서리 구역(도장 자리) 밖에 있음 (쪽번호·날짜 같은 본문 숫자일 수 있음)
+    elif not numbering.in_corner_zone:
+        reasons.append(f"넘버링이 모서리 구역 밖에 있어 본문 숫자일 수 있음 ({numbering.text})")
+    # CASE: 넘버링 둘레가 종이 색이 아님 (포스트잇에 가려졌거나 검정 영역에 묻혀 일부를 못 읽었을 수 있음)
+    elif numbering_off_paper_ratio > settings.numbering_surroundings_limit:
+        reasons.append(f"넘버링 주변이 종이 색이 아님 - 가려졌거나 어두운 영역이라 일부를 못 읽었을 수 있음 ({numbering.text})")
+    # CASE: 우측 하단(넘버링이 보통 찍히는 곳)에 검정 영역·포스트잇 같은 큰 덩어리가 있음
+    # (진짜 넘버링이 그 안에 가려져 못 읽었고, 근처의 다른 숫자를 넘버링으로 잘못 골랐을 수 있음)
+    elif main_corner_hidden_ratio > settings.numbering_hidden_corner_limit:
+        reasons.append(f"우측 하단에 검정 영역·포스트잇 같은 덩어리가 있어 진짜 넘버링이 가려졌을 수 있음 ({numbering.text})")
+    # CASE: 길고 곧은 변 중 기울기 기준과 각도가 크게 다른 변이 있음 → 겹친 종이의 테두리이거나 심한 사다리꼴
+    deviating = [
+        angle_selector.SIDE_NAMES_KO[side]
+        for side, side_line in detection.sides.items()
+        if side_line.valid and side_line.span_mm >= 100.0 and abs(side_line.angle_deg - decision.angle_deg) > settings.side_mismatch_deg
+    ]
+    if deviating and not detection.overlap_suspected:
+        reasons.append(f"문서 변 각도가 서로 크게 다름 ({', '.join(deviating)} 변) - 겹친 문서 또는 심한 사다리꼴 의심")
+    # CASE: 종이와 여백 색이 거의 같음 (미농지 등) → 문서 외곽을 믿기 어려움
+    if detection.background.low_contrast and detection.background.paper_score < settings.low_contrast_review_score:
+        reasons.append(f"종이와 여백 색이 거의 같아 문서 외곽이 불확실함 (색 차이 점수 {detection.background.paper_score:.1f})")
+    # CASE: 네 변으로 만든 문서 모양이 비정상
+    if not detection.shape_reliable:
+        reasons.append("문서 모양 인식 불확실 (변을 제대로 찾지 못함)")
+    # CASE: 기울기 기준으로 쓸 만한 것이 없었음
+    if not decision.reliable:
+        reasons.append(f"기울기 기준 부족 ({decision.basis}: {decision.detail})")
+    # CASE: 너무 많이 기울어 있음
+    if abs(decision.angle_deg) > settings.max_angle_deg:
+        reasons.append(f"기울기가 너무 큼 ({decision.angle_deg:.1f}°)")
+    # CASE: 찾은 문서가 너무 작음
+    if paper_area_ratio < 0.15:
+        reasons.append("문서 영역이 너무 작음 (문서 인식 실패 가능)")
+    # CASE: 문서 외곽 대부분이 이미지 끝에 닿음 (여백은 항상 있으므로 인식 오류 가능)
+    if detection.border_touch_ratio > 0.6:
+        reasons.append("문서가 이미지 끝에 너무 많이 닿아 있음")
+    # CASE: 결과에 여백이 기준 이상 남음 (글자를 자르거나 종이 띠를 많이 잘라야 없앨 수 있는 찢어진 모서리·홈·날개, 원본 밖을 채운 부분 등)
+    if margin_mm >= settings.margin_review_mm:
+        reasons.append(f"결과에 여백이 {settings.margin_review_mm:g}mm 이상 남음 (최대 약 {margin_mm:.1f}mm)")
+    result.reasons = reasons
+    result.status = STATUS_REVIEW if reasons else STATUS_DONE
+
+
+def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingReader, source_path: Path) -> ProcessResult:
+    """불러온 이미지 1장을 처리한다."""
+    started = time.perf_counter()
+    result = ProcessResult(source_path=source_path, status=STATUS_DONE)
+    full_bgr = loaded.bgr
+    work_bgr = make_work_image(full_bgr, loaded.dpi, settings.work_dpi)
+    mapping = ScaleMapping(full_bgr.shape, work_bgr.shape)
+    full_px_per_mm = loaded.dpi / 25.4
+    work_px_per_mm = full_px_per_mm / mapping.factor
+
+    # 1~3. 문서 찾기
+    detection = detect_paper(work_bgr, work_px_per_mm, settings.shadow_min_width_mm)
+
+    # 4. 기울기 기준 정하기
+    decision = angle_selector.choose_angle_from_sides(detection.sides, settings)
+    numbering = None
+    # CASE: 변으로 기울기를 정할 수 없음
+    if decision is None:
+        # 변으로 정할 수 없음 → 넘버링 글자줄 기준 (대략적인 기울기로 세운 뒤 넘버링을 찾는다)
+        numbering = read_numbering(reader, full_bgr, mapping, detection.paper_mask, detection.coarse_angle_deg, work_px_per_mm, settings)
+        # CASE 1: 넘버링을 믿을 만하게 읽음 → 넘버링 글자줄 기준
+        if numbering is not None and numbering.score >= settings.numbering_min_score and numbering.trustworthy:
+            angle = detection.coarse_angle_deg + numbering.angle_deg
+            decision = AngleDecision(angle, angle_selector.BASIS_NUMBERING, f"넘버링 {numbering.text} 글자줄", True)
+            result.notes.append("넘버링 기준으로 기울기 보정 (도장 자체가 기울어 찍혔을 수 있음)")
+        # CASE 2: 넘버링도 없음 → 최후 수단
+        else:
+            decision = angle_selector.choose_longest_side(detection.sides, detection.coarse_angle_deg)
+
+    # 5. 넘버링 찾고 읽기 (정한 기울기로 바로 세운 뒤 다시 찾는다)
+    numbering = read_numbering(reader, full_bgr, mapping, detection.paper_mask, decision.angle_deg, work_px_per_mm, settings) or numbering
+
+    # 6. 글자 영역
+    content_points = detect_content_points(work_bgr, detection.paper_mask, detection.edge_band_masks, decision.angle_deg, work_px_per_mm)
+
+    # 7. 자를 영역
+    plan = plan_crop(
+        detection.paper_mask,
+        content_points,
+        None if numbering is None else numbering.polygon,
+        decision.angle_deg,
+        work_px_per_mm,
+        settings.numbering_margin_mm,
+        settings.angle_search_range_deg,
+        settings.angle_search_step_deg,
+        shadow_band_mask(detection),
+    )
+
+    # 8. 원본에서 한 번만 회전·자르기
+    output_bgr, output_matrix = render_output(full_bgr, mapping, plan, full_px_per_mm, settings, detection.background.color_bgr)
+
+    # 결과 정리
+    paper_angle = plan.frame.paper_angle_deg
+    result.paper_angle_deg = paper_angle
+    result.correction_deg = -paper_angle
+    result.angle_basis = decision.basis
+    result.angle_detail = decision.detail
+    result.output_bgr = output_bgr
+    # CASE: 넘버링을 읽었을 때만 결과에 적는다
+    if numbering is not None:
+        result.numbering = numbering.text
+        result.numbering_score = numbering.score
+    add_notes(result, detection, plan)
+
+    output_h, output_w = output_bgr.shape[:2]
+    crop_polygon = transform_points(invert_affine(output_matrix), [[0, 0], [output_w, 0], [output_w, output_h], [0, output_h]])
+    result.geometry = {
+        "output_matrix": output_matrix,
+        "output_size": (output_w, output_h),
+        "paper_quad": transform_points(mapping.work_to_full, detection.quad),
+        "shadow_segments": shadow_segments(detection, mapping),
+        "numbering_polygon": None if numbering is None else transform_points(mapping.work_to_full, numbering.polygon),
+        "numbering_text": None if numbering is None else numbering.text,
+        "crop_polygon": crop_polygon,
+    }
+
+    paper_area_ratio = float((detection.paper_mask > 0).mean())
+    off_paper_ratio = 0.0
+    main_corner_hidden_ratio = 0.0
+    # CASE: 넘버링을 찾았을 때만 둘레가 종이 색인지, 우측 하단이 가려져 있지 않은지 확인한다
+    if numbering is not None:
+        off_paper_ratio = numbering_surroundings_off_paper(work_bgr, numbering.polygon, detection.quad, detection.paper_lab, work_px_per_mm)
+        main_corner_hidden_ratio = hidden_area_in_main_corner(
+            work_bgr, detection.paper_mask, detection.paper_lab, plan.frame.paper_angle_deg, work_px_per_mm, settings
+        )
+    margin_mm = leftover_margin_mm(detection, plan, work_px_per_mm)
+    decide_status(result, detection, decision, numbering, settings, paper_area_ratio, off_paper_ratio, main_corner_hidden_ratio, margin_mm)
+    result.elapsed_sec = time.perf_counter() - started
+    return result
+
+
+def render_output(
+    full_bgr: np.ndarray,
+    mapping: ScaleMapping,
+    plan: CropPlan,
+    full_px_per_mm: float,
+    settings: Settings,
+    background_bgr: tuple,
+) -> tuple:
+    """자르기 계획대로 원본에서 한 번에 회전·자른 결과와 그 변환 행렬을 돌려준다."""
+    factor = mapping.factor
+    x0, y0, x1, y1 = (value * factor for value in plan.rect)
+
+    # 가장자리 잡티를 없애려고 글자·넘버링 제약이 없는 변은 조금 더 안쪽으로 자른다
+    inset = settings.edge_inset_mm * full_px_per_mm
+    required = None if plan.required_box is None else tuple(value * factor for value in plan.required_box)
+    # CASE: 왼쪽 변에 글자·넘버링 제약이 없을 때만 깎는다
+    if not plan.constrained.get("left"):
+        x0 = x0 + inset if required is None else min(x0 + inset, max(x0, required[0]))
+    # CASE: 위쪽 변에 제약이 없을 때만 깎는다
+    if not plan.constrained.get("top"):
+        y0 = y0 + inset if required is None else min(y0 + inset, max(y0, required[1]))
+    # CASE: 오른쪽 변에 제약이 없을 때만 깎는다
+    if not plan.constrained.get("right"):
+        x1 = x1 - inset if required is None else max(x1 - inset, min(x1, required[2]))
+    # CASE: 아래쪽 변에 제약이 없을 때만 깎는다
+    if not plan.constrained.get("bottom"):
+        y1 = y1 - inset if required is None else max(y1 - inset, min(y1, required[3]))
+
+    width = max(1, int(round(x1 - x0)))
+    height = max(1, int(round(y1 - y0)))
+    matrix = compose_affine(translation(-x0, -y0), mapping.rotated_full_matrix(plan.frame))
+    output = cv2.warpAffine(
+        full_bgr,
+        matrix,
+        (width, height),
+        flags=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=tuple(int(value) for value in background_bgr),
+    )
+    return output, matrix
+
+
+def add_notes(result: ProcessResult, detection: PaperDetection, plan: CropPlan) -> None:
+    """처리 중 있었던 일을 사람이 읽을 설명으로 남긴다."""
+    shadow_sides = [angle_selector.SIDE_NAMES_KO[side] for side, side_line in detection.sides.items() if side_line.has_shadow]
+    # CASE: 그림자를 찾은 경우
+    if shadow_sides:
+        result.notes.append(f"경계선(그림자) 발견: {', '.join(shadow_sides)} 변")
+    kept_sides = [angle_selector.SIDE_NAMES_KO[side] for side, held in plan.constrained.items() if held]
+    # CASE: 글자·넘버링 때문에 여백이 남은 경우
+    if kept_sides and plan.background_mm2 > 1.0:
+        result.notes.append(f"글자·넘버링 보존을 위해 여백 남김: {', '.join(kept_sides)} 변 (약 {plan.background_mm2:.0f}mm²)")
+    # CASE: 기울기를 재보정한 경우
+    if plan.angle_adjust_deg != 0:
+        result.notes.append(f"글자가 잘리지 않도록 기울기 재보정 {plan.angle_adjust_deg:+.1f}°")
+    # CASE: 넘버링 1mm 때문에 종이 밖이 들어간 경우
+    if plan.numbering_outside_paper:
+        result.notes.append("넘버링 1mm 여백 확보를 위해 종이 밖 여백 일부 포함")
+
+
+def process_file(path: Path, settings: Settings, reader: NumberingReader) -> tuple:
+    """파일 1장을 읽어 처리한다. 오류가 나도 예외를 밖으로 던지지 않고 결과에 담는다.
+
+    돌려주는 값: (처리 결과, 원본 이미지 또는 None, 원본 정보 또는 None)
+    """
+    started = time.perf_counter()
+    try:
+        loaded = read_image(path, settings.default_dpi)
+    except Exception as error:  # 파일을 열 수 없음
+        result = ProcessResult(source_path=path, status=STATUS_ERROR, reasons=[f"파일 읽기 실패: {error}"])
+        result.error_detail = traceback.format_exc()
+        result.elapsed_sec = time.perf_counter() - started
+        return result, None, None
+    try:
+        result = process_loaded(loaded, settings, reader, path)
+    except Exception as error:  # 처리 중 예상하지 못한 오류
+        result = ProcessResult(source_path=path, status=STATUS_ERROR, reasons=[f"처리 중 오류: {error}"])
+        result.error_detail = traceback.format_exc()
+        result.elapsed_sec = time.perf_counter() - started
+    return result, loaded.bgr, loaded.source

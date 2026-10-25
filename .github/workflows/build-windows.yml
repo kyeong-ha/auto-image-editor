@@ -1,0 +1,72 @@
+# Windows용 실행 파일(exe) 자동 빌드
+# - 합성 이미지로 테스트한 뒤 exe를 만들고, 인터넷 연결을 막은 상태에서 exe가 동작하는지 확인한다.
+# - 결과물(ScanCropper-windows.zip)은 Actions 실행 화면의 Artifacts에서 내려받는다.
+# - 실제 스캔 이미지는 사용하지 않는다.
+name: Windows 실행 파일 빌드
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: 라이브러리 설치
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: 테스트 (합성 이미지)
+        run: python -m pytest -q tests
+
+      - name: exe 빌드
+        run: pyinstaller ScanCropper.spec --noconfirm
+
+      - name: exe 동작 확인 (인터넷 차단 상태에서 합성 이미지 처리)
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path dist\ScanCropper\ScanCropper.exe).Path
+          New-NetFirewallRule -DisplayName "ScanCropper 인터넷 차단" -Direction Outbound -Program $exe -Action Block | Out-Null
+          python -m tools.make_synthetic --out smoke --count 6 --seed 3
+          Remove-Item smoke\*.json
+          $process = Start-Process -FilePath $exe -ArgumentList "smoke" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "exe 실행 실패 (종료 코드 $($process.ExitCode))" }
+          $table = Get-ChildItem smoke -Recurse -Filter "처리결과.csv" | Select-Object -First 1
+          if (-not $table) { throw "결과표가 만들어지지 않았습니다" }
+          Get-Content $table.FullName -Encoding utf8
+          $done = Get-ChildItem (Join-Path $table.DirectoryName "완료") -Filter *.jpg
+          if ($done.Count -lt 1) { throw "완료된 파일이 없습니다" }
+
+      - name: 압축
+        shell: pwsh
+        run: |
+          $size = (Get-ChildItem dist\ScanCropper -Recurse | Measure-Object Length -Sum).Sum / 1MB
+          Write-Output ("프로그램 폴더 크기: {0:N0} MB" -f $size)
+          Compress-Archive -Path dist\ScanCropper -DestinationPath ScanCropper-windows.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ScanCropper-windows
+          path: ScanCropper-windows.zip
+          retention-days: 30
+
+      # 사전 테스트용 합성 이미지 35장 (미농지 등 상황별 1장씩)을 만들고 자동 채점 결과를 기록에 남긴다
+      - name: 사전 테스트 이미지 만들기와 채점
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          python -m tools.make_pretest_set --out pretest
+          python -m tools.evaluate --data pretest --report pretest-report.md --workers 2
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pretest-images
+          path: pretest
+          retention-days: 30
