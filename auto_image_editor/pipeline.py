@@ -329,7 +329,7 @@ def decide_status(
     # CASE: 문서 외곽 대부분이 이미지 끝에 닿음 (여백은 항상 있으므로 인식 오류 가능)
     if detection.border_touch_ratio > 0.6:
         reasons.append("문서가 이미지 끝에 너무 많이 닿아 있음")
-    # CASE: 결과에 여백이 기준 이상 남음 (글자·넘버링을 살리느라 못 자른 찢어진 모서리·날개, 원본 밖을 채운 부분 등)
+    # CASE: 결과에 여백이 기준 이상 남음 (글자를 자르거나 종이 띠를 많이 잘라야 없앨 수 있는 찢어진 모서리·홈·날개, 원본 밖을 채운 부분 등)
     if margin_mm >= settings.margin_review_mm:
         reasons.append(f"결과에 여백이 {settings.margin_review_mm:g}mm 이상 남음 (최대 약 {margin_mm:.1f}mm)")
     result.reasons = reasons

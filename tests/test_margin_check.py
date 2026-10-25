@@ -34,7 +34,7 @@ def test_margin_depth_is_distance_from_paper():
 
 
 def test_torn_corner_left_in_crop_is_margin():
-    """글자 때문에 못 자른 찢어진 모서리(종이가 없는 삼각형)는 여백으로 잰다."""
+    """자르지 못하고 남긴 찢어진 모서리(종이가 없는 삼각형)는 여백으로 잰다."""
     mask = paper_mask()
     cv2.fillPoly(mask, [np.array([[100, 100], [160, 100], [100, 160]], dtype=np.int32)], 0)
     frame = make_rotated_frame(mask.shape, 0.0)

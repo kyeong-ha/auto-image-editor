@@ -234,7 +234,7 @@ def evaluate_one(image_path: str, failure_dir: str | None) -> dict:
     elif options.get("stamp_position", "bottom_right") != "bottom_right":
         record["status_ok"] = result.status == STATUS_REVIEW
         numbering_requirement = True
-    # CASE: 정답 자르기에도 여백이 기준 이상 남음 (글자 때문에 못 자른 찢어진 모서리 등) → 검수필요가 정답
+    # CASE: 정답 자르기에도 여백이 기준 이상 남음 (남길 수밖에 없는 찢어진 모서리 등) → 검수필요가 정답
     elif margin_needs_review:
         record["status_ok"] = result.status == STATUS_REVIEW
         numbering_requirement = True
