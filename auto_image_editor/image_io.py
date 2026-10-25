@@ -84,6 +84,9 @@ def choose_dpi(file_dpi: tuple | None, default_dpi: float) -> float:
 def read_image(path: Path, default_dpi: float) -> LoadedImage:
     """이미지 파일을 읽는다. 한글 경로도 지원한다."""
     data = np.fromfile(str(path), dtype=np.uint8)
+    # CASE: 빈 파일 (0바이트) → OpenCV의 영어 오류 대신 알기 쉬운 문장으로 알린다
+    if data.size == 0:
+        raise ValueError("파일이 비어 있습니다 (0바이트, 저장이나 복사가 덜 되었을 수 있음)")
     bgr = cv2.imdecode(data, cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
     # CASE: 이미지로 읽을 수 없는 파일
     if bgr is None:

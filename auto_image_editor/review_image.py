@@ -29,6 +29,10 @@ COLOR_SHADOW = (255, 120, 0)
 COLOR_NUMBERING = (0, 0, 255)
 COLOR_CROP = (0, 220, 255)
 
+# 아주 작은 이미지도 알아볼 수 있도록: 미리보기 긴 변 최소 크기, 사유 글 상자 최소 폭 (픽셀)
+MIN_PREVIEW_SIZE = 300
+MIN_HEADER_WIDTH = 800
+
 
 def load_font(size: int) -> ImageFont.ImageFont:
     """한글을 쓸 수 있는 글꼴을 찾아 연다 (Windows는 맑은 고딕). 없으면 기본 글꼴."""
@@ -52,7 +56,12 @@ def make_review_image(full_bgr: np.ndarray, geometry: dict, title: str, lines: l
     """확인용 이미지를 만든다. title은 결과 분류, lines는 사유·설명 문장 목록."""
     height, width = full_bgr.shape[:2]
     scale = min(1.0, max_size / max(height, width))
-    preview = cv2.resize(full_bgr, (int(round(width * scale)), int(round(height * scale))), interpolation=cv2.INTER_AREA)
+    interpolation = cv2.INTER_AREA
+    # CASE: 아주 작은 이미지 → 알아볼 수 있게 키운다 (픽셀이 보이도록 가장 가까운 점으로)
+    if max(height, width) < MIN_PREVIEW_SIZE:
+        scale = MIN_PREVIEW_SIZE / max(height, width)
+        interpolation = cv2.INTER_NEAREST
+    preview = cv2.resize(full_bgr, (max(1, int(round(width * scale))), max(1, int(round(height * scale)))), interpolation=interpolation)
     thickness = max(2, int(round(max(preview.shape[:2]) / 500)))
 
     draw_polygon(preview, geometry.get("paper_quad"), scale, COLOR_PAPER, thickness)
@@ -62,13 +71,14 @@ def make_review_image(full_bgr: np.ndarray, geometry: dict, title: str, lines: l
     numbering_polygon = geometry.get("numbering_polygon")
     draw_polygon(preview, numbering_polygon, scale, COLOR_NUMBERING, thickness)
 
-    # 위쪽에 글 상자를 붙여 사유를 한글로 적는다
-    font_size = max(16, int(round(preview.shape[1] / 45)))
+    # 위쪽에 글 상자를 붙여 사유를 한글로 적는다 (좁은 이미지도 글이 잘리지 않도록 최소 폭을 둔다)
+    canvas_width = max(preview.shape[1], MIN_HEADER_WIDTH)
+    font_size = max(16, int(round(canvas_width / 45)))
     font = load_font(font_size)
     text_lines = [title] + list(lines)
     line_height = int(font_size * 1.5)
     header_height = line_height * len(text_lines) + font_size
-    header = Image.new("RGB", (preview.shape[1], header_height), (255, 255, 255))
+    header = Image.new("RGB", (canvas_width, header_height), (255, 255, 255))
     draw = ImageDraw.Draw(header)
     for index, text in enumerate(text_lines):
         color = (200, 0, 0) if index == 0 else (20, 20, 20)
@@ -87,4 +97,7 @@ def make_review_image(full_bgr: np.ndarray, geometry: dict, title: str, lines: l
         label_draw.text(label_position, label, font=font, fill=(255, 0, 0))
         preview = cv2.cvtColor(np.array(pil_preview), cv2.COLOR_RGB2BGR)
 
+    # CASE: 미리보기가 글 상자보다 좁음 → 오른쪽을 흰색으로 채워 폭을 맞춘다
+    if preview.shape[1] < canvas_width:
+        preview = cv2.copyMakeBorder(preview, 0, 0, 0, canvas_width - preview.shape[1], cv2.BORDER_CONSTANT, value=(255, 255, 255))
     return np.vstack([header_bgr, preview])
