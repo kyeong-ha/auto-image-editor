@@ -39,6 +39,10 @@ TEAR_MIN_AREA_MM2 = 6.0
 # 이웃한 3mm 조각끼리 이만큼보다 덜 다르면 조명 변화로 보고 덮개로 넓혀 간다 (종이·포스트잇은 갑자기 달라짐)
 LIGHTING_SEED_DELTA = 6.0
 LIGHTING_STEP_DELTA = 3.0
+# 조명으로 고친 뒤 찾은 종이가 덮개의 밝기 변화를 이 비율 이상 따라가야 조명으로 본다.
+# 덮개만 어두워진 경우(덮개가 들뜨거나 덮개 자체가 고르지 않음)에는 종이가 따라가지 않는데(비율 0 안팎),
+# 그때 고치면 종이에 없던 밝기 변화가 생겨, 색 차이가 작은 미농지는 한쪽이 여백으로 잡힌다
+LIGHTING_PAPER_FOLLOW_MIN = 0.5
 
 
 @dataclass
@@ -228,6 +232,49 @@ def lighting_correction(work_lab: np.ndarray, cover_lab: np.ndarray, px_per_mm: 
     low = (predicted - cover_mean).min(axis=0)
     high = (predicted - cover_mean).max(axis=0)
     return np.clip(correction, low, high).astype(np.float32)
+
+
+def paper_follows_lighting(
+    original_lab: np.ndarray,
+    correction: np.ndarray,
+    component: np.ndarray,
+    cover_lightness: float,
+    px_per_mm: float,
+) -> bool:
+    """조명 곡면(correction)의 밝기 변화를 종이도 따라가는지 본다 (덮개만 어두워진 것이 아닌지).
+
+    종이 안쪽(덩어리를 5mm 깎은 곳)을 10mm 칸으로 나눠 칸마다 고치기 전 밝기(L*)와 보정량의 중간값을 구한다
+    (글자는 중간값에서 빠진다). 조명은 밝기를 곱으로 바꾸므로, 덮개가 보정량만큼 어두워진 자리에서 종이는
+    보정량 × (종이 L*+16)/(덮개 L*+16) 만큼 어두워질 것으로 보고, 실제 종이 밝기가 이 기대값을 따라가는 비율을 맞춘다.
+    조명이면 비율이 1 안팎, 덮개만 어두워졌으면 0 안팎이다.
+    """
+    erode_size = max(3, int(round(5 * px_per_mm)) | 1)
+    inner = cv2.erode(component, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_size, erode_size))) > 0
+    tile = max(4, int(round(10 * px_per_mm)))
+    height, width = inner.shape
+    lightness, amount = [], []
+    for y in range(0, height - tile + 1, tile):
+        for x in range(0, width - tile + 1, tile):
+            cell = inner[y:y + tile, x:x + tile]
+            # CASE: 칸 대부분이 종이 안쪽일 때만 쓴다 (종이 가장자리·여백이 섞인 칸은 뺀다)
+            if cell.mean() < 0.8:
+                continue
+            lightness.append(np.median(original_lab[y:y + tile, x:x + tile, 0][cell]))
+            amount.append(np.median(correction[y:y + tile, x:x + tile, 0][cell]))
+    lightness = np.array(lightness, dtype=np.float64)
+    amount = np.array(amount, dtype=np.float64)
+    # CASE: 종이 칸이 너무 적거나, 종이 안에서 보정량이 거의 같음 → 고쳐도 종이에 주는 영향이 작아 그대로 고친다
+    if len(amount) < 6 or np.ptp(amount) < 2.0:
+        return True
+    expected = amount * (np.median(lightness) + 16.0) / (cover_lightness + 16.0)
+    slope, intercept = np.polyfit(expected, lightness, 1)
+    residual = lightness - (slope * expected + intercept)
+    spread = 1.4826 * np.median(np.abs(residual - np.median(residual)))
+    keep = np.abs(residual) <= max(3.0 * spread, 1.0)
+    # CASE: 사진·표처럼 종이 밝기에서 크게 벗어난 칸이 있음 → 그 칸을 빼고 다시 맞춘다
+    if keep.sum() >= 6 and not keep.all():
+        slope = np.polyfit(expected[keep], lightness[keep], 1)[0]
+    return bool(slope >= LIGHTING_PAPER_FOLLOW_MIN)
 
 
 def estimate_background(work_bgr: np.ndarray, work_lab: np.ndarray, px_per_mm: float) -> BackgroundModel:
@@ -1157,12 +1204,18 @@ def detect_paper(work_bgr: np.ndarray, px_per_mm: float, shadow_min_width_mm: fl
     work_lab = to_lab(smooth_bgr)
     background = estimate_background(work_bgr, work_lab, px_per_mm)
     correction = lighting_correction(work_lab, background.mean_lab, px_per_mm)
+    original_lab, original_background = work_lab, background
     # CASE: 조명이 고르지 않음 → 덮개 색 변화를 이미지 전체에서 빼 평평하게 한 뒤 여백 색부터 다시 알아낸다
     # (한쪽이 어두워진 덮개가 종이 색과 비슷해져 종이로 잡히는 것을 막는다)
     if correction is not None:
         work_lab = work_lab - correction
         background = estimate_background(work_bgr, work_lab, px_per_mm)
     component, background_distance_map, other_blobs = segment_paper(work_lab, background, px_per_mm)
+    # CASE: 고쳐서 찾은 종이가 그 밝기 변화를 따라가지 않음 → 조명이 아니라 덮개만 어두워진 것이므로 고치지 않고 다시 찾는다
+    if correction is not None and not paper_follows_lighting(original_lab, correction, component, original_background.mean_lab[0], px_per_mm):
+        correction = None
+        work_lab, background = original_lab, original_background
+        component, background_distance_map, other_blobs = segment_paper(work_lab, background, px_per_mm)
 
     erode_size = max(3, int(round(5 * px_per_mm)) | 1)
     inner = cv2.erode(component, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_size, erode_size)))
