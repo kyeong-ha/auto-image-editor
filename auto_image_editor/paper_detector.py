@@ -32,6 +32,10 @@ LOW_CONTRAST_MIN_THRESHOLD = 1.8
 SCANNER_STRIP_MAX_MM = 15.0
 # 덮개 밝기(L*)가 이미지 가장자리에서 이만큼 넘게 달라지면 조명이 고르지 않은 것으로 보고 평평하게 고친 뒤 찾는다
 LIGHTING_MIN_RANGE = 8.0
+# 조명 곡면을 맞출 덮개 조각 고르기: 고른 덮개 색에서 이만큼(ΔE) 안이면 시작 조각,
+# 이웃한 3mm 조각끼리 이만큼보다 덜 다르면 조명 변화로 보고 덮개로 넓혀 간다 (종이·포스트잇은 갑자기 달라짐)
+LIGHTING_SEED_DELTA = 6.0
+LIGHTING_STEP_DELTA = 3.0
 
 
 @dataclass
@@ -117,51 +121,96 @@ def border_band_pixels(image: np.ndarray, band: int) -> np.ndarray:
     return np.concatenate(pieces, axis=0)
 
 
-def border_band_positions(height: int, width: int, band: int) -> np.ndarray:
-    """border_band_pixels와 같은 순서로, 가장자리 띠 픽셀들의 (x, y) 위치를 돌려준다."""
-    columns = np.broadcast_to(np.arange(width, dtype=np.float32)[None, :], (height, width))
-    rows = np.broadcast_to(np.arange(height, dtype=np.float32)[:, None], (height, width))
-    return border_band_pixels(np.stack([columns, rows], axis=2), band)
+def border_ring_segments(work_lab: np.ndarray, band: int, segment_px: int) -> tuple:
+    """이미지 가장자리 띠를 시계 방향으로 한 바퀴 돌며 짧은 조각으로 나눈다.
+
+    돌려주는 값: (조각별 중간 색 Lab N×3, 조각별 중심 위치 (x, y) N×2, 조각별 이미지 끝 이름 목록)
+    조각 순서가 고리 순서라 앞뒤 조각이 서로 이웃이다 (마지막 조각과 첫 조각도 이웃).
+    """
+    height, width = work_lab.shape[:2]
+    colors, centers, sides = [], [], []
+
+    def add(region: np.ndarray, center: tuple, side: str) -> None:
+        """조각 하나를 더한다 (비어 있으면 건너뜀)."""
+        # CASE: 조각이 비어 있음 (이미지가 아주 작음)
+        if region.size == 0:
+            return
+        colors.append(np.median(region.reshape(-1, 3), axis=0))
+        centers.append(center)
+        sides.append(side)
+
+    for x in range(0, width, segment_px):
+        add(work_lab[:band, x:x + segment_px], (x + segment_px / 2, band / 2), "top")
+    for y in range(0, height, segment_px):
+        add(work_lab[y:y + segment_px, width - band:], (width - band / 2, y + segment_px / 2), "right")
+    for x in range(width, 0, -segment_px):
+        add(work_lab[height - band:, max(0, x - segment_px):x], (x - segment_px / 2, height - band / 2), "bottom")
+    for y in range(height, 0, -segment_px):
+        add(work_lab[max(0, y - segment_px):y, :band], (band / 2, y - segment_px / 2), "left")
+    return np.array(colors, dtype=np.float64), np.array(centers, dtype=np.float64), sides
 
 
-def lighting_design(positions: np.ndarray, height: int, width: int) -> np.ndarray:
-    """조명 곡면(2차식) 계산용 행렬: 1, u, v, u², v², uv (u, v는 이미지 가로·세로를 -1~1로 맞춘 위치)."""
+def lighting_design(positions: np.ndarray, height: int, width: int, terms: int) -> np.ndarray:
+    """조명 곡면 계산용 행렬. terms=6: 1, u, v, u², v², uv (2차) / terms=3: 1, u, v (1차).
+    u, v는 이미지 가로·세로를 -1~1로 맞춘 위치."""
     u = positions[:, 0] / max(width - 1, 1) * 2 - 1
     v = positions[:, 1] / max(height - 1, 1) * 2 - 1
-    return np.stack([np.ones_like(u), u, v, u * u, v * v, u * v], axis=1).astype(np.float64)
+    columns = [np.ones_like(u), u, v, u * u, v * v, u * v]
+    return np.stack(columns[:terms], axis=1).astype(np.float64)
 
 
-def lighting_correction(work_lab: np.ndarray, px_per_mm: float) -> np.ndarray | None:
+def lighting_correction(work_lab: np.ndarray, cover_lab: np.ndarray, px_per_mm: float) -> np.ndarray | None:
     """덮개(여백) 색이 이미지 위치에 따라 크게 달라지면(고르지 않은 조명) 그 변화량 지도를 돌려준다. 고르면 None.
 
-    이미지 가장자리 띠의 색에 2차 곡면을 맞춘다. 이미지 끝에 걸린 종이·포스트잇처럼 덮개가 아닌 픽셀은
-    곡면에서 크게 벗어나므로 몇 번 되풀이하며 빼고 맞춘다 (덮개가 가장자리의 대부분이라는 가정).
+    cover_lab: 여백 색 알아내기(estimate_background)에서 고른 덮개 색 (조명이 고르지 않으면 덮개 일부의 색)
+    1. 이미지 가장자리 띠를 3mm 조각으로 나눠 한 바퀴 돈다.
+    2. 덮개 색과 가까운 조각에서 시작해, 이웃 조각과 색이 조금씩만 다르면(조명 변화) 덮개로 넓혀 간다.
+       이미지 끝에 걸린 종이·겹친 종이·포스트잇은 덮개와 색이 갑자기 달라져 넓혀 가지 않는다.
+    3. 덮개 조각들에 곡면을 맞춘다 (덮개가 세 변 이상에 보이면 2차, 두 변이면 1차, 그보다 적으면 고치지 않음).
     곡면이 가장자리 안에서 L* 기준 LIGHTING_MIN_RANGE 넘게 달라질 때만 고친다 (보통 스캔은 그대로 둔다).
     돌려주는 값은 '그 자리 덮개 색 - 덮개 평균 색'이며, 이것을 이미지 전체(종이 포함)에서 빼면 조명이 평평해진다.
     """
     height, width = work_lab.shape[:2]
     band = max(3, int(round(1.5 * px_per_mm)))
-    border_lab = border_band_pixels(work_lab, band).astype(np.float64)
-    design = lighting_design(border_band_positions(height, width, band), height, width)
-    step = max(1, len(border_lab) // 20000)
-    border_lab, design = border_lab[::step], design[::step]
-    inliers = np.ones(len(border_lab), dtype=bool)
-    coefficients = None
-    for _ in range(6):
-        # CASE: 맞출 덮개 픽셀이 너무 적음 → 고치지 않는다
-        if inliers.sum() < 200:
-            return None
-        coefficients = np.linalg.lstsq(design[inliers], border_lab[inliers], rcond=None)[0]
-        residual = np.linalg.norm(border_lab - design @ coefficients, axis=1)
-        scale = max(1.4826 * float(np.median(residual[inliers])), 1.0)
-        inliers = residual < 3.0 * scale
-    # CASE: 덮개로 맞춘 픽셀이 가장자리의 절반이 안 됨 → 덮개를 믿을 수 없어 고치지 않는다
-    if inliers.mean() < 0.5:
+    colors, centers, sides = border_ring_segments(work_lab, band, max(3, int(round(3.0 * px_per_mm))))
+    count = len(colors)
+    # CASE: 조각이 너무 적음 (아주 작은 이미지) → 고치지 않는다
+    if count < 20:
         return None
-    predicted = design[inliers] @ coefficients
+    is_cover = np.linalg.norm(colors - cover_lab, axis=1) < LIGHTING_SEED_DELTA
+    # 덮개 조각에서 이웃으로 넓혀 간다 (고리를 앞뒤로 몇 번 훑어 끝까지 퍼지게 한다)
+    for _ in range(4):
+        changed = False
+        for index in list(range(count)) + list(range(count - 1, -1, -1)):
+            # CASE: 이미 덮개 조각 → 건너뜀
+            if is_cover[index]:
+                continue
+            for neighbor in ((index - 1) % count, (index + 1) % count):
+                # CASE: 이웃이 덮개이고 색 차이가 조명 변화 정도로 작음 → 이 조각도 덮개
+                if is_cover[neighbor] and np.linalg.norm(colors[index] - colors[neighbor]) < LIGHTING_STEP_DELTA:
+                    is_cover[index] = True
+                    changed = True
+                    break
+        # CASE: 더 넓혀지지 않음 → 끝
+        if not changed:
+            break
+    covered_sides = sum(1 for side in SIDES if np.mean([cover for cover, name in zip(is_cover, sides) if name == side]) >= 0.3)
+    # CASE 1: 덮개가 세 변 이상에 보임 → 2차 곡면
+    if covered_sides >= 3:
+        terms = 6
+    # CASE 2: 두 변에만 보임 → 1차 평면 (2차는 덮개가 없는 쪽에서 크게 휠 수 있음)
+    elif covered_sides == 2:
+        terms = 3
+    # CASE 3: 덮개가 한 변 이하 → 조명 변화를 알 수 없어 고치지 않는다
+    else:
+        return None
+    design = lighting_design(centers[is_cover], height, width, terms)
+    coefficients = np.linalg.lstsq(design, colors[is_cover], rcond=None)[0]
+    predicted = design @ coefficients
     # CASE: 덮개 색이 위치에 따라 별로 달라지지 않음 → 고칠 필요 없음
     if np.ptp(predicted[:, 0]) < LIGHTING_MIN_RANGE:
         return None
+    coefficients = np.vstack([coefficients, np.zeros((6 - terms, 3))])
     cover_mean = predicted.mean(axis=0)
     # 이미지 전체의 곡면 값 (큰 행렬을 만들지 않도록 가로·세로를 따로 계산해 더한다)
     u = (np.arange(width, dtype=np.float32) / max(width - 1, 1) * 2 - 1)[None, :, None]
@@ -1093,12 +1142,13 @@ def detect_paper(work_bgr: np.ndarray, px_per_mm: float, shadow_min_width_mm: fl
     work_bgr = hide_scanner_strips(work_bgr, px_per_mm)
     smooth_bgr = cv2.GaussianBlur(work_bgr, (0, 0), 1.0)
     work_lab = to_lab(smooth_bgr)
-    correction = lighting_correction(work_lab, px_per_mm)
-    # CASE: 조명이 고르지 않음 → 덮개 색 변화를 이미지 전체에서 빼 평평하게 한 뒤 찾는다
+    background = estimate_background(work_bgr, work_lab, px_per_mm)
+    correction = lighting_correction(work_lab, background.mean_lab, px_per_mm)
+    # CASE: 조명이 고르지 않음 → 덮개 색 변화를 이미지 전체에서 빼 평평하게 한 뒤 여백 색부터 다시 알아낸다
     # (한쪽이 어두워진 덮개가 종이 색과 비슷해져 종이로 잡히는 것을 막는다)
     if correction is not None:
         work_lab = work_lab - correction
-    background = estimate_background(work_bgr, work_lab, px_per_mm)
+        background = estimate_background(work_bgr, work_lab, px_per_mm)
     component, background_distance_map, other_blobs = segment_paper(work_lab, background, px_per_mm)
 
     erode_size = max(3, int(round(5 * px_per_mm)) | 1)
