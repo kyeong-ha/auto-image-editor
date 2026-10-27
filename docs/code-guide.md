@@ -321,6 +321,7 @@ flowchart LR
 # 1) 합성 이미지 10장 만들기 (정답 JSON도 함께 생김)
 python -m tools.make_synthetic --out 실험 --count 10 --seed 5
 python -m tools.make_synthetic --out 미농지실험 --count 10 --seed 5 --mino   # 미농지만
+python -m tools.make_synthetic --out 어려운실험 --count 10 --seed 5 --hard   # 어려운 상황 2~4개씩 겹침
 
 # 2) 프로그램으로 처리해 보기 (화면 없이)
 python app.py 실험
