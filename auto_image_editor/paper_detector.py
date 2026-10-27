@@ -210,6 +210,10 @@ def lighting_correction(work_lab: np.ndarray, cover_lab: np.ndarray, px_per_mm: 
     # CASE: 덮개 색이 위치에 따라 별로 달라지지 않음 → 고칠 필요 없음
     if np.ptp(predicted[:, 0]) < LIGHTING_MIN_RANGE:
         return None
+    # CASE: 밝기보다 색(a·b)이 크게 달라짐 → 조명이 아니라 덮개로 잘못 넓혀 간 종이 등이 섞인 것으로 보고 고치지 않는다
+    # (조명은 주로 밝기만 바꾼다. 색 차이가 작은 미농지가 이미지 끝에 걸리면 덮개로 넓혀 갈 수 있다)
+    if max(np.ptp(predicted[:, 1]), np.ptp(predicted[:, 2])) > max(2.5, 0.25 * np.ptp(predicted[:, 0])):
+        return None
     coefficients = np.vstack([coefficients, np.zeros((6 - terms, 3))])
     cover_mean = predicted.mean(axis=0)
     # 이미지 전체의 곡면 값 (큰 행렬을 만들지 않도록 가로·세로를 따로 계산해 더한다)
@@ -836,9 +840,11 @@ def detect_side_continuation(component: np.ndarray, sides: dict, px_per_mm: floa
     """
     contours, _ = cv2.findContours(component, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     points = max(contours, key=cv2.contourArea).reshape(-1, 2).astype(np.float64)
-    # 이미지 끝을 따라가는 외곽선 점은 빼고 본다 (이미지 끝에 걸려 잘린 문서를 겹침으로 오인하지 않도록)
+    # 이미지 끝에서 3mm 안의 외곽선 점은 빼고 본다 (이미지 끝에 걸려 잘린 문서를 겹침으로 오인하지 않도록.
+    # 문서가 이미지 끝에 살짝 걸리면 종이 끝이 이미지 끝 바로 안쪽을 따라 가늘게 보여, 변이 이어지는 것처럼 보인다)
     height, width = component.shape
-    inside_image = (points[:, 0] > 1) & (points[:, 1] > 1) & (points[:, 0] < width - 2) & (points[:, 1] < height - 2)
+    edge = max(2.0, 3.0 * px_per_mm)
+    inside_image = (points[:, 0] > edge) & (points[:, 1] > edge) & (points[:, 0] < width - 1 - edge) & (points[:, 1] < height - 1 - edge)
     points = points[inside_image]
     # CASE: 이미지 안쪽 외곽선 점이 거의 없음 → 판단하지 않음
     if len(points) < 20:

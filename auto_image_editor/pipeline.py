@@ -32,6 +32,11 @@ from .paper_detector import PaperDetection, detect_paper
 from .settings import STATUS_DONE, STATUS_ERROR, STATUS_REVIEW, Settings
 
 
+# 남은 여백을 잴 때, '여백 색이 끝나는 곳 ~ 종이 색이 시작되는 곳' 띠가 이 폭(mm) 이상인 변만 그 띠를 여백으로 세지 않는다
+# (그림자·옅은 그림자는 1.7mm 이상, 보통 종이 끝의 흐린 경계는 0.2~0.6mm. 합성 이미지 측정)
+TRANSITION_BAND_MIN_MM = 0.8
+
+
 @dataclass
 class ProcessResult:
     """파일 1장 처리 결과."""
@@ -242,8 +247,18 @@ def leftover_margin_mm(detection: PaperDetection, plan: CropPlan, px_per_mm: flo
     찢어진 모서리·사다리꼴 날개 바깥은 여백 색이라 띠에 들지 않아 여백으로 센다.
     """
     allowed = detection.paper_mask
-    for band in list(detection.edge_band_masks.values()) + list(detection.transition_band_masks.values()):
-        allowed = cv2.bitwise_or(allowed, band)
+    # 가장자리 띠는 0.8mm보다 넓은 부분(그림자)만 여백에서 뺀다. 종이 끝 바로 바깥의 흐린 가장자리(0.2~0.5mm)까지 빼면
+    # 찢어진 모서리·날개·채운 쐐기의 여백을 그만큼 작게 잰다
+    fringe_size = max(3, int(round(TRANSITION_BAND_MIN_MM * px_per_mm)) | 1)
+    fringe_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (fringe_size, fringe_size))
+    for band in detection.edge_band_masks.values():
+        allowed = cv2.bitwise_or(allowed, cv2.morphologyEx(band, cv2.MORPH_OPEN, fringe_kernel))
+    for side, band in detection.transition_band_masks.items():
+        side_line = detection.sides.get(side)
+        # CASE: 그림자처럼 넓은 띠(0.8mm 이상)만 여백에서 뺀다
+        # (보통 종이 끝의 흐린 경계는 0.2~0.6mm라, 이것까지 빼면 찢어진 모서리·날개 여백을 그만큼 작게 잰다)
+        if side_line is not None and side_line.transition_width_mm >= TRANSITION_BAND_MIN_MM:
+            allowed = cv2.bitwise_or(allowed, band)
     margin = margin_depth_mm(allowed, plan.frame, plan.rect, px_per_mm)
     # 원본 이미지 밖을 여백 색으로 채운 곳은 띠를 빼고 종이에서 잰다
     # (띠는 이미지 안의 그림자를 여백으로 세지 않으려는 것이라, 이미지 밖 채운 곳까지의 거리를 그만큼 작게 재게 된다)
