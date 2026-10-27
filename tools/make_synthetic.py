@@ -6,6 +6,7 @@
 
 사용법:
     python -m tools.make_synthetic --out 출력폴더 --count 120 --seed 1
+    python -m tools.make_synthetic --out 출력폴더 --count 400 --seed 61 --hard   # 어려운 상황 2~4개씩 겹친 세트
 """
 
 from __future__ import annotations
@@ -154,6 +155,25 @@ class SampleOptions:
     stain: bool = False  # 커피 얼룩
     staple: bool = False  # 왼쪽 위 스테이플러 심
     stamp_ink: str = "black"  # 넘버링 도장 잉크 색: black / red / blue
+    # 어려운 상황 (--hard 세트용). 기본값이면 아무것도 하지 않고 난수도 쓰지 않아 기존 세트가 그대로 만들어진다
+    scan_dpi: int = 300  # 스캔 해상도 (300이 아니면 300dpi로 만든 뒤 크기를 바꾼다)
+    dpi_metadata: str = "normal"  # 파일에 적는 해상도: normal(실제 해상도) / missing(정보 없음) / wrong72(72dpi로 잘못 적힘)
+    lighting: float = 0.0  # 고르지 않은 조명 세기 (0이면 없음): 한쪽으로 갈수록, 가장자리로 갈수록 어두워진다
+    color_cast: bool = False  # 스캐너 색 틀어짐 (전체가 조금 누렇거나 푸르게)
+    extra_blur: float = 0.0  # 초점이 맞지 않은 스캔 (더하는 흐림 정도, 300dpi 픽셀)
+    lid_dust: bool = False  # 덮개의 먼지 점·머리카락과 유리 위 머리카락 (종이 끝에 걸칠 수 있음)
+    scanner_strip: str | None = None  # 이미지 한쪽 끝의 검은 띠 (스캐너 유리 바깥): top / bottom / left / right
+    dog_ear: bool = False  # 모서리 하나가 앞으로 접힘 (모서리가 대각선으로 없어지고 접힌 뒷면 삼각형이 보임)
+    wavy_edges: bool = False  # 종이가 평평하지 않아 변이 안쪽으로 살짝(0.3~1mm) 휘어 보임
+    shadow_side2: str | None = None  # 두 번째 그림자가 생기는 변 (첫 번째 그림자 변과 이웃한 변)
+    ruled_lines: bool = False  # 공책처럼 종이 끝 가까이(1.5~4mm)까지 이어지는 가는 가로줄
+    handwriting: bool = False  # 손글씨 서명·메모 (일부는 종이 끝 가까이)
+    photo_block: bool = False  # 사진·그림 같은 어두운 사각형 (종이 끝 가까이일 수 있음)
+    distractor_number: bool = False  # 넘버링 찾는 영역 안, 모서리 구역 밖에 외따로 있는 넘버링 형식의 숫자
+    stamp_scale: str = "normal"  # 넘버링 글자 크기: normal(3.2~5mm) / small(2.4~3.2mm) / large(5~6.5mm)
+    stamp_extra_tilt: float = 0.0  # 넘버링 도장이 더 기울어 찍힌 각도 (도)
+    stamp_smudge: bool = False  # 도장이 번지거나 살짝 두 번 찍힘
+    tape: bool = False  # 투명 테이프가 종이 끝을 넘어 붙어 있음
 
 
 @dataclass
@@ -258,8 +278,86 @@ def make_paper_polygon(width: float, height: float, options: SampleOptions, rng:
                     points.append(point.tolist())
         return np.array(points, dtype=np.float64)
 
-    # CASE 5: 일반 직사각형
+    # CASE 5: 종이가 평평하지 않아 변이 살짝 휜 직사각형 → 변마다 점을 촘촘히 놓고 가운데가 안쪽으로 0.3~1mm 휘게 한다
+    # (바깥으로 휘면 종이 이미지 밖으로 나가므로 안쪽으로만 휜다)
+    if options.wavy_edges:
+        points = []
+        for index in range(4):
+            start = np.array(corners[index])
+            end = np.array(corners[(index + 1) % 4])
+            along = end - start
+            unit = along / np.linalg.norm(along)
+            inward = np.array([-unit[1], unit[0]])  # 시계 방향으로 도는 변의 안쪽 방향
+            bow = mm_to_px(rng.uniform(0.3, 1.0))
+            steps = 40
+            for step in range(steps):
+                ratio = step / steps
+                points.append((start + along * ratio + inward * bow * np.sin(np.pi * ratio)).tolist())
+        return np.array(points, dtype=np.float64)
+
+    # CASE 6: 일반 직사각형
     return np.array(corners, dtype=np.float64)
+
+
+def fold_corner(polygon: np.ndarray, options: SampleOptions, rng: random.Random) -> tuple:
+    """직사각형 종이의 모서리 하나(넘버링 모서리가 아닌 곳)를 앞으로 접는다.
+
+    돌려주는 값: (모서리가 대각선으로 없어진 종이 다각형, 접혀 올라온 뒷면 삼각형 3점)
+    """
+    stamp_corner = {"top_left": 0, "top_right": 1, "bottom_right": 2, "bottom_left": 3}.get(options.stamp_position)
+    corner_index = rng.choice([index for index in range(4) if index != stamp_corner])
+    corner = polygon[corner_index]
+    previous_corner = polygon[corner_index - 1]
+    next_corner = polygon[(corner_index + 1) % 4]
+    leg_a = corner + (previous_corner - corner) / np.linalg.norm(previous_corner - corner) * mm_to_px(rng.uniform(8, 25))
+    leg_b = corner + (next_corner - corner) / np.linalg.norm(next_corner - corner) * mm_to_px(rng.uniform(8, 25))
+    # 접힌 모서리 끝 = 접는 선(leg_a ~ leg_b)에 대해 원래 모서리를 뒤집은 점
+    fold_unit = (leg_b - leg_a) / np.linalg.norm(leg_b - leg_a)
+    projected = leg_a + fold_unit * np.dot(corner - leg_a, fold_unit)
+    folded_tip = 2 * projected - corner
+    points = []
+    for index in range(4):
+        # CASE: 접힌 모서리 → 모서리 대신 접는 선의 두 끝점
+        if index == corner_index:
+            points.extend([leg_a, leg_b])
+        # CASE: 그대로인 모서리
+        else:
+            points.append(polygon[index])
+    return np.array(points, dtype=np.float64), np.array([leg_a, leg_b, folded_tip], dtype=np.float64)
+
+
+def draw_folded_flap(paper: np.ndarray, flap: np.ndarray, paper_rgb: tuple, rng: random.Random) -> np.ndarray:
+    """접혀 올라온 뒷면 삼각형을 그린다: 조금 어두운 뒷면 색, 접힌 선, 삼각형 둘레의 옅은 그림자."""
+    height, width = paper.shape[:2]
+    flap_mask = polygon_mask(flap, width, height).astype(np.float32) / 255.0
+    # 삼각형 둘레의 옅은 그림자 (접힌 종이가 살짝 떠 있어 생김)
+    shadow = cv2.GaussianBlur(flap_mask, (0, 0), mm_to_px(0.5)) * (1 - flap_mask)
+    result = paper.astype(np.float32) * (1 - shadow[..., None] * rng.uniform(0.25, 0.4))
+    back_color = np.array(paper_rgb, dtype=np.float32) * rng.uniform(0.88, 0.95)
+    result = result * (1 - flap_mask[..., None]) + back_color * flap_mask[..., None]
+    crease_color = tuple(int(value * 0.75) for value in paper_rgb)
+    cv2.line(result, tuple(int(v) for v in flap[0]), tuple(int(v) for v in flap[1]), crease_color, 2, cv2.LINE_AA)
+    return np.clip(result, 0, 255).astype(np.uint8)
+
+
+def smooth_curve(points: np.ndarray, rounds: int = 3) -> np.ndarray:
+    """꺾은선을 부드러운 곡선으로 만든다 (Chaikin 방식: 꺾인 곳을 깎아 내기를 되풀이)."""
+    for _ in range(rounds):
+        first = points[:-1] * 0.75 + points[1:] * 0.25
+        second = points[:-1] * 0.25 + points[1:] * 0.75
+        points = np.vstack([points[:1], np.stack([first, second], axis=1).reshape(-1, 2), points[-1:]])
+    return points
+
+
+def make_photo_block(block_w: int, block_h: int, rng: random.Random) -> np.ndarray:
+    """사진·그림처럼 밝기가 고르지 않은 어두운 사각형 이미지(RGB)를 만든다."""
+    cell = max(4, int(mm_to_px(rng.uniform(3, 8))))
+    grid = np.array([[rng.random() for _ in range(block_w // cell + 2)] for _ in range(block_h // cell + 2)], dtype=np.float32)
+    pattern = cv2.resize(grid, (block_w, block_h), interpolation=cv2.INTER_CUBIC)
+    low, high = rng.uniform(15, 60), rng.uniform(120, 215)
+    gray = low + np.clip(pattern, 0, 1) * (high - low)
+    tint = np.array([rng.uniform(0.9, 1.1) for _ in range(3)], dtype=np.float32)
+    return np.clip(gray[..., None] * tint, 0, 255).astype(np.uint8)
 
 
 def torn_edge_points(polygon: np.ndarray, width: float, height: float) -> np.ndarray:
@@ -474,11 +572,20 @@ def render_stamp_layer(text: str, options: SampleOptions, rng: random.Random) ->
     """
     font_file = rng.choice(STAMP_FONT_FILES)
     digit_height_px = mm_to_px(rng.uniform(3.2, 5.0))
+    # CASE: 작은 도장 숫자
+    if options.stamp_scale == "small":
+        digit_height_px = mm_to_px(rng.uniform(2.4, 3.2))
+    # CASE: 큰 도장 숫자
+    elif options.stamp_scale == "large":
+        digit_height_px = mm_to_px(rng.uniform(5.0, 6.5))
     font = ImageFont.truetype(font_path(font_file), int(digit_height_px * 1.35))
 
     probe = Image.new("L", (10, 10))
     left, top, right, bottom = ImageDraw.Draw(probe).textbbox((0, 0), text, font=font)
     pad = 20
+    # CASE: 도장이 더 기울어 찍힘 → 돌렸을 때 글자 끝이 레이어 밖으로 나가지 않도록 둘레를 넓힌다
+    if options.stamp_extra_tilt:
+        pad += int((right - left) * np.sin(np.radians(abs(options.stamp_extra_tilt) + 2.5)) / 2) + 10
     layer = Image.new("L", (right - left + pad * 2, bottom - top + pad * 2), 0)
     ImageDraw.Draw(layer).text((pad - left, pad - top), text, font=font, fill=255)
     ink = np.array(layer).astype(np.float32) / 255.0
@@ -492,11 +599,21 @@ def render_stamp_layer(text: str, options: SampleOptions, rng: random.Random) ->
     ink *= np.clip(0.55 + 0.6 * noise, 0.3, 1.0)
 
     # 사람이 찍은 도장이라 종이에 대해 조금 기울어 있다
-    stamp_angle = rng.uniform(-2.5, 2.5)
+    stamp_angle = rng.uniform(-2.5, 2.5) + options.stamp_extra_tilt
     layer_h, layer_w = ink.shape
     rotation = cv2.getRotationMatrix2D((layer_w / 2, layer_h / 2), stamp_angle, 1.0)
     ink = cv2.warpAffine(ink, rotation, (layer_w, layer_h), flags=cv2.INTER_LINEAR)
     ink = cv2.GaussianBlur(ink, (0, 0), 0.8)
+    # CASE: 번진 도장 → 살짝 비켜 두 번 찍힌 옅은 자국과 한 방향 번짐
+    if options.stamp_smudge:
+        shift = np.float32([[1, 0, mm_to_px(rng.uniform(-0.4, 0.4))], [0, 1, mm_to_px(rng.uniform(-0.4, 0.4))]])
+        ghost = cv2.warpAffine(ink, shift, (layer_w, layer_h), flags=cv2.INTER_LINEAR)
+        ink = np.maximum(ink, ghost * rng.uniform(0.35, 0.6))
+        smear_length = max(3, int(mm_to_px(rng.uniform(0.2, 0.5))))
+        smear = np.zeros((smear_length, smear_length), dtype=np.float32)
+        smear[smear_length // 2, :] = 1.0 / smear_length
+        smear = cv2.warpAffine(smear, cv2.getRotationMatrix2D((smear_length / 2 - 0.5, smear_length / 2 - 0.5), rng.uniform(0, 180), 1.0), (smear_length, smear_length))
+        ink = cv2.filter2D(ink, -1, smear / max(float(smear.sum()), 1e-6))
 
     # CASE 1: 잉크가 연한 도장 → 검정 잉크가 적게 묻어 옅게 찍힌다 (종이 색이 비쳐 보임)
     if options.stamp_faint:
@@ -562,6 +679,138 @@ def choose_stamp_center(
     return positions[options.stamp_position]
 
 
+def place_photo_block(pil_paper, allowed_mask, reserved_boxes: list, word_boxes: list, width: int, height: int, rng: random.Random) -> None:
+    """사진·그림 같은 어두운 사각형을 놓는다 (절반은 종이 끝에서 1.5~4mm 가까이). 놓은 자리는 정답 내용과 비워 둘 자리에 넣는다."""
+    block_w = int(mm_to_px(rng.uniform(25, 60)))
+    block_h = int(mm_to_px(rng.uniform(25, 45)))
+    near_edge = rng.random() < 0.5
+    for _ in range(50):
+        # CASE 1: 종이 끝 가까이 → 왼쪽·위·오른쪽 변 중 하나에 붙인다 (아래쪽은 넘버링 자리와 겹치기 쉬워 뺀다)
+        if near_edge:
+            side = rng.choice(["left", "top", "right"])
+            gap = mm_to_px(rng.uniform(1.5, 4.0))
+            # CASE: 왼쪽 변
+            if side == "left":
+                x0, y0 = gap, rng.uniform(0.15, 0.6) * height
+            # CASE: 위쪽 변
+            elif side == "top":
+                x0, y0 = rng.uniform(0.1, 0.6) * width, gap
+            # CASE: 오른쪽 변
+            else:
+                x0, y0 = width - gap - block_w, rng.uniform(0.15, 0.6) * height
+        # CASE 2: 본문 안쪽
+        else:
+            x0, y0 = rng.uniform(0.1, 0.6) * width, rng.uniform(0.1, 0.6) * height
+        x0, y0 = int(x0), int(y0)
+        box = (x0, y0, x0 + block_w, y0 + block_h)
+        # CASE: 종이 안에 들어가고 다른 자리와 겹치지 않으면 놓는다
+        if box_inside_mask(box, allowed_mask) and not box_overlaps(box, reserved_boxes):
+            pil_paper.paste(Image.fromarray(make_photo_block(block_w, block_h, rng)), (x0, y0))
+            word_boxes.append(box_corners(box))
+            reserved_boxes.append((x0 - mm_to_px(2), y0 - mm_to_px(2), x0 + block_w + mm_to_px(2), y0 + block_h + mm_to_px(2)))
+            return
+
+
+def place_distractor_number(draw, allowed_mask, reserved_boxes: list, word_boxes: list, width: int, height: int, rng: random.Random) -> None:
+    """넘버링 찾는 영역(오른쪽 40% × 아래 25%) 안이지만 모서리 구역(오른쪽 25% × 아래 15%) 밖에 넘버링 형식의 숫자를 외따로 놓는다.
+
+    본문 글자는 둘레(옆 6mm, 위아래 4mm)를 비워, 프로그램이 보기에 도장처럼 외따로 찍힌 숫자가 된다.
+    """
+    font = ImageFont.truetype(font_path(rng.choice(BODY_FONT_FILES)), int(mm_to_px(rng.uniform(2.8, 4.0))))
+    text = make_stamp_text(rng)
+    for _ in range(50):
+        x = rng.uniform(0.63, 0.70) * width
+        y = rng.uniform(0.77, 0.82) * height
+        box = draw.textbbox((x, y), text, font=font)
+        clearance = (box[0] - mm_to_px(6), box[1] - mm_to_px(4), box[2] + mm_to_px(6), box[3] + mm_to_px(4))
+        # CASE: 종이 안이고 넘버링·다른 자리와 겹치지 않으면 놓는다
+        if box_inside_mask(box, allowed_mask) and not box_overlaps(clearance, reserved_boxes):
+            value = rng.randint(20, 60)
+            draw.text((x, y), text, font=font, fill=(value, value, value))
+            word_boxes.append(box_corners(box))
+            reserved_boxes.append(clearance)
+            return
+
+
+def draw_ruled_lines(draw, allowed_mask, reserved_boxes: list, word_boxes: list, height: int, rng: random.Random) -> None:
+    """공책처럼 종이 끝에서 1.5~4mm까지 이어지는 가는 가로줄을 긋는다. 비워 둔 자리(넘버링·사진 등)에서는 끊는다."""
+    line_width = rng.choice([2, 3])
+    line_color = rng.choice([(150, 172, 212), (140, 140, 145), (120, 150, 200)])
+    spacing = mm_to_px(rng.uniform(7, 9))
+    gap_left, gap_right = mm_to_px(rng.uniform(1.5, 4.0)), mm_to_px(rng.uniform(1.5, 4.0))
+    y = mm_to_px(rng.uniform(12, 25))
+    while y < height - mm_to_px(12):
+        top = int(y)
+        bottom = top + line_width - 1
+        inside = np.where(allowed_mask[top:bottom + 1].min(axis=0) > 0)[0]
+        # CASE: 이 높이에 종이가 있음 → 종이 끝에서 조금 떨어진 곳까지 긋는다
+        if len(inside) > 0:
+            segments = [(inside[0] + gap_left, inside[-1] - gap_right)]
+            for box_x0, box_y0, box_x1, box_y1 in reserved_boxes:
+                # CASE: 비워 둔 자리와 높이가 겹치지 않음 → 그대로
+                if box_y1 < top or box_y0 > bottom:
+                    continue
+                split = []
+                for start, end in segments:
+                    # CASE: 이 줄 조각은 비워 둔 자리와 겹치지 않음
+                    if box_x1 <= start or box_x0 >= end:
+                        split.append((start, end))
+                        continue
+                    # CASE: 비워 둔 자리 왼쪽에 남는 부분
+                    if box_x0 > start:
+                        split.append((start, box_x0))
+                    # CASE: 비워 둔 자리 오른쪽에 남는 부분
+                    if box_x1 < end:
+                        split.append((box_x1, end))
+                segments = split
+            for start, end in segments:
+                box = (int(np.ceil(start)), top, int(np.floor(end)), bottom + 1)
+                # CASE: 5mm보다 긴 조각이고 종이 안에 있을 때만 긋는다
+                if box[2] - box[0] > mm_to_px(5) and box_inside_mask(box, allowed_mask):
+                    draw.rectangle((box[0], top, box[2] - 1, bottom), fill=line_color)
+                    word_boxes.append(box_corners(box))
+        y += spacing
+
+
+def draw_handwriting(draw, allowed_mask, reserved_boxes: list, word_boxes: list, width: int, height: int, rng: random.Random) -> None:
+    """손글씨 서명·메모 같은 부드러운 곡선 1~3개를 그린다 (절반은 종이 끝에서 1.5~3mm 가까이)."""
+    pen_color = rng.choice([(30, 50, 150), (25, 25, 30), (20, 60, 120)])
+    pen_width = max(3, int(round(mm_to_px(rng.uniform(0.3, 0.5)))))
+    half = pen_width / 2 + 1
+    for _ in range(rng.randint(1, 3)):
+        scribble_w, scribble_h = mm_to_px(rng.uniform(15, 40)), mm_to_px(rng.uniform(5, 12))
+        near_edge = rng.random() < 0.5
+        for _ in range(30):
+            # CASE 1: 종이 끝 가까이 → 네 변 중 하나에서 1.5~3mm 떨어진 곳
+            if near_edge:
+                side = rng.choice(["top", "bottom", "left", "right"])
+                gap = mm_to_px(rng.uniform(1.5, 3.0)) + half
+                # CASE: 위쪽 변
+                if side == "top":
+                    x0, y0 = rng.uniform(0.1, 0.7) * width, gap
+                # CASE: 아래쪽 변
+                elif side == "bottom":
+                    x0, y0 = rng.uniform(0.1, 0.5) * width, height - gap - scribble_h
+                # CASE: 왼쪽 변
+                elif side == "left":
+                    x0, y0 = gap, rng.uniform(0.1, 0.8) * height
+                # CASE: 오른쪽 변
+                else:
+                    x0, y0 = width - gap - scribble_w, rng.uniform(0.1, 0.6) * height
+            # CASE 2: 본문 위 아무 곳
+            else:
+                x0, y0 = rng.uniform(0.1, 0.7) * width, rng.uniform(0.1, 0.8) * height
+            count = rng.randint(7, 13)
+            control = np.array([[x0 + scribble_w * index / (count - 1), y0 + rng.uniform(0, 1) * scribble_h] for index in range(count)])
+            curve = smooth_curve(control)
+            box = (curve[:, 0].min() - half, curve[:, 1].min() - half, curve[:, 0].max() + half, curve[:, 1].max() + half)
+            # CASE: 종이 안이고 넘버링 등 비워 둔 자리와 겹치지 않으면 그린다
+            if box_inside_mask(box, allowed_mask) and not box_overlaps(box, reserved_boxes):
+                draw.line([tuple(point) for point in curve], fill=pen_color, width=pen_width, joint="curve")
+                word_boxes.append(box_corners(box))
+                break
+
+
 def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
     """기울기 0인 종이 좌표계에서 종이 이미지(배경색, 글자, 넘버링)를 만든다."""
     width_mm, height_mm = options.paper_size_mm
@@ -587,6 +836,10 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
         paper = add_aging(paper, rng)
 
     polygon = make_paper_polygon(width, height, options, rng)
+    flap = None
+    # CASE: 모서리가 앞으로 접힘 → 종이 모양에서 모서리 삼각형을 빼고, 접힌 뒷면 삼각형 자리를 기억한다
+    if options.dog_ear and options.shape == "rect" and not options.wavy_edges:
+        polygon, flap = fold_corner(polygon, options, rng)
     alpha = polygon_mask(polygon, width, height)
     # CASE: 펀치 구멍 → 구멍 자리는 종이가 없어 덮개가 보인다 (글자도 피해 간다)
     if options.punch_holes:
@@ -603,6 +856,12 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
     safe_mask = cv2.erode(alpha, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_size, erode_size)), borderType=cv2.BORDER_CONSTANT, borderValue=0)
     near_edge_size = int(mm_to_px(0.9)) * 2 + 1
     near_edge_mask = cv2.erode(alpha, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (near_edge_size, near_edge_size)), borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    # CASE: 접힌 뒷면 삼각형 아래에는 글자를 놓지 않는다 (가려져 정답에 넣을 수 없음)
+    if flap is not None:
+        flap_size = int(mm_to_px(1.5)) * 2 + 1
+        flap_blocked = cv2.dilate(polygon_mask(flap, width, height), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (flap_size, flap_size)))
+        safe_mask = cv2.bitwise_and(safe_mask, cv2.bitwise_not(flap_blocked))
+        near_edge_mask = cv2.bitwise_and(near_edge_mask, cv2.bitwise_not(flap_blocked))
 
     pil_paper = Image.fromarray(paper)
     draw = ImageDraw.Draw(pil_paper)
@@ -640,6 +899,13 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
         stamp_box[:, 1].max() + mm_to_px(3),
     )
     reserved_boxes.append(stamp_reserved)
+
+    # CASE: 사진·그림 같은 어두운 사각형 (본문 글자는 이 자리를 피한다)
+    if options.photo_block:
+        place_photo_block(pil_paper, near_edge_mask, reserved_boxes, word_boxes, width, height, rng)
+    # CASE: 넘버링 찾는 영역 안, 모서리 구역 밖에 외따로 있는 넘버링 형식의 숫자 (둘레는 본문 글자를 비워 외따로 보이게)
+    if options.distractor_number:
+        place_distractor_number(draw, safe_mask, reserved_boxes, word_boxes, width, height, rng)
 
     text_value = rng.randint(15, 60)
     text_color = (text_value, text_value, text_value + rng.randint(0, 25))
@@ -816,6 +1082,13 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
                 break
         options.wing_text = placed
 
+    # CASE: 공책처럼 종이 끝 가까이까지 이어지는 가는 가로줄 (넘버링·사진 등 비워 둔 자리는 피한다)
+    if options.ruled_lines:
+        draw_ruled_lines(draw, near_edge_mask, reserved_boxes, word_boxes, height, rng)
+    # CASE: 손글씨 서명·메모
+    if options.handwriting:
+        draw_handwriting(draw, near_edge_mask, reserved_boxes, word_boxes, width, height, rng)
+
     # 넘버링 도장
     paper = np.array(pil_paper)
     # CASE: 연필 글씨 → 획의 결을 거칠게
@@ -830,6 +1103,9 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
     # CASE: 스테이플러 심
     if options.staple:
         add_staple(paper, rng)
+    # CASE: 접힌 모서리 → 접혀 올라온 뒷면 삼각형
+    if flap is not None:
+        paper = draw_folded_flap(paper, flap, paper_rgb, rng)
     stamp_on_paper(paper, stamp_ink, stamp_ink_color, stamp_origin)
     numbering_hard = False
     # CASE: 검정 영역이 있으면 도장이 그 안에 있는지 기록
@@ -975,6 +1251,123 @@ def composite(scan: np.ndarray, layer: np.ndarray, alpha: np.ndarray) -> np.ndar
     return np.clip(scan.astype(np.float32) * (1 - weight) + layer.astype(np.float32) * weight, 0, 255).astype(np.uint8)
 
 
+def draw_hair(scan: np.ndarray, start: tuple, color: tuple, rng: random.Random) -> None:
+    """머리카락·보풀 같은 가늘고 휜 선(길이 4~20mm)을 그린다."""
+    direction = rng.uniform(0, 2 * np.pi)
+    segment = mm_to_px(rng.uniform(4, 20)) / 6
+    points = [np.array(start, dtype=np.float64)]
+    for _ in range(6):
+        direction += rng.uniform(-0.5, 0.5)
+        points.append(points[-1] + np.array([np.cos(direction), np.sin(direction)]) * segment)
+    curve = smooth_curve(np.array(points))
+    cv2.polylines(scan, [np.round(curve * 16).astype(np.int32)], False, color, rng.choice([1, 2]), cv2.LINE_AA, shift=4)
+
+
+def add_lid_dust(scan: np.ndarray, background_rgb: tuple, rng: random.Random) -> None:
+    """스캐너 덮개의 먼지 점과 머리카락·보풀을 그린다 (종이를 덮기 전에 그려 여백에만 보인다).
+
+    밝은 덮개에는 어두운 먼지, 어두운 덮개에는 밝은 먼지가 보인다.
+    """
+    height, width = scan.shape[:2]
+    bright_lid = float(np.mean(background_rgb)) > 128
+
+    def dust_color() -> tuple:
+        """덮개 밝기에 맞는 먼지 색."""
+        value = rng.randint(40, 110) if bright_lid else rng.randint(150, 220)
+        return (value, value, value)
+
+    area_ratio = width * height / mm_to_px(250) ** 2  # A4가 들어가는 스캔이면 1 안팎
+    for _ in range(int(rng.randint(20, 80) * area_ratio) + 1):
+        center = (int(rng.uniform(0, width)), int(rng.uniform(0, height)))
+        cv2.circle(scan, center, max(1, int(mm_to_px(rng.uniform(0.08, 0.4)))), dust_color(), -1, cv2.LINE_AA)
+    for _ in range(rng.randint(1, 4)):
+        draw_hair(scan, (rng.uniform(0, width), rng.uniform(0, height)), dust_color(), rng)
+
+
+def add_glass_specks(scan: np.ndarray, rng: random.Random) -> None:
+    """스캐너 유리 위의 아주 작은 먼지 점(지름 0.1~0.3mm)을 종이·여백 가리지 않고 찍는다."""
+    height, width = scan.shape[:2]
+    for _ in range(rng.randint(10, 40)):
+        center = (int(rng.uniform(0, width)), int(rng.uniform(0, height)))
+        value = rng.randint(30, 90)
+        cv2.circle(scan, center, max(1, int(mm_to_px(rng.uniform(0.05, 0.15)))), (value, value, value), -1, cv2.LINE_AA)
+
+
+def add_tape(scan: np.ndarray, placement: np.ndarray, paper_w: int, paper_h: int, rng: random.Random) -> tuple:
+    """투명 테이프를 종이 한 변에 걸쳐 붙인다 (종이 밖으로 8~25mm 튀어나옴). 테이프 아래가 옅게 비친다.
+
+    돌려주는 값: (테이프를 붙인 스캔 이미지, 테이프 다각형(스캔 좌표))
+    """
+    side = rng.choice(["top", "right", "bottom", "left"])
+    tape_w = mm_to_px(rng.uniform(15, 20))
+    length = mm_to_px(rng.uniform(35, 60))
+    protrude = mm_to_px(rng.uniform(8, 25))
+    along = rng.uniform(0.2, 0.8)
+    # CASE: 테이프를 붙인 변에 따라 종이 좌표의 테이프 사각형 (변에 수직으로 붙인다)
+    if side == "top":
+        x0, y0 = paper_w * along - tape_w / 2, -protrude
+        x1, y1 = x0 + tape_w, length - protrude
+    # 아래쪽 변
+    elif side == "bottom":
+        x0, y0 = paper_w * along - tape_w / 2, paper_h + protrude - length
+        x1, y1 = x0 + tape_w, paper_h + protrude
+    # 왼쪽 변
+    elif side == "left":
+        x0, y0 = -protrude, paper_h * along - tape_w / 2
+        x1, y1 = length - protrude, y0 + tape_w
+    # 오른쪽 변
+    else:
+        x0, y0 = paper_w + protrude - length, paper_h * along - tape_w / 2
+        x1, y1 = paper_w + protrude, y0 + tape_w
+    corners = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], dtype=np.float64)
+    local_rotation = cv2.getRotationMatrix2D(tuple(corners.mean(axis=0)), rng.uniform(-15, 15), 1.0)
+    tape_scan = transform_points(placement, transform_points(local_rotation, corners))
+    height, width = scan.shape[:2]
+    weight = polygon_mask(tape_scan, width, height).astype(np.float32)[..., None] / 255.0 * rng.uniform(0.18, 0.3)
+    gloss = np.array([252, 250, 236], dtype=np.float32)
+    scan = np.clip(scan.astype(np.float32) * (1 - weight) + gloss * weight, 0, 255).astype(np.uint8)
+    return scan, tape_scan
+
+
+def apply_uneven_lighting(scan: np.ndarray, strength: float, color_cast: bool, rng: random.Random) -> np.ndarray:
+    """고르지 않은 조명: 한 방향으로 갈수록 어두워지고(램프에서 먼 쪽) 가장자리가 조금 더 어둡다. 색 틀어짐을 함께 넣을 수 있다."""
+    height, width = scan.shape[:2]
+    columns = np.linspace(-1, 1, width, dtype=np.float32)[None, :]
+    rows = np.linspace(-1, 1, height, dtype=np.float32)[:, None]
+    direction = rng.uniform(0, 2 * np.pi)
+    slope = (columns * np.cos(direction) + rows * np.sin(direction)) / np.sqrt(2)  # -1 ~ 1
+    gain = 1 - strength * 0.5 * (1 + slope) - strength * 0.2 * (columns ** 2 + rows ** 2)
+    tint = np.ones(3, dtype=np.float32)
+    # CASE: 색 틀어짐 → 채널마다 조금씩 다르게 (RGB)
+    if color_cast:
+        tint = np.array([rng.uniform(0.95, 1.04), rng.uniform(0.96, 1.03), rng.uniform(0.9, 1.05)], dtype=np.float32)
+    return np.clip(scan.astype(np.float32) * gain[..., None] * tint, 0, 255).astype(np.uint8)
+
+
+def add_scanner_strip(scan: np.ndarray, side: str, margin_px: float, rng: random.Random) -> np.ndarray:
+    """이미지 한쪽 끝에 스캐너 유리 바깥이 찍힌 검은 띠를 그린다 (여백 안에서만, 종이에 1.5mm 넘게 떨어지게)."""
+    margin_mm = margin_px / PX_PER_MM
+    # CASE: 여백이 좁아 띠를 넣을 수 없음
+    if margin_mm < 3.0:
+        return scan
+    strip = max(2, int(mm_to_px(rng.uniform(1.5, min(8.0, margin_mm - 1.5)))))
+    value = rng.randint(10, 45)
+    result = scan.copy()
+    # CASE: 띠가 생기는 이미지 끝
+    if side == "top":
+        result[:strip] = value
+    # 아래쪽 끝
+    elif side == "bottom":
+        result[-strip:] = value
+    # 왼쪽 끝
+    elif side == "left":
+        result[:, :strip] = value
+    # 오른쪽 끝
+    else:
+        result[:, -strip:] = value
+    return result
+
+
 def generate_sample(options: SampleOptions, seed: int) -> tuple:
     """옵션대로 합성 스캔 이미지 한 장과 정답 정보를 만든다."""
     rng = random.Random(seed)
@@ -1005,6 +1398,9 @@ def generate_sample(options: SampleOptions, seed: int) -> tuple:
     placement[1, 2] += margins["top"] - min_corner[1]
 
     scan, background_rgb = make_background(scan_w, scan_h, options, rng)
+    # CASE: 덮개 먼지 (종이를 덮기 전에 그려 여백에만 보인다)
+    if options.lid_dust:
+        add_lid_dust(scan, background_rgb, rng)
     paper_scan_polygon = transform_points(placement, layout.polygon)
     paper_center = transform_points(placement, [[paper_w / 2, paper_h / 2]])[0]
 
@@ -1048,6 +1444,15 @@ def generate_sample(options: SampleOptions, seed: int) -> tuple:
         strength = rng.uniform(0.3, 0.6)
         shadow_polygon = apply_shadow(scan, start.copy(), end.copy(), paper_center, width_start, width_end, strength, 0.0)
         shadow_params = (start, end, width_start, width_end, strength)
+
+    # CASE: 두 번째 그림자 (첫 번째 그림자 변과 이웃한 변, 종이 바깥쪽에만)
+    extra_shadow_polygons = []
+    if options.shadow_side2 is not None:
+        rect_corners = transform_points(placement, [[0, 0], [paper_w, 0], [paper_w, paper_h], [0, paper_h]])
+        start, end = side_endpoints(rect_corners, options.shadow_side2)
+        extra_shadow_polygons.append(
+            apply_shadow(scan, start.copy(), end.copy(), paper_center, rng.uniform(0.8, 3.0), rng.uniform(0.8, 3.0), rng.uniform(0.3, 0.55), 0.0)
+        )
 
     # CASE: 네 변 모두 얇은 경계선(그림자) → 흰 종이를 흰 덮개 위에 놓아도 종이 끝이 선으로 보인다
     # (정답의 그림자 기록은 한 변만 담으므로 넣지 않는다. 경계선은 종이 바깥이라 정답 종이 외곽은 그대로)
@@ -1106,10 +1511,47 @@ def generate_sample(options: SampleOptions, seed: int) -> tuple:
         covered_area, _ = cv2.intersectConvexConvex(numbering_scan, postit_scan.astype(np.float32))
         numbering_covered = covered_area > 0
 
+    # CASE: 투명 테이프 (종이 끝을 넘어 붙음). 넘버링을 덮으면 넘버링 주변 색이 달라지므로 정답에 표시한다
+    if options.tape:
+        scan, tape_scan = add_tape(scan, placement, paper_w, paper_h, rng)
+        numbering_scan = transform_points(placement, layout.numbering_box).astype(np.float32)
+        covered_area, _ = cv2.intersectConvexConvex(numbering_scan, tape_scan.astype(np.float32))
+        numbering_covered = numbering_covered or covered_area > 0
+    # CASE: 덮개 먼지 → 유리 위의 아주 작은 먼지 점은 종이 위에도 찍힌다
+    if options.lid_dust:
+        add_glass_specks(scan, rng)
+    # CASE: 고르지 않은 조명 (색 틀어짐 포함)
+    if options.lighting > 0:
+        scan = apply_uneven_lighting(scan, options.lighting, options.color_cast, rng)
+    # CASE: 이미지 한쪽 끝의 검은 띠 (스캐너 유리 바깥)
+    if options.scanner_strip is not None:
+        scan = add_scanner_strip(scan, options.scanner_strip, margins[options.scanner_strip], rng)
+
     # 스캐너 효과: 약한 흐림과 잡음
     scan = cv2.GaussianBlur(scan, (0, 0), rng.uniform(0.5, 1.0))
+    # CASE: 초점이 맞지 않은 스캔 → 더 흐리게
+    if options.extra_blur > 0:
+        scan = cv2.GaussianBlur(scan, (0, 0), options.extra_blur)
     noise = np.random.default_rng(seed).normal(0, rng.uniform(1.5, 3.5), scan.shape).astype(np.float32)
     scan = np.clip(scan.astype(np.float32) + noise, 0, 255).astype(np.uint8)
+
+    # CASE: 300dpi가 아닌 스캔 → 300dpi로 만든 이미지의 크기를 바꾸고, 정답 좌표도 같은 비율로 옮긴다
+    output_matrix = None
+    if options.scan_dpi != DPI:
+        scale = options.scan_dpi / DPI
+        output_w, output_h = max(1, int(round(scan_w * scale))), max(1, int(round(scan_h * scale)))
+        scan = cv2.resize(scan, (output_w, output_h), interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC)
+        scale_x, scale_y = output_w / scan_w, output_h / scan_h
+        # 픽셀 중심 기준 변환: 새 좌표 = (원래 좌표 + 0.5) × 비율 - 0.5
+        output_matrix = np.array([[scale_x, 0, 0.5 * scale_x - 0.5], [0, scale_y, 0.5 * scale_y - 0.5]])
+
+    def to_output(points) -> np.ndarray:
+        """300dpi로 만든 이미지 좌표를 저장할 이미지 좌표로 옮긴다."""
+        points = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+        # CASE: 300dpi 그대로 → 옮기지 않는다
+        if output_matrix is None:
+            return points
+        return transform_points(output_matrix, points)
 
     # 정답 정보 정리
     word_boxes_scan = []
@@ -1117,13 +1559,13 @@ def generate_sample(options: SampleOptions, seed: int) -> tuple:
         corners = transform_points(placement, box)
         # 이미지 밖으로 나간 글자는 스캔되지 않았으므로 정답에서 뺀다
         if corners.min() >= 0 and corners[:, 0].max() < scan_w and corners[:, 1].max() < scan_h:
-            word_boxes_scan.append(corners.round(2).tolist())
+            word_boxes_scan.append(to_output(corners).round(2).tolist())
 
-    numbering_box_scan = transform_points(placement, layout.numbering_box)
+    numbering_box_scan = to_output(transform_points(placement, layout.numbering_box))
     truth = {
-        "dpi": DPI,
+        "dpi": options.scan_dpi,
         "paper_angle_deg": angle,
-        "paper_polygon": paper_scan_polygon.round(2).tolist(),
+        "paper_polygon": to_output(paper_scan_polygon).round(2).tolist(),
         "words": word_boxes_scan,
         "numbering": {
             "text": layout.numbering_text,
@@ -1133,9 +1575,10 @@ def generate_sample(options: SampleOptions, seed: int) -> tuple:
         },
         "shadow": None if shadow_polygon is None else {
             "side": options.shadow_side,
-            "polygon": shadow_polygon.round(2).tolist(),
+            "polygon": to_output(shadow_polygon).round(2).tolist(),
             "inside_mm": shadow_inside_mm,
         },
+        "extra_shadows": [to_output(polygon).round(2).tolist() for polygon in extra_shadow_polygons if len(polygon)],
         "overlap": options.overlap,
         "overlap_visible_mm2": round(overlap_visible_mm2, 1),
         "paper_background_delta_e": round(paper_background_delta_e(layout.paper_rgb, background_rgb, options.paper_opacity), 1),
@@ -1232,9 +1675,205 @@ def make_mino(options: SampleOptions, rng: random.Random) -> SampleOptions:
     return options
 
 
+# ── 어려운 상황 세트 (--hard) ─────────────────────────────────────
+# 상황마다 옵션을 바꾸는 함수. 한 장에 2~4개를 겹쳐 넣는다 (random_hard_options).
+
+def hard_scan_dpi(options: SampleOptions, rng: random.Random) -> None:
+    """스캔 해상도가 300dpi가 아님 (200·250·400·600dpi)."""
+    options.scan_dpi = rng.choice([200, 200, 250, 400, 400, 600])
+
+
+def hard_dpi_metadata(options: SampleOptions, rng: random.Random) -> None:
+    """파일에 해상도 정보가 없거나 72dpi로 잘못 적힘 (실제는 300dpi인 경우만)."""
+    # CASE: 실제 해상도가 300dpi일 때만 (아니면 프로그램이 해상도를 알 방법이 없음)
+    if options.scan_dpi == DPI:
+        options.dpi_metadata = rng.choice(["missing", "wrong72"])
+
+
+def hard_lighting(options: SampleOptions, rng: random.Random) -> None:
+    """고르지 않은 조명, 절반은 색 틀어짐도."""
+    options.lighting = rng.uniform(0.1, 0.28)
+    options.color_cast = rng.random() < 0.5
+
+
+def hard_compression(options: SampleOptions, rng: random.Random) -> None:
+    """JPG 압축이 심함 (품질 50~72)."""
+    options.jpeg_quality = rng.randint(50, 72)
+
+
+def hard_blur(options: SampleOptions, rng: random.Random) -> None:
+    """초점이 맞지 않은 흐린 스캔."""
+    options.extra_blur = rng.uniform(1.0, 2.2)
+
+
+def hard_dust(options: SampleOptions, rng: random.Random) -> None:
+    """덮개 먼지·머리카락, 유리 위 작은 먼지 점."""
+    options.lid_dust = True
+
+
+def hard_scanner_strip(options: SampleOptions, rng: random.Random) -> None:
+    """이미지 한쪽 끝의 검은 띠 (이미지 끝에 걸리지 않은 변 쪽)."""
+    options.scanner_strip = rng.choice([side for side in ("top", "bottom", "left", "right") if side not in options.cut_sides])
+
+
+def plain_rectangle(options: SampleOptions) -> bool:
+    """찢어지거나 접히거나 휘지 않은 직사각형 종이인지 (곧은 그림자·경계선은 이런 종이에만 그린다)."""
+    return options.shape == "rect" and not options.dog_ear and not options.wavy_edges
+
+
+def hard_dog_ear(options: SampleOptions, rng: random.Random) -> None:
+    """모서리가 앞으로 접힘 (그림자가 없는 직사각형 종이만)."""
+    # CASE: 그림자가 없는 직사각형 종이일 때만 (그림자는 곧은 변을 따라 그리므로)
+    if options.shape == "rect" and options.shadow_side is None:
+        options.dog_ear = True
+
+
+def hard_wavy_edges(options: SampleOptions, rng: random.Random) -> None:
+    """변이 살짝 휘어 보임 (모서리가 접히지 않고 그림자가 없는 직사각형 종이만)."""
+    # CASE: 직사각형 종이이고 모서리가 접히지 않았고 그림자가 없을 때만
+    if options.shape == "rect" and not options.dog_ear and options.shadow_side is None:
+        options.wavy_edges = True
+
+
+def hard_two_shadows(options: SampleOptions, rng: random.Random) -> None:
+    """이웃한 두 변에 그림자 (찢어지거나 접히거나 휘지 않은 직사각형 종이만)."""
+    # CASE: 곧은 변이 아닌 종이 → 그림자를 넣지 않는다
+    if not plain_rectangle(options):
+        return
+    # CASE: 아직 그림자가 없음 → 첫 번째 그림자 변부터 정한다
+    if options.shadow_side is None:
+        options.shadow_side = rng.choice(["top", "bottom", "left", "right"])
+    neighbors = {"top": ["left", "right"], "bottom": ["left", "right"], "left": ["top", "bottom"], "right": ["top", "bottom"]}
+    options.shadow_side2 = rng.choice(neighbors[options.shadow_side])
+
+
+def hard_ruled_lines(options: SampleOptions, rng: random.Random) -> None:
+    """종이 끝 가까이까지 이어지는 가는 가로줄."""
+    options.ruled_lines = True
+
+
+def hard_handwriting(options: SampleOptions, rng: random.Random) -> None:
+    """손글씨 서명·메모."""
+    options.handwriting = True
+
+
+def hard_photo_block(options: SampleOptions, rng: random.Random) -> None:
+    """사진·그림 같은 어두운 사각형."""
+    options.photo_block = True
+
+
+def hard_distractor_number(options: SampleOptions, rng: random.Random) -> None:
+    """넘버링 찾는 영역 안의 외따로 있는 본문 숫자."""
+    options.distractor_number = True
+
+
+def hard_stamp(options: SampleOptions, rng: random.Random) -> None:
+    """넘버링 도장의 크기·기울기·번짐이 다름."""
+    options.stamp_scale = rng.choice(["small", "large", "normal"])
+    options.stamp_extra_tilt = rng.choice([-1, 1]) * rng.uniform(2, 6)
+    options.stamp_smudge = rng.random() < 0.5
+
+
+def hard_tape(options: SampleOptions, rng: random.Random) -> None:
+    """투명 테이프가 종이 끝을 넘어 붙어 있음."""
+    options.tape = True
+
+
+def hard_paper_size(options: SampleOptions, rng: random.Random) -> None:
+    """A5·레터·가로 A4·영수증 크기 문서."""
+    sizes = [(148.0, 210.0), (215.9, 279.4), (297.0, 210.0), (rng.uniform(80, 110), rng.uniform(150, 220))]
+    options.paper_size_mm = rng.choice(sizes)
+
+
+def hard_document_extras(options: SampleOptions, rng: random.Random) -> None:
+    """사전 테스트에만 쓰던 상황 중 하나 (표, 내용 끝 잘림, 연필, 빛바램, 접힌 자국, 펀치 구멍, 얼룩, 스테이플러, 색 도장, 네 변 경계선)."""
+    extra = rng.choice(["table", "bleed", "pencil", "aged", "fold", "punch", "stain", "staple", "red", "blue", "outline"])
+    # CASE: 네 변 경계선은 곧은 직사각형 종이에만 (찢어진 곳에 곧은 경계선이 생기지 않도록) → 아니면 접힌 자국으로 바꾼다
+    if extra == "outline" and not plain_rectangle(options):
+        extra = "fold"
+    # CASE: 표만 있는 문서
+    if extra == "table":
+        options.content_style = "table"
+    # CASE: 내용이 종이 끝에서 잘린 문서
+    elif extra == "bleed":
+        options.content_bleed = True
+    # CASE: 연필 글씨
+    elif extra == "pencil":
+        options.ink = "pencil"
+    # CASE: 빛바랜 종이
+    elif extra == "aged":
+        options.aged = True
+    # CASE: 접힌 자국
+    elif extra == "fold":
+        options.fold_line = True
+    # CASE: 펀치 구멍
+    elif extra == "punch":
+        options.punch_holes = True
+    # CASE: 커피 얼룩
+    elif extra == "stain":
+        options.stain = True
+    # CASE: 스테이플러 심
+    elif extra == "staple":
+        options.staple = True
+    # CASE: 빨간·파란 넘버링
+    elif extra in ("red", "blue"):
+        options.stamp_ink = extra
+    # CASE: 네 변 경계선
+    else:
+        options.outline_shadow = True
+
+
+def hard_low_contrast(options: SampleOptions, rng: random.Random) -> None:
+    """종이와 여백 색 차이가 작은 조합 (ΔE 8~16)."""
+    pairs = [
+        (paper, background)
+        for paper in RANDOM_PAPER_COLOR_NAMES
+        for background in RANDOM_BACKGROUND_COLOR_NAMES
+        if 8 <= color_distance_lab(PAPER_COLORS[paper], BACKGROUND_COLORS[background]) < 16
+    ]
+    options.paper_color_name, options.background_color_name = rng.choice(pairs)
+    options.low_contrast = True
+
+
+# 적용 순서도 이 순서다 (해상도를 먼저 정해야 해상도 정보 상황을 정할 수 있고, 접힌 모서리를 먼저 정해야 휜 변을 정할 수 있다)
+HARD_FEATURES = [
+    hard_scan_dpi, hard_dpi_metadata, hard_lighting, hard_compression, hard_blur, hard_dust, hard_scanner_strip,
+    hard_dog_ear, hard_wavy_edges, hard_two_shadows, hard_ruled_lines, hard_handwriting, hard_photo_block,
+    hard_distractor_number, hard_stamp, hard_tape, hard_paper_size, hard_document_extras, hard_low_contrast,
+]
+
+
+def random_hard_options(index: int, rng: random.Random) -> SampleOptions:
+    """기본 무작위 옵션에 어려운 상황을 2~4개 겹쳐 넣는다 (--hard 세트).
+
+    주된 어려운 상황 하나는 번호 순서대로 돌려 골고루 나오게 하고, 나머지 1~3개는 무작위로 고른다.
+    """
+    options = random_options(index, rng)
+    chosen = {HARD_FEATURES[index % len(HARD_FEATURES)]}
+    others = [feature for feature in HARD_FEATURES if feature not in chosen]
+    chosen.update(rng.sample(others, rng.choice([1, 1, 2, 2, 3])))
+    for feature in HARD_FEATURES:
+        # CASE: 고른 상황만 정해 둔 순서대로 적용한다
+        if feature in chosen:
+            feature(options, rng)
+    return options
+
+
 def save_sample(image_rgb: np.ndarray, truth: dict, path: Path, jpeg_quality: int) -> None:
-    """합성 이미지를 JPG(300dpi)로, 정답을 같은 이름의 JSON으로 저장한다."""
-    Image.fromarray(image_rgb).save(path, format="JPEG", quality=jpeg_quality, dpi=(DPI, DPI))
+    """합성 이미지를 JPG(정답의 해상도, 기본 300dpi)로, 정답을 같은 이름의 JSON으로 저장한다."""
+    dpi = truth.get("dpi", DPI)
+    metadata = truth.get("options", {}).get("dpi_metadata", "normal")
+    save_options = {}
+    # CASE 1: 파일에 해상도 정보를 적지 않음 (프로그램은 기본값 300dpi로 본다)
+    if metadata == "missing":
+        pass
+    # CASE 2: 72dpi로 잘못 적힘 (프로그램은 믿지 않고 기본값 300dpi로 본다)
+    elif metadata == "wrong72":
+        save_options["dpi"] = (72, 72)
+    # CASE 3: 실제 해상도
+    else:
+        save_options["dpi"] = (dpi, dpi)
+    Image.fromarray(image_rgb).save(path, format="JPEG", quality=jpeg_quality, **save_options)
     path.with_suffix(".json").write_text(json.dumps(truth, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
@@ -1246,6 +1885,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=1, help="난수 시드 (같은 시드면 같은 이미지)")
     parser.add_argument("--start", type=int, default=0, help="시작 번호 (여러 번 나눠 만들 때)")
     parser.add_argument("--mino", action="store_true", help="모두 미농지 문서로 만든다")
+    parser.add_argument("--hard", action="store_true", help="어려운 상황을 한 장에 2~4개씩 겹쳐 넣는다")
     args = parser.parse_args()
 
     out_dir = Path(args.out)
@@ -1253,7 +1893,7 @@ def main() -> None:
     for index in range(args.start, args.start + args.count):
         sample_seed = args.seed * 100000 + index
         rng = random.Random(sample_seed)
-        options = random_options(index, rng)
+        options = random_hard_options(index, rng) if args.hard else random_options(index, rng)
         # CASE: 미농지 세트를 만드는 경우
         if args.mino:
             options = make_mino(options, rng)

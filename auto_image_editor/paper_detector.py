@@ -28,6 +28,8 @@ LOW_CONTRAST_SCORE = 6.0
 MIN_SEPARABLE_SCORE = 1.5
 # 색 차이가 작은 경우, 종이로 볼 최소 점수
 LOW_CONTRAST_MIN_THRESHOLD = 1.8
+# 이미지 끝의 스캐너 띠(유리 바깥이 찍힌 검은 띠)로 볼 최대 폭 (mm)
+SCANNER_STRIP_MAX_MM = 15.0
 
 
 @dataclass
@@ -889,9 +891,110 @@ def detect_foreign_edges(component: np.ndarray, sides: dict, px_per_mm: float) -
     return False, ""
 
 
+def image_edge_line(lab: np.ndarray, side: str, depth: int) -> np.ndarray:
+    """이미지 끝(side)에서 depth번째 안쪽 줄의 픽셀들 (Lab, N×3)."""
+    # CASE: 위쪽 끝 → 위에서 depth번째 가로줄
+    if side == "top":
+        return lab[depth]
+    # CASE: 아래쪽 끝 → 아래에서 depth번째 가로줄
+    if side == "bottom":
+        return lab[lab.shape[0] - 1 - depth]
+    # CASE: 왼쪽 끝 → 왼쪽에서 depth번째 세로줄
+    if side == "left":
+        return lab[:, depth]
+    # CASE: 오른쪽 끝 → 오른쪽에서 depth번째 세로줄
+    return lab[:, lab.shape[1] - 1 - depth]
+
+
+def find_scanner_strips(work_bgr: np.ndarray, px_per_mm: float) -> dict:
+    """이미지 끝에 스캐너 유리 바깥이 찍힌 어둡고 고른 띠가 있는지 찾는다.
+
+    돌려주는 값: 이미지 끝 이름 → (띠 폭(픽셀), 띠 바로 안쪽 덮개 색 BGR). 띠가 없으면 빈 사전.
+    띠로 보는 조건:
+    - 그 끝의 줄들이 처음부터 어둡고(L 40 미만) 고르게 같은 색이다 (종이가 걸린 줄은 고르지 않다)
+    - 띠가 끝난 바로 안쪽 색이 다른 이미지 끝(덮개)의 색과 같고, 띠 색과는 확실히 다르다
+      (덮개 자체가 검정이면 띠와 안쪽 색이 같아 띠로 보지 않는다)
+    """
+    lab = to_lab(cv2.GaussianBlur(work_bgr, (0, 0), 1.0))
+    height, width = lab.shape[:2]
+    outer_colors = {side: np.median(image_edge_line(lab, side, 0), axis=0) for side in SIDES}
+    strips = {}
+    for side in SIDES:
+        outer = outer_colors[side]
+        # CASE: 가장 바깥 줄이 어둡지 않음 → 띠 아님
+        if outer[0] >= 40.0:
+            continue
+        side_length = height if side in ("top", "bottom") else width
+        limit = min(int(SCANNER_STRIP_MAX_MM * px_per_mm), side_length // 4)
+        depth = 0
+        while depth < limit:
+            same_color = np.linalg.norm(image_edge_line(lab, side, depth) - outer, axis=1) < 12.0
+            # CASE: 띠 색과 다른 픽셀이 10% 넘게 나옴 → 띠가 끝남
+            if same_color.mean() < 0.9:
+                break
+            depth += 1
+        # CASE: 띠가 너무 얇거나, 찾는 폭 끝까지 이어짐(덮개 자체가 어두움) → 띠 아님
+        if depth < 2 or depth >= limit:
+            continue
+        inner_start = depth + max(2, int(round(0.3 * px_per_mm)))
+        inner_end = min(inner_start + max(2, int(round(1.0 * px_per_mm))), side_length // 2)
+        inner_lab = np.median(np.concatenate([image_edge_line(lab, side, index) for index in range(inner_start, inner_end)]), axis=0)
+        other_colors = [outer_colors[other] for other in SIDES if other != side]
+        matches_cover = min(np.linalg.norm(inner_lab - color) for color in other_colors) < 12.0
+        # CASE: 띠 안쪽이 다른 끝의 덮개 색과 같고 띠와는 확실히 다름 → 스캐너 유리 바깥 띠
+        if matches_cover and np.linalg.norm(inner_lab - outer) > 15.0:
+            inner_pixels = [image_edge_line_bgr(work_bgr, side, index) for index in range(inner_start, inner_end)]
+            strips[side] = (inner_start, tuple(int(value) for value in np.median(np.concatenate(inner_pixels), axis=0)))
+    return strips
+
+
+def image_edge_line_bgr(work_bgr: np.ndarray, side: str, depth: int) -> np.ndarray:
+    """이미지 끝(side)에서 depth번째 안쪽 줄의 픽셀들 (BGR, N×3)."""
+    # CASE: 위쪽 끝 → 위에서 depth번째 가로줄
+    if side == "top":
+        return work_bgr[depth]
+    # CASE: 아래쪽 끝 → 아래에서 depth번째 가로줄
+    if side == "bottom":
+        return work_bgr[work_bgr.shape[0] - 1 - depth]
+    # CASE: 왼쪽 끝 → 왼쪽에서 depth번째 세로줄
+    if side == "left":
+        return work_bgr[:, depth]
+    # CASE: 오른쪽 끝 → 오른쪽에서 depth번째 세로줄
+    return work_bgr[:, work_bgr.shape[1] - 1 - depth]
+
+
+def hide_scanner_strips(work_bgr: np.ndarray, px_per_mm: float) -> np.ndarray:
+    """이미지 끝의 스캐너 띠(유리 바깥이 찍힌 검은 띠)를 바로 안쪽 덮개 색으로 덮은 이미지를 돌려준다.
+
+    띠를 그대로 두면 여백 색을 띠 색으로 잘못 알거나, 띠를 문서 옆의 다른 종이로 오인한다.
+    띠가 없으면 원래 이미지를 그대로 돌려준다.
+    """
+    strips = find_scanner_strips(work_bgr, px_per_mm)
+    # CASE: 띠가 없음
+    if not strips:
+        return work_bgr
+    cleaned = work_bgr.copy()
+    for side, (width, cover_bgr) in strips.items():
+        # CASE: 위쪽 끝의 띠 → 위에서부터 width줄
+        if side == "top":
+            cleaned[:width] = cover_bgr
+        # CASE: 아래쪽 끝의 띠
+        elif side == "bottom":
+            cleaned[-width:] = cover_bgr
+        # CASE: 왼쪽 끝의 띠
+        elif side == "left":
+            cleaned[:, :width] = cover_bgr
+        # CASE: 오른쪽 끝의 띠
+        else:
+            cleaned[:, -width:] = cover_bgr
+    return cleaned
+
+
 def detect_paper(work_bgr: np.ndarray, px_per_mm: float, shadow_min_width_mm: float) -> PaperDetection:
     """작업 이미지에서 종이를 찾는다."""
     rng = np.random.default_rng(12345)
+    # 이미지 끝의 스캐너 띠는 덮개 색으로 덮고 찾는다
+    work_bgr = hide_scanner_strips(work_bgr, px_per_mm)
     smooth_bgr = cv2.GaussianBlur(work_bgr, (0, 0), 1.0)
     work_lab = to_lab(smooth_bgr)
     background = estimate_background(work_bgr, work_lab, px_per_mm)
