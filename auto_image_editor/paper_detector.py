@@ -742,13 +742,17 @@ def remove_false_tears(
     sliver_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     separated = cv2.morphologyEx(missing, cv2.MORPH_OPEN, sliver_kernel)
     count, labels, stats, _ = cv2.connectedComponentsWithStats(separated, connectivity=8)
+    _, raw_labels, raw_stats, _ = cv2.connectedComponentsWithStats(missing, connectivity=8)
     kept = np.zeros_like(missing)
     min_area_px = 10.0 * px_per_mm * px_per_mm
+    min_core_px = 2.0 * px_per_mm * px_per_mm
     for label in range(1, count):
-        # CASE: 작은 영역 → 무시
-        if stats[label, cv2.CC_STAT_AREA] < min_area_px:
-            continue
         region = labels == label
+        # 크기는 떼어 내기 전 영역으로 본다 (작은 홈은 떼어 내며 깎이면 기준보다 작아진다). 떼어 낸 뒤에도 2mm² 이상 남아야 한다
+        raw_area = raw_stats[raw_labels[region][0], cv2.CC_STAT_AREA]
+        # CASE: 작은 영역 → 무시
+        if raw_area < min_area_px or stats[label, cv2.CC_STAT_AREA] < min_core_px:
+            continue
         # CASE 1: 색 차이가 작은 경우 → 종이 쪽 점수가 여백 수준이면 찢어진 곳으로 인정
         if score_map is not None:
             is_tear = np.median(score_map[region]) < score_limit
