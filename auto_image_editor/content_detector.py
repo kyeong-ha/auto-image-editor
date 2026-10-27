@@ -161,18 +161,18 @@ def detect_content_points(
     ink_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
     blackhat = cv2.morphologyEx(gray_padded, cv2.MORPH_BLACKHAT, ink_kernel)[pad:-pad, pad:-pad]
     dark = blackhat > INK_THRESHOLD
-    # 색 채널마다 '주변의 가장 밝은 종이 색'보다 어두운 정도 중 가장 큰 값 (회색 밝기로는 종이와 비슷한 색 잉크용).
-    # 주변 밝기는 채널마다 종이 색 + COLOR_PAPER_CAP 까지만 쳐서, 종이보다 밝은 덮개 옆의 종이 끝(찢어진 이빨 등)이
-    # 잉크처럼 보이지 않게 한다 (주황 종이는 회색 덮개보다 파랑 채널이 훨씬 어둡다)
+    # 색 채널마다 블랙햇(닫기 - 원래)을 구해 가장 큰 값 (회색 밝기로는 종이와 비슷한 색 잉크용).
+    # 닫기 전에 채널마다 밝기를 종이 색 + COLOR_PAPER_CAP 까지만 남겨, 종이보다 밝은 덮개 옆의 종이 끝(찢어진 이빨 등)이
+    # 잉크처럼 보이지 않게 한다 (주황 종이는 회색 덮개보다 파랑 채널이 훨씬 어둡다).
+    # 닫기(팽창 후 침식)라 넓고 어두운 곳(이미지 끝에 걸린 문서 옆 덮개 등)은 글자로 보지 않는다
     paper_pixels = work_bgr[paper_inner > 0]
     # CASE: 종이 안쪽이 있을 때만 (아주 작은 문서는 건너뜀)
     if len(paper_pixels) > 0:
         paper_reference = np.median(paper_pixels[:: max(1, len(paper_pixels) // 50000)], axis=0)
         cap = np.clip(paper_reference + COLOR_PAPER_CAP, 0, 255).astype(np.uint8)
         capped = np.minimum(cv2.copyMakeBorder(work_bgr, pad, pad, pad, pad, cv2.BORDER_REPLICATE), cap)
-        local_paper = cv2.dilate(capped, ink_kernel)[pad:-pad, pad:-pad]
-        color_darkness = (local_paper.astype(np.int16) - work_bgr.astype(np.int16)).max(axis=2)
-        dark |= color_darkness > COLOR_INK_THRESHOLD
+        color_blackhat = cv2.morphologyEx(capped, cv2.MORPH_BLACKHAT, ink_kernel)[pad:-pad, pad:-pad]
+        dark |= color_blackhat.max(axis=2) > COLOR_INK_THRESHOLD
     ink_original = (dark & (paper_inner > 0)).astype(np.uint8) * 255
     ink = cv2.warpAffine(ink_original, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
 
