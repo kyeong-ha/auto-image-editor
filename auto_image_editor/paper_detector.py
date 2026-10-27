@@ -32,6 +32,9 @@ LOW_CONTRAST_MIN_THRESHOLD = 1.8
 SCANNER_STRIP_MAX_MM = 15.0
 # 덮개 밝기(L*)가 이미지 가장자리에서 이만큼 넘게 달라지면 조명이 고르지 않은 것으로 보고 평평하게 고친 뒤 찾는다
 LIGHTING_MIN_RANGE = 8.0
+# 찢어진 곳으로 볼 최소 넓이 (mm²). 미농지 변의 작은 홈(폭 4mm·깊이 2mm 안팎, 약 6~10mm²)도 찾도록 6으로 둔다
+# (10이었을 때 여백 색이 확실한 9.6mm² 홈을 종이로 보고 홈 옆 여백 2mm 넘게 남긴 채 완료로 보냈다)
+TEAR_MIN_AREA_MM2 = 6.0
 # 조명 곡면을 맞출 덮개 조각 고르기: 고른 덮개 색에서 이만큼(ΔE) 안이면 시작 조각,
 # 이웃한 3mm 조각끼리 이만큼보다 덜 다르면 조명 변화로 보고 덮개로 넓혀 간다 (종이·포스트잇은 갑자기 달라짐)
 LIGHTING_SEED_DELTA = 6.0
@@ -744,7 +747,7 @@ def remove_false_tears(
     count, labels, stats, _ = cv2.connectedComponentsWithStats(separated, connectivity=8)
     _, raw_labels, raw_stats, _ = cv2.connectedComponentsWithStats(missing, connectivity=8)
     kept = np.zeros_like(missing)
-    min_area_px = 10.0 * px_per_mm * px_per_mm
+    min_area_px = TEAR_MIN_AREA_MM2 * px_per_mm * px_per_mm
     min_core_px = 2.0 * px_per_mm * px_per_mm
     for label in range(1, count):
         region = labels == label
