@@ -1021,7 +1021,21 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
     # 위쪽 가로줄 (문서 안에 인쇄된 선: 그림자와 헷갈리지 않아야 함)
     if rng.random() < 0.4:
         rule_y = mm_to_px(rng.uniform(8, 14))
-        draw.line((margin_left, rule_y, width - margin_right, rule_y), fill=text_color, width=max(2, int(mm_to_px(0.3))))
+        rule_line = (margin_left, rule_y, width - margin_right, rule_y)
+        rule_width = max(2, int(mm_to_px(0.3)))
+        draw.line(rule_line, fill=text_color, width=rule_width)
+        # 정답 내용에도 넣는다: 실제로 그려진 픽셀 중 종이 위에 보이는 부분 (찢어진 곳·접혀 가려진 곳 제외)
+        rule_mask = Image.new("L", (width, height), 0)
+        ImageDraw.Draw(rule_mask).line(rule_line, fill=255, width=rule_width)
+        visible = (np.array(rule_mask) > 0) & (alpha > 128)
+        # CASE: 접힌 모서리가 있음 → 접혀 올라온 뒷면에 가려진 부분은 보이지 않는다
+        if flap is not None:
+            visible &= polygon_mask(flap, width, height) == 0
+        rows = np.where(visible.any(axis=1))[0]
+        columns = np.where(visible.any(axis=0))[0]
+        # CASE: 종이 위에 보이는 부분이 있음
+        if len(rows) and len(columns):
+            word_boxes.append(box_corners((columns[0], rows[0], columns[-1] + 1, rows[-1] + 1)))
 
     # 종이 끝 가까이에 있는 글자
     if options.edge_text:

@@ -24,6 +24,8 @@ INK_THRESHOLD = 18  # 주변보다 이만큼 어두우면 잉크로 본다 (0~25
 # 색 채널(파랑·초록·빨강) 하나라도 주변보다 이만큼 어두우면 잉크로 본다.
 # 회색 밝기로는 종이와 거의 같은 색 잉크(주황 종이 위 회색·하늘색 줄 등)를 놓치기 때문이다. 잡음에 덜 흔들리도록 회색 기준보다 높다
 COLOR_INK_THRESHOLD = 22
+# 색 채널로 잉크를 찾을 때 주변 밝기를 '종이 색 + 이 값'까지만 친다 (종이보다 밝은 덮개가 종이 끝을 잉크처럼 보이게 하지 않도록)
+COLOR_PAPER_CAP = 10
 # 가장자리 띠 안의 잉크가 덩어리 바깥(여백)에서 이 거리(mm) 안에 있으면 글자로 보지 않는다
 # (종이 끝에 붙은 덮개 먼지·머리카락, 휜 변 끝의 가는 종이 조각. 그림자 아래 글자는 그림자 진 종이 안에 있어 여백에 닿지 않는다)
 BAND_INK_COVER_GAP_MM = 0.3
@@ -158,10 +160,19 @@ def detect_content_points(
     gray_padded = cv2.copyMakeBorder(gray, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
     ink_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
     blackhat = cv2.morphologyEx(gray_padded, cv2.MORPH_BLACKHAT, ink_kernel)[pad:-pad, pad:-pad]
-    # 색 채널마다 주변보다 어두운 정도 중 가장 큰 값 (회색 밝기로는 종이와 비슷한 색 잉크용)
-    color_padded = cv2.copyMakeBorder(work_bgr, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
-    color_blackhat = cv2.morphologyEx(color_padded, cv2.MORPH_BLACKHAT, ink_kernel)[pad:-pad, pad:-pad].max(axis=2)
-    dark = (blackhat > INK_THRESHOLD) | (color_blackhat > COLOR_INK_THRESHOLD)
+    dark = blackhat > INK_THRESHOLD
+    # 색 채널마다 '주변의 가장 밝은 종이 색'보다 어두운 정도 중 가장 큰 값 (회색 밝기로는 종이와 비슷한 색 잉크용).
+    # 주변 밝기는 채널마다 종이 색 + COLOR_PAPER_CAP 까지만 쳐서, 종이보다 밝은 덮개 옆의 종이 끝(찢어진 이빨 등)이
+    # 잉크처럼 보이지 않게 한다 (주황 종이는 회색 덮개보다 파랑 채널이 훨씬 어둡다)
+    paper_pixels = work_bgr[paper_inner > 0]
+    # CASE: 종이 안쪽이 있을 때만 (아주 작은 문서는 건너뜀)
+    if len(paper_pixels) > 0:
+        paper_reference = np.median(paper_pixels[:: max(1, len(paper_pixels) // 50000)], axis=0)
+        cap = np.clip(paper_reference + COLOR_PAPER_CAP, 0, 255).astype(np.uint8)
+        capped = np.minimum(cv2.copyMakeBorder(work_bgr, pad, pad, pad, pad, cv2.BORDER_REPLICATE), cap)
+        local_paper = cv2.dilate(capped, ink_kernel)[pad:-pad, pad:-pad]
+        color_darkness = (local_paper.astype(np.int16) - work_bgr.astype(np.int16)).max(axis=2)
+        dark |= color_darkness > COLOR_INK_THRESHOLD
     ink_original = (dark & (paper_inner > 0)).astype(np.uint8) * 255
     ink = cv2.warpAffine(ink_original, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
 
