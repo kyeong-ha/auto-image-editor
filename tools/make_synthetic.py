@@ -188,6 +188,7 @@ class PaperLayout:
     numbering_box: np.ndarray | None  # 넘버링 잉크 영역 4점 (종이 좌표)
     numbering_hard: bool
     paper_rgb: tuple = (0, 0, 0)  # 글자를 넣기 전 종이 바탕색
+    numbering_hull: np.ndarray | None = None  # 넘버링 잉크의 볼록 껍질 점들 (종이 좌표)
 
 
 def make_paper_polygon(width: float, height: float, options: SampleOptions, rng: random.Random) -> np.ndarray:
@@ -568,7 +569,8 @@ def make_stamp_text(rng: random.Random) -> str:
 def render_stamp_layer(text: str, options: SampleOptions, rng: random.Random) -> tuple:
     """넘버링 도장 잉크 레이어를 만든다.
 
-    돌려주는 값: (잉크 농도 배열 0~1, 잉크 영역 네 꼭짓점(레이어 좌표), 잉크 색)
+    돌려주는 값: (잉크 농도 배열 0~1, 잉크 영역 네 꼭짓점(레이어 좌표), 잉크 색, 잉크 볼록 껍질 점들(레이어 좌표))
+    잉크 영역 네 꼭짓점은 기울어진 직사각형이라 모서리가 실제 잉크보다 튀어나온다. 1mm 여백 검사에는 볼록 껍질을 쓴다.
     """
     font_file = rng.choice(STAMP_FONT_FILES)
     digit_height_px = mm_to_px(rng.uniform(3.2, 5.0))
@@ -631,7 +633,10 @@ def render_stamp_layer(text: str, options: SampleOptions, rng: random.Random) ->
 
     ink_points = np.argwhere(ink > 0.25)[:, ::-1].astype(np.float32)
     ink_corners = cv2.boxPoints(cv2.minAreaRect(ink_points)).astype(np.float64)
-    return ink, ink_corners, ink_color
+    # 픽셀 칸 전체를 덮도록 점마다 오른쪽·아래 모서리도 넣어 볼록 껍질을 만든다
+    pixel_corners = np.concatenate([ink_points, ink_points + [1, 0], ink_points + [0, 1], ink_points + [1, 1]]).astype(np.float32)
+    ink_hull = cv2.convexHull(pixel_corners).reshape(-1, 2).astype(np.float64)
+    return ink, ink_corners, ink_color, ink_hull
 
 
 def stamp_on_paper(paper: np.ndarray, ink: np.ndarray, ink_color: np.ndarray, origin: tuple) -> None:
@@ -882,7 +887,7 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
 
     # 넘버링 도장 위치 미리 정하기 (글자와 겹치지 않게)
     stamp_text = make_stamp_text(rng)
-    stamp_ink, stamp_ink_corners, stamp_ink_color = render_stamp_layer(stamp_text, options, rng)
+    stamp_ink, stamp_ink_corners, stamp_ink_color, stamp_ink_hull = render_stamp_layer(stamp_text, options, rng)
     ink_min = stamp_ink_corners.min(axis=0)
     ink_max = stamp_ink_corners.max(axis=0)
     stamp_size = tuple(ink_max - ink_min)
@@ -892,6 +897,7 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
         int(round(stamp_center[1] - (ink_min[1] + ink_max[1]) / 2)),
     )
     stamp_box = stamp_ink_corners + np.array(stamp_origin, dtype=np.float64)
+    stamp_hull = stamp_ink_hull + np.array(stamp_origin, dtype=np.float64)
     stamp_reserved = (
         stamp_box[:, 0].min() - mm_to_px(3),
         stamp_box[:, 1].min() - mm_to_px(3),
@@ -1123,6 +1129,7 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
         numbering_box=stamp_box,
         numbering_hard=numbering_hard,
         paper_rgb=paper_rgb,
+        numbering_hull=stamp_hull,
     )
 
 
@@ -1570,6 +1577,7 @@ def generate_sample(options: SampleOptions, seed: int) -> tuple:
         "numbering": {
             "text": layout.numbering_text,
             "box": numbering_box_scan.round(2).tolist(),
+            "hull": to_output(transform_points(placement, layout.numbering_hull)).round(2).tolist(),
             "hard": bool(layout.numbering_hard or numbering_covered),
             "faint": options.stamp_faint,
         },
@@ -1788,8 +1796,9 @@ def hard_paper_size(options: SampleOptions, rng: random.Random) -> None:
 def hard_document_extras(options: SampleOptions, rng: random.Random) -> None:
     """사전 테스트에만 쓰던 상황 중 하나 (표, 내용 끝 잘림, 연필, 빛바램, 접힌 자국, 펀치 구멍, 얼룩, 스테이플러, 색 도장, 네 변 경계선)."""
     extra = rng.choice(["table", "bleed", "pencil", "aged", "fold", "punch", "stain", "staple", "red", "blue", "outline"])
-    # CASE: 네 변 경계선은 곧은 직사각형 종이에만 (찢어진 곳에 곧은 경계선이 생기지 않도록) → 아니면 접힌 자국으로 바꾼다
-    if extra == "outline" and not plain_rectangle(options):
+    # CASE: 네 변 경계선·표·끝이 잘린 내용은 곧은 직사각형 종이에만 → 아니면 접힌 자국으로 바꾼다
+    # (찢어진 곳에 곧은 경계선이 생기거나, 종이가 없는 곳까지 그린 표 선이 정답에 들어가지 않도록)
+    if extra in ("outline", "table", "bleed") and not plain_rectangle(options):
         extra = "fold"
     # CASE: 표만 있는 문서
     if extra == "table":

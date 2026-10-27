@@ -148,19 +148,21 @@ def shadow_segments(detection: PaperDetection, mapping: ScaleMapping) -> list:
 def numbering_surroundings_off_paper(
     work_bgr: np.ndarray,
     numbering_polygon: np.ndarray,
-    paper_quad: np.ndarray,
-    paper_lab: np.ndarray,
+    detection: PaperDetection,
     px_per_mm: float,
 ) -> float:
     """넘버링 상자의 네 변 바로 바깥(1.5mm 띠)마다, 종이 위에 있으면서 종이 색이 아닌 부분의 비율을 재서 가장 큰 값을 돌려준다.
 
     포스트잇이 도장 한쪽 끝을 가렸거나 검정 영역에 일부가 묻혔으면, 그쪽 띠가 종이 색이 아니다.
     종이 바깥(여백)은 빼고 보므로 종이 끝 가까이 찍힌 정상 도장에는 영향이 없다.
+    조명이 고르지 않았으면 문서 찾기 때와 같게 평평하게 고친 색으로 비교한다.
     """
-    from .paper_detector import polygon_to_mask, to_lab
+    from .paper_detector import polygon_to_mask
 
     shape = work_bgr.shape[:2]
-    lab = to_lab(cv2.GaussianBlur(work_bgr, (0, 0), 1.0))
+    paper_quad = detection.quad
+    paper_lab = detection.paper_lab
+    lab = detection.corrected_lab(cv2.GaussianBlur(work_bgr, (0, 0), 1.0))
     # 종이 경계의 흐린 부분(0.7mm)은 종이 색이 아니므로 빼고 본다 (종이 끝 가까이 찍힌 도장 오인 방지)
     edge_margin = max(3, int(round(2 * 0.7 * px_per_mm)) | 1)
     paper_area = cv2.erode(polygon_to_mask(paper_quad, shape), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (edge_margin, edge_margin))) > 0
@@ -197,11 +199,18 @@ def shadow_band_mask(detection: PaperDetection) -> np.ndarray | None:
     return mask
 
 
-def margin_depth_mm(allowed_mask: np.ndarray, frame: RotatedFrame, rect: tuple, px_per_mm: float) -> float:
+def margin_depth_mm(
+    allowed_mask: np.ndarray,
+    frame: RotatedFrame,
+    rect: tuple,
+    px_per_mm: float,
+    outside_image_only: bool = False,
+) -> float:
     """바로 세운 좌표의 자르기 영역(rect) 안에서 allowed_mask(종이 등, 원본 작업 좌표)가 아닌 곳이
     allowed_mask에서 가장 멀리 떨어진 거리(mm)를 구한다. 그런 곳이 없으면 0.
 
     원본 이미지 밖(바로 세우면 생기는 빈 모서리, 계산 영역 밖)도 allowed가 아닌 곳으로 센다.
+    outside_image_only=True면 원본 이미지 밖(여백 색으로 채우는 곳)만 잰다.
     """
     allowed = cv2.warpAffine(allowed_mask, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
     x0, y0, x1, y1 = (int(round(value)) for value in rect)
@@ -215,6 +224,11 @@ def margin_depth_mm(allowed_mask: np.ndarray, frame: RotatedFrame, rect: tuple, 
     # CASE: 자르기 영역이 비어 있음
     if inside_crop.size == 0:
         return 0.0
+    # CASE: 원본 이미지 밖만 잰다 → 원본 이미지 안은 0으로 둔다
+    if outside_image_only:
+        image_area = cv2.warpAffine(np.full(allowed_mask.shape, 255, dtype=np.uint8), frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
+        image_area = cv2.copyMakeBorder(image_area, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0)
+        inside_crop = np.where(image_area[y0 + pad:y1 + pad, x0 + pad:x1 + pad] > 0, 0.0, inside_crop)
     return float(inside_crop.max()) / px_per_mm
 
 
@@ -230,13 +244,16 @@ def leftover_margin_mm(detection: PaperDetection, plan: CropPlan, px_per_mm: flo
     allowed = detection.paper_mask
     for band in list(detection.edge_band_masks.values()) + list(detection.transition_band_masks.values()):
         allowed = cv2.bitwise_or(allowed, band)
-    return margin_depth_mm(allowed, plan.frame, plan.rect, px_per_mm)
+    margin = margin_depth_mm(allowed, plan.frame, plan.rect, px_per_mm)
+    # 원본 이미지 밖을 여백 색으로 채운 곳은 띠를 빼고 종이에서 잰다
+    # (띠는 이미지 안의 그림자를 여백으로 세지 않으려는 것이라, 이미지 밖 채운 곳까지의 거리를 그만큼 작게 재게 된다)
+    filled = margin_depth_mm(detection.paper_mask, plan.frame, plan.rect, px_per_mm, outside_image_only=True)
+    return max(margin, filled)
 
 
 def hidden_area_in_main_corner(
     work_bgr: np.ndarray,
-    paper_mask: np.ndarray,
-    paper_lab: np.ndarray,
+    detection: PaperDetection,
     paper_angle_deg: float,
     px_per_mm: float,
     settings: Settings,
@@ -244,17 +261,19 @@ def hidden_area_in_main_corner(
     """우측 하단 모서리 구역(넘버링이 보통 찍히는 곳)에서 종이 색이 아닌 큰 덩어리가 차지하는 비율을 구한다.
 
     검정 영역·포스트잇처럼 넓게 칠해진 곳만 센다. 글자 획은 가늘어서 2mm 크기로 열기(opening)하면 사라진다.
+    조명이 고르지 않았으면 문서 찾기 때와 같게 평평하게 고친 색으로 비교한다.
     """
-    from .paper_detector import to_lab
-
+    paper_mask = detection.paper_mask
+    paper_lab = detection.paper_lab
     frame = make_rotated_frame(paper_mask.shape, paper_angle_deg)
     paper_box = paper_box_in_frame(paper_mask, frame)
     zone_x0, zone_y0, x1, y1 = bottom_right_area(paper_box, settings.numbering_zone_width_ratio, settings.numbering_zone_height_ratio)
-    rotated_bgr = cv2.warpAffine(work_bgr, frame.matrix, frame.size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    lab = detection.corrected_lab(cv2.GaussianBlur(work_bgr, (0, 0), 1.0))
+    rotated_lab = cv2.warpAffine(lab, frame.matrix, frame.size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     rotated_paper = cv2.warpAffine(paper_mask, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
     columns = slice(int(zone_x0), int(math.ceil(x1)))
     rows = slice(int(zone_y0), int(math.ceil(y1)))
-    zone_lab = to_lab(cv2.GaussianBlur(rotated_bgr, (0, 0), 1.0))[rows, columns]
+    zone_lab = rotated_lab[rows, columns]
     zone_paper = rotated_paper[rows, columns] > 0
     # CASE: 모서리 구역에 종이가 거의 없음 (찢어졌거나 잘림) → 판단하지 않음
     if zone_paper.sum() < 100:
@@ -369,7 +388,9 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     numbering = read_numbering(reader, full_bgr, mapping, detection.paper_mask, decision.angle_deg, work_px_per_mm, settings) or numbering
 
     # 6. 글자 영역
-    content_points = detect_content_points(work_bgr, detection.paper_mask, detection.edge_band_masks, decision.angle_deg, work_px_per_mm)
+    content_points = detect_content_points(
+        work_bgr, detection.paper_mask, detection.edge_band_masks, decision.angle_deg, work_px_per_mm, detection.component_mask
+    )
 
     # 7. 자를 영역
     plan = plan_crop(
@@ -417,10 +438,8 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     main_corner_hidden_ratio = 0.0
     # CASE: 넘버링을 찾았을 때만 둘레가 종이 색인지, 우측 하단이 가려져 있지 않은지 확인한다
     if numbering is not None:
-        off_paper_ratio = numbering_surroundings_off_paper(work_bgr, numbering.polygon, detection.quad, detection.paper_lab, work_px_per_mm)
-        main_corner_hidden_ratio = hidden_area_in_main_corner(
-            work_bgr, detection.paper_mask, detection.paper_lab, plan.frame.paper_angle_deg, work_px_per_mm, settings
-        )
+        off_paper_ratio = numbering_surroundings_off_paper(work_bgr, numbering.polygon, detection, work_px_per_mm)
+        main_corner_hidden_ratio = hidden_area_in_main_corner(work_bgr, detection, plan.frame.paper_angle_deg, work_px_per_mm, settings)
     margin_mm = leftover_margin_mm(detection, plan, work_px_per_mm)
     decide_status(result, detection, decision, numbering, settings, paper_area_ratio, off_paper_ratio, main_corner_hidden_ratio, margin_mm)
     result.elapsed_sec = time.perf_counter() - started

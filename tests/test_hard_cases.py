@@ -58,7 +58,7 @@ def assert_result_correct(result, truth, dpi: float) -> None:
         assert corners[:, 0].min() >= -1 and corners[:, 1].min() >= -1
         assert corners[:, 0].max() <= width + 1 and corners[:, 1].max() <= height + 1
     margin = dpi / 25.4
-    numbering = transform_points(matrix, truth["numbering"]["box"])
+    numbering = transform_points(matrix, truth["numbering"]["hull"])
     assert numbering[:, 0].min() >= margin - 1.5 and numbering[:, 1].min() >= margin - 1.5
     assert width - numbering[:, 0].max() >= margin - 1.5 and height - numbering[:, 1].max() >= margin - 1.5
 

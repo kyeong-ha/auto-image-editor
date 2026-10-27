@@ -56,6 +56,19 @@ def get_reader() -> NumberingReader:
     return _reader
 
 
+def truth_numbering_points(truth: dict) -> list:
+    """정답 넘버링 잉크를 감싸는 점들: 잉크 볼록 껍질이 있으면 그것, 없으면(예전 정답) 잉크 영역 네 꼭짓점.
+
+    네 꼭짓점은 기울어진 직사각형이라 기울어 찍힌 도장에서 모서리가 실제 잉크보다 튀어나와 1mm 여백을 작게 잰다.
+    """
+    hull = truth["numbering"].get("hull")
+    # CASE 1: 잉크 볼록 껍질이 있음
+    if hull:
+        return hull
+    # CASE 2: 예전 정답 (네 꼭짓점만 있음)
+    return truth["numbering"]["box"]
+
+
 def truth_shadow_polygons(truth: dict) -> list:
     """정답의 그림자 다각형 목록 (첫 번째 그림자 + 이웃한 변의 두 번째 그림자)."""
     polygons = []
@@ -108,7 +121,7 @@ def oracle_sides(truth: dict, loaded, settings: Settings) -> tuple:
         paper = cv2.bitwise_and(paper, cv2.bitwise_not(shadow))
     words = np.array(truth["words"], dtype=np.float64).reshape(-1, 2) if truth["words"] else np.zeros((0, 2))
     content = transform_points(to_work, words) if len(words) else None
-    numbering = transform_points(to_work, truth["numbering"]["box"])
+    numbering = transform_points(to_work, truth_numbering_points(truth))
     plan = plan_crop_at_angle(paper, content, numbering, truth["paper_angle_deg"], work_px_per_mm, settings.numbering_margin_mm)
     return plan, mapping
 
@@ -229,7 +242,7 @@ def evaluate_one(image_path: str, failure_dir: str | None) -> dict:
     record["words_ok"] = cut_words == 0
 
     margin_px = settings.numbering_margin_mm * loaded.dpi / 25.4
-    numbering_corners = transform_points(matrix, truth["numbering"]["box"])
+    numbering_corners = transform_points(matrix, truth_numbering_points(truth))
     margins = [
         numbering_corners[:, 0].min(),
         numbering_corners[:, 1].min(),
