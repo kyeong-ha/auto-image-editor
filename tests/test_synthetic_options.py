@@ -34,6 +34,8 @@ OPTION_CASES = {
     "헷갈리는 숫자": dict(distractor_number=True),
     "도장 크기·기울기·번짐": dict(stamp_scale="large", stamp_extra_tilt=5.0, stamp_smudge=True),
     "테이프": dict(tape=True),
+    "서류봉투": dict(envelope="document", paper_color_name="kraft"),
+    "돈봉투 덮개 펼침": dict(envelope="money", envelope_flap_open=True),
 }
 
 
@@ -110,3 +112,12 @@ def test_hard_options_add_features_reproducibly():
         options = random_hard_options(index, random.Random(seed))
         assert options == random_hard_options(index, random.Random(seed))
         assert options != random_options(index, random.Random(seed))
+
+
+def test_open_envelope_flap_sticks_out_above_body():
+    """덮개가 펼쳐진 봉투: 종이 모양이 몸통보다 위로 튀어나오고, 인쇄된 글은 몸통(덮개 아래)에만 있다."""
+    _, truth = generate_sample(SampleOptions(paper_size_mm=(100.0, 190.0), envelope="money", envelope_flap_open=True), seed=5)
+    paper = np.asarray(truth["paper_polygon"])
+    body_top = paper[:, 1].max() - 190.0 * 300 / 25.4
+    assert body_top - paper[:, 1].min() > 25 * 300 / 25.4
+    assert all(np.asarray(box)[:, 1].min() > body_top for box in truth["words"])

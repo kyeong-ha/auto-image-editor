@@ -25,9 +25,11 @@ DPI = 300
 PX_PER_MM = DPI / 25.4
 
 # 글꼴: 리눅스(DejaVu)와 Windows(기본 글꼴) 모두에서 동작하도록 (리눅스 이름, Windows 이름) 쌍으로 둔다
-FONT_FOLDERS = [Path("/usr/share/fonts/truetype/dejavu"), Path("C:/Windows/Fonts")]
+FONT_FOLDERS = [Path("/usr/share/fonts/truetype/dejavu"), Path("/usr/share/fonts/truetype/wqy"), Path("C:/Windows/Fonts")]
 BODY_FONT_FILES = [("DejaVuSans.ttf", "arial.ttf"), ("DejaVuSerif.ttf", "times.ttf"), ("DejaVuSansMono.ttf", "cour.ttf")]
 STAMP_FONT_FILES = [("DejaVuSansMono-Bold.ttf", "courbd.ttf"), ("DejaVuSans-Bold.ttf", "arialbd.ttf"), ("DejaVuSansMono.ttf", "cour.ttf")]
+# 봉투에 인쇄된 한글·한자용 글꼴 (리눅스: 문천역 정흑체, Windows: 맑은 고딕, 없으면 굴림)
+CJK_FONT_FILES = ("wqy-zenhei.ttc", "malgun.ttf", "gulim.ttc")
 
 
 def font_path(names: tuple) -> str:
@@ -58,6 +60,8 @@ PAPER_COLORS = {
     "mino": (240, 237, 227),
     # 오래되어 누렇게 빛바랜 미농지 (사전 테스트용, 무작위 세트에서는 고르지 않는다)
     "mino_faded": (233, 222, 192),
+    # 서류봉투 (황색 크라프트지, --envelope 세트에서만 쓴다)
+    "kraft": (199, 161, 111),
 }
 
 # 여백(스캐너 덮개) 색 후보 (RGB)
@@ -72,6 +76,13 @@ BACKGROUND_COLORS = {
     "mino_similar": (220, 217, 205),
     "mino_very_similar": (226, 223, 212),
 }
+
+# 봉투에 인쇄되는 글 (--envelope 세트, 가상의 이름·주소)
+ENVELOPE_COMPANY_NAMES = ["주식회사 한빛상사", "대한문서관리", "새솔법률사무소", "푸른건설 주식회사", "국제기록연구원"]
+ENVELOPE_ADDRESS_LINES = ["서울특별시 중구 세종대로 110", "부산광역시 해운대구 센텀로 25", "TEL 02-123-4567  FAX 02-123-4568", "www.example.co.kr"]
+ENVELOPE_RECEIVER_LINES = ["경기도 성남시 분당구 판교로 235", "OO빌딩 7층 총무팀", "홍길동 귀하"]
+MONEY_ENVELOPE_WORDS = ["祝結婚", "祝華婚", "賻儀", "謹弔", "祝壽宴", "感謝", "축결혼", "감사합니다"]
+MONEY_ENVELOPE_SENDERS = ["김철수드림", "홍길동올림", "임직원일동"]
 
 # 무작위 세트에서 고르는 색 (미농지 관련 색은 --mino 옵션으로만 쓴다.
 # 이 목록을 바꾸면 같은 시드로 만든 기존 검증 세트가 달라지므로 그대로 둔다)
@@ -174,6 +185,9 @@ class SampleOptions:
     stamp_extra_tilt: float = 0.0  # 넘버링 도장이 더 기울어 찍힌 각도 (도)
     stamp_smudge: bool = False  # 도장이 번지거나 살짝 두 번 찍힘
     tape: bool = False  # 투명 테이프가 종이 끝을 넘어 붙어 있음
+    # 봉투 (--envelope 세트용). 기본값이면 아무것도 하지 않고 난수도 쓰지 않는다
+    envelope: str | None = None  # document(서류봉투: 보내는 곳·받는 곳 인쇄) / money(돈봉투: 가운데 큰 세로 글씨)
+    envelope_flap_open: bool = False  # 뒷면 덮개가 펼쳐진 채 스캔됨 (몸통 위로 튀어나오고, 끝이 비스듬하거나 뾰족함)
 
 
 @dataclass
@@ -816,11 +830,193 @@ def draw_handwriting(draw, allowed_mask, reserved_boxes: list, word_boxes: list,
                 break
 
 
+def make_envelope_polygon(width: float, body_top: float, height: float, options: SampleOptions, rng: random.Random) -> np.ndarray:
+    """덮개가 펼쳐진 봉투 모양 다각형을 만든다 (몸통 직사각형 위로 덮개가 튀어나옴, body_top: 몸통이 시작되는 높이).
+
+    서류봉투: 덮개 양 끝이 비스듬히 깎인 사다리꼴. 돈봉투: 가운데가 뾰족하고 끝이 둥근 덮개.
+    """
+    # CASE 1: 서류봉투 → 양 끝을 8~20mm 비스듬히 깎은 사다리꼴 덮개
+    if options.envelope == "document":
+        chamfer = mm_to_px(rng.uniform(8, 20))
+        flap = [[0.0, body_top], [chamfer, 0.0], [width - chamfer, 0.0], [width, body_top]]
+    # CASE 2: 돈봉투 → 가운데가 뾰족한 덮개 (꼭짓점을 둥글게 다듬는다)
+    else:
+        tip = mm_to_px(rng.uniform(3, 8))
+        outline = np.array([[0.0, body_top], [width / 2 - tip, tip * 0.5], [width / 2, 0.0], [width / 2 + tip, tip * 0.5], [width, body_top]])
+        flap = smooth_curve(outline, rounds=2).tolist()
+        flap[0], flap[-1] = [0.0, body_top], [width, body_top]
+    return np.array(flap + [[width, height], [0.0, height]], dtype=np.float64)
+
+
+def add_kraft_specks(paper: np.ndarray, rng: random.Random) -> np.ndarray:
+    """크라프트지(재생지)의 작은 어두운 티와 짧은 섬유를 그린다."""
+    height, width = paper.shape[:2]
+    result = paper.copy()
+    for _ in range(int(width * height / mm_to_px(12) ** 2)):
+        center = (rng.randrange(width), rng.randrange(height))
+        darker = tuple(max(0, int(value) - rng.randint(18, 45)) for value in paper[center[1], center[0]])
+        # CASE: 짧은 섬유 (대부분은 작은 점)
+        if rng.random() < 0.3:
+            angle = rng.uniform(0, np.pi)
+            length = mm_to_px(rng.uniform(0.6, 2.0))
+            end = (int(center[0] + np.cos(angle) * length), int(center[1] + np.sin(angle) * length))
+            cv2.line(result, center, end, darker, 1, cv2.LINE_AA)
+        # 작은 점
+        else:
+            cv2.circle(result, center, rng.randint(1, 2), darker, -1, cv2.LINE_AA)
+    return result
+
+
+def draw_envelope_flap(paper: np.ndarray, body_top: int, options: SampleOptions, rng: random.Random) -> np.ndarray:
+    """펼쳐진 덮개를 그린다: 몸통과 덮개 사이 접힌 선, 덮개 안쪽의 조금 다른 색, 풀칠 띠(서류봉투는 흰 양면테이프 띠)."""
+    result = paper.astype(np.float32)
+    width = paper.shape[1]
+    result[:body_top] *= rng.uniform(0.95, 0.99)
+    crease = max(1, int(round(mm_to_px(rng.uniform(0.3, 0.6)))))
+    result[max(0, body_top - crease):body_top + crease] *= rng.uniform(0.82, 0.9)
+    # CASE 1: 서류봉투 → 덮개 끝 가까이 흰 양면테이프(떼는 종이) 띠
+    if options.envelope == "document":
+        strip_top = int(mm_to_px(rng.uniform(4, 8)))
+        strip_bottom = min(body_top - int(mm_to_px(4)), strip_top + int(mm_to_px(rng.uniform(10, 16))))
+        inset = int(mm_to_px(rng.uniform(22, 30)))
+        # CASE: 덮개가 띠를 넣을 만큼 높을 때만
+        if strip_bottom > strip_top:
+            result[strip_top:strip_bottom, inset:width - inset] = rng.uniform(232, 242)
+    # CASE 2: 돈봉투 → 덮개 끝을 따라 조금 어두운 풀칠 띠
+    else:
+        glue_bottom = int(body_top * rng.uniform(0.3, 0.45))
+        result[:glue_bottom] *= rng.uniform(0.93, 0.97)
+    return np.clip(result, 0, 255).astype(np.uint8)
+
+
+def draw_envelope_text(draw, text: str, position: tuple, font, color: tuple, allowed_mask, reserved_boxes: list, word_boxes: list) -> tuple | None:
+    """봉투 글 한 덩어리를 놓을 수 있으면 그리고 잉크 상자를 정답에 넣는다. 놓지 못하면 None."""
+    box = draw.textbbox(position, text, font=font)
+    # CASE: 허용 영역 밖이거나 넘버링 자리와 겹침 → 놓지 않음
+    if not box_inside_mask(box, allowed_mask) or box_overlaps(box, reserved_boxes):
+        return None
+    draw.text(position, text, font=font, fill=color)
+    word_boxes.append(box_corners(box))
+    return box
+
+
+def draw_envelope_box(draw, box: tuple, color: tuple, line_width: int, allowed_mask, reserved_boxes: list, word_boxes: list, fill: bool = False) -> bool:
+    """봉투에 인쇄된 네모(로고·요금 별납 칸·우편번호 칸)를 놓을 수 있으면 그리고 정답에 넣는다."""
+    # CASE: 허용 영역 밖이거나 넘버링 자리와 겹침 → 놓지 않음
+    if not box_inside_mask(box, allowed_mask) or box_overlaps(box, reserved_boxes):
+        return False
+    # CASE: 칠한 네모 (로고) / 테두리만 있는 네모
+    if fill:
+        draw.rectangle(box, fill=color)
+    else:
+        draw.rectangle(box, outline=color, width=line_width)
+    word_boxes.append(box_corners(box))
+    return True
+
+
+def draw_envelope_content(draw, allowed_mask, reserved_boxes: list, word_boxes: list, width: int, body_top: int, height: int, options: SampleOptions, rng: random.Random) -> None:
+    """봉투 앞면에 인쇄된 글을 그린다 (body_top: 펼쳐진 덮개 아래 몸통이 시작되는 높이, 덮개가 없으면 0).
+
+    서류봉투: 왼쪽 위 로고와 보내는 곳, 오른쪽 위 요금 별납 칸, 가운데 받는 곳과 우편번호 칸.
+    돈봉투: 가운데 큰 세로 글씨(축하·조의), 위쪽 무늬 띠, 왼쪽 아래 작은 세로 글씨(보내는 사람).
+    """
+    cjk_font = font_path(CJK_FONT_FILES)
+    body_height = height - body_top
+    line_width = max(2, int(round(mm_to_px(0.3))))
+    # CASE 1: 서류봉투
+    if options.envelope == "document":
+        ink = rng.choice([(30, 30, 34), (28, 40, 90)])
+        brand = rng.choice([(28, 52, 120), (20, 110, 70), (170, 30, 40), (45, 45, 45)])
+        left = mm_to_px(rng.uniform(10, 16))
+        top = body_top + mm_to_px(rng.uniform(8, 14))
+        logo = mm_to_px(rng.uniform(8, 13))
+        draw_envelope_box(draw, (left, top, left + logo, top + logo), brand, line_width, allowed_mask, reserved_boxes, word_boxes, fill=True)
+        name_font = ImageFont.truetype(cjk_font, int(mm_to_px(rng.uniform(4.0, 5.5))))
+        small_font = ImageFont.truetype(cjk_font, int(mm_to_px(rng.uniform(2.6, 3.2))))
+        x = left + logo + mm_to_px(3)
+        box = draw_envelope_text(draw, rng.choice(ENVELOPE_COMPANY_NAMES), (x, top), name_font, brand, allowed_mask, reserved_boxes, word_boxes)
+        y = (box[3] if box else top + mm_to_px(6)) + mm_to_px(1.5)
+        for line in rng.sample(ENVELOPE_ADDRESS_LINES, 2):
+            box = draw_envelope_text(draw, line, (x, y), small_font, ink, allowed_mask, reserved_boxes, word_boxes)
+            y = (box[3] if box else y + mm_to_px(3)) + mm_to_px(1.2)
+        # CASE: 오른쪽 위 요금 별납 칸 (네모 테두리 안에 두 줄)
+        if rng.random() < 0.7:
+            frame_w, frame_h = mm_to_px(rng.uniform(17, 22)), mm_to_px(rng.uniform(12, 15))
+            frame_right = width - mm_to_px(rng.uniform(10, 16))
+            frame_top = body_top + mm_to_px(rng.uniform(8, 14))
+            frame = (frame_right - frame_w, frame_top, frame_right, frame_top + frame_h)
+            # CASE: 칸을 그렸을 때만 안에 글을 넣는다
+            if draw_envelope_box(draw, frame, ink, line_width, allowed_mask, reserved_boxes, word_boxes):
+                label_font = ImageFont.truetype(cjk_font, int(mm_to_px(2.8)))
+                for row, label in enumerate(("우편요금", "별납")):
+                    label_box = draw.textbbox((0, 0), label, font=label_font)
+                    position = ((frame[0] + frame[2] - label_box[2] - label_box[0]) / 2, frame[1] + frame_h * (0.18 + 0.42 * row) - label_box[1])
+                    draw_envelope_text(draw, label, position, label_font, ink, allowed_mask, reserved_boxes, word_boxes)
+        # 가운데 받는 곳 (받는 사람 + 주소 두 줄 + 이름)
+        label_font = ImageFont.truetype(cjk_font, int(mm_to_px(3.0)))
+        line_font = ImageFont.truetype(cjk_font, int(mm_to_px(rng.uniform(3.6, 4.8))))
+        x = width * rng.uniform(0.25, 0.4)
+        y = body_top + body_height * rng.uniform(0.4, 0.5)
+        box = draw_envelope_text(draw, "받는 사람", (x, y), label_font, ink, allowed_mask, reserved_boxes, word_boxes)
+        y = (box[3] if box else y + mm_to_px(4)) + mm_to_px(2.5)
+        for line in ENVELOPE_RECEIVER_LINES:
+            box = draw_envelope_text(draw, line, (x, y), line_font, ink, allowed_mask, reserved_boxes, word_boxes)
+            y = (box[3] if box else y + mm_to_px(5)) + mm_to_px(2.5)
+        # CASE: 받는 곳 아래 우편번호 다섯 칸 (붉은 테두리)
+        if rng.random() < 0.6:
+            cell_w, cell_h, gap = mm_to_px(5.5), mm_to_px(7.0), mm_to_px(1.0)
+            for index in range(5):
+                cell_left = x + index * (cell_w + gap)
+                draw_envelope_box(draw, (cell_left, y + mm_to_px(2), cell_left + cell_w, y + mm_to_px(2) + cell_h), (200, 55, 50), line_width, allowed_mask, reserved_boxes, word_boxes)
+    # CASE 2: 돈봉투
+    else:
+        color = rng.choice([(178, 28, 32), (28, 28, 28), (150, 112, 36)])
+        word = rng.choice(MONEY_ENVELOPE_WORDS)
+        char_size = int(mm_to_px(rng.uniform(10, min(17, width / PX_PER_MM * 0.22))))
+        font = ImageFont.truetype(cjk_font, char_size)
+        y = body_top + mm_to_px(rng.uniform(20, 32))
+        # 세로 쓰기: 한 글자씩 아래로 내려 가며 가운데에 쓴다
+        for character in word:
+            character_box = draw.textbbox((0, 0), character, font=font)
+            x = width / 2 - (character_box[0] + character_box[2]) / 2
+            draw_envelope_text(draw, character, (x, y), font, color, allowed_mask, reserved_boxes, word_boxes)
+            y += char_size * 1.12
+        # CASE: 위쪽 무늬 띠 (작은 마름모가 늘어선 띠)
+        if rng.random() < 0.5:
+            band_top = body_top + mm_to_px(rng.uniform(5, 9))
+            band_height = mm_to_px(rng.uniform(3, 4.5))
+            band = (mm_to_px(7), band_top, width - mm_to_px(7), band_top + band_height)
+            # CASE: 띠 자리가 비어 있을 때만
+            if box_inside_mask(band, allowed_mask) and not box_overlaps(band, reserved_boxes):
+                step = band_height * 1.3
+                middle = band_top + band_height / 2
+                center_x = band[0] + band_height / 2
+                while center_x + band_height / 2 <= band[2]:
+                    half = band_height / 2
+                    draw.polygon([(center_x, middle - half), (center_x + half, middle), (center_x, middle + half), (center_x - half, middle)], fill=color)
+                    center_x += step
+                word_boxes.append(box_corners(band))
+        # CASE: 왼쪽 아래 작은 세로 글씨 (보내는 사람)
+        if rng.random() < 0.6:
+            small_size = int(mm_to_px(rng.uniform(4.0, 5.0)))
+            small_font = ImageFont.truetype(cjk_font, small_size)
+            x = mm_to_px(rng.uniform(9, 14))
+            y = height - mm_to_px(rng.uniform(48, 60))
+            for character in rng.choice(MONEY_ENVELOPE_SENDERS):
+                draw_envelope_text(draw, character, (x, y), small_font, (40, 40, 40), allowed_mask, reserved_boxes, word_boxes)
+                y += small_size * 1.1
+
+
 def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
     """기울기 0인 종이 좌표계에서 종이 이미지(배경색, 글자, 넘버링)를 만든다."""
     width_mm, height_mm = options.paper_size_mm
     width = int(round(mm_to_px(width_mm)))
     height = int(round(mm_to_px(height_mm)))
+    body_top = 0
+    # CASE: 덮개가 펼쳐진 봉투 → 몸통 위로 덮개 높이만큼 종이 이미지를 늘린다 (종이 크기는 몸통 크기)
+    if options.envelope is not None and options.envelope_flap_open:
+        body_top = int(round(mm_to_px(rng.uniform(28, 42) if options.envelope == "document" else rng.uniform(30, 50))))
+        height += body_top
 
     paper_rgb = jitter_color(PAPER_COLORS[options.paper_color_name], rng, color_jitter_amount(options.paper_color_name))
     paper = np.empty((height, width, 3), dtype=np.uint8)
@@ -839,8 +1035,17 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
     # CASE: 빛바랜 종이
     if options.aged:
         paper = add_aging(paper, rng)
+    # CASE: 크라프트지 봉투 → 재생지의 어두운 티
+    if options.paper_color_name == "kraft":
+        paper = add_kraft_specks(paper, rng)
 
-    polygon = make_paper_polygon(width, height, options, rng)
+    # CASE 1: 덮개가 펼쳐진 봉투 → 몸통 + 덮개 모양, 덮개 그림 (접힌 선·풀칠 띠)
+    if body_top > 0:
+        polygon = make_envelope_polygon(width, body_top, height, options, rng)
+        paper = draw_envelope_flap(paper, body_top, options, rng)
+    # CASE 2: 보통 종이
+    else:
+        polygon = make_paper_polygon(width, height, options, rng)
     flap = None
     # CASE: 모서리가 앞으로 접힘 → 종이 모양에서 모서리 삼각형을 빼고, 접힌 뒷면 삼각형 자리를 기억한다
     if options.dog_ear and options.shape == "rect" and not options.wavy_edges:
@@ -984,7 +1189,12 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
     # CASE 2: 원본 자체가 내용이 종이 끝에서 잘린 문서 → 본문은 아래에서 종이 끝에서 잘린 글줄로 채운다
     elif options.content_bleed:
         pass
-    # CASE 3: 보통 본문 글
+    # CASE 3: 봉투 → 봉투에 인쇄된 글 (몸통에만, 펼쳐진 덮개에는 넣지 않는다)
+    elif options.envelope is not None:
+        body_mask = safe_mask.copy()
+        body_mask[:int(body_top + mm_to_px(2.0))] = 0
+        draw_envelope_content(draw, body_mask, reserved_boxes, word_boxes, width, body_top, height, options, rng)
+    # CASE 4: 보통 본문 글
     else:
         y = margin_top
         while y < height - margin_bottom - line_height:
@@ -1018,8 +1228,9 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
                 x += draw.textlength(word + " ", font=font)
             y += line_height
 
-    # 위쪽 가로줄 (문서 안에 인쇄된 선: 그림자와 헷갈리지 않아야 함)
-    if rng.random() < 0.4:
+    # 위쪽 가로줄 (문서 안에 인쇄된 선: 그림자와 헷갈리지 않아야 함). 봉투에는 넣지 않는다
+    # (봉투가 아니면 난수를 먼저 뽑아 기존 세트가 그대로 만들어지게 한다)
+    if options.envelope is None and rng.random() < 0.4:
         rule_y = mm_to_px(rng.uniform(8, 14))
         rule_line = (margin_left, rule_y, width - margin_right, rule_y)
         rule_width = max(2, int(mm_to_px(0.3)))
@@ -1882,6 +2093,47 @@ def random_hard_options(index: int, rng: random.Random) -> SampleOptions:
     return options
 
 
+# ── 봉투 세트 (--envelope) ─────────────────────────────────────
+# 봉투 몸통 크기 (mm): 서류봉투는 각대봉투·C4·C5·규격 소봉투(가로), 돈봉투는 세로로 긴 작은 봉투
+ENVELOPE_SIZES = {
+    "document": [(240.0, 330.0), (229.0, 324.0), (162.0, 229.0), (220.0, 105.0)],
+    "money": [(95.0, 178.0), (100.0, 190.0)],
+}
+
+
+def random_envelope_options(index: int, rng: random.Random) -> SampleOptions:
+    """서류봉투와 돈봉투를 번갈아 만들고, 세 번에 한 번은 뒷면 덮개가 펼쳐진 채 스캔된 것으로 한다 (--envelope 세트)."""
+    options = SampleOptions()
+    options.envelope = "document" if index % 2 == 0 else "money"
+    options.envelope_flap_open = (index // 2) % 3 == 2
+    options.paper_size_mm = rng.choice(ENVELOPE_SIZES[options.envelope])
+    # CASE 1: 서류봉투 → 대부분 황색 크라프트지, 가끔 흰 봉투
+    if options.envelope == "document":
+        options.paper_color_name = "kraft" if rng.random() < 0.75 else "white"
+    # CASE 2: 돈봉투 → 흰 봉투
+    else:
+        options.paper_color_name = "white"
+    for _ in range(50):
+        options.background_color_name = rng.choice(RANDOM_BACKGROUND_COLOR_NAMES)
+        distance = color_distance_lab(PAPER_COLORS[options.paper_color_name], BACKGROUND_COLORS[options.background_color_name])
+        # CASE: 종이와 여백 색이 충분히 다름 → 확정 (요구사항: 둘은 항상 다름)
+        if distance >= 8:
+            break
+    options.low_contrast = distance < 20
+    # 기울기: 대부분 작고, 일부는 크게
+    if rng.random() < 0.7:
+        options.angle_deg = rng.uniform(-5, 5)
+    # 30%: 5~20도
+    else:
+        options.angle_deg = rng.choice([-1, 1]) * rng.uniform(5, 20)
+    # CASE: 봉투는 두꺼워 그림자가 잘 생긴다 (덮개가 펼쳐졌으면 덮개 모양을 따라 그리지 못하므로 아래 변에만)
+    if rng.random() < 0.5:
+        options.shadow_side = rng.choice(["bottom"] if options.envelope_flap_open else ["bottom", "left", "right"])
+    options.stamp_faint = rng.random() < 0.2
+    options.jpeg_quality = rng.randint(85, 95)
+    return options
+
+
 def save_sample(image_rgb: np.ndarray, truth: dict, path: Path, jpeg_quality: int) -> None:
     """합성 이미지를 JPG(정답의 해상도, 기본 300dpi)로, 정답을 같은 이름의 JSON으로 저장한다."""
     dpi = truth.get("dpi", DPI)
@@ -1909,6 +2161,7 @@ def main() -> None:
     parser.add_argument("--start", type=int, default=0, help="시작 번호 (여러 번 나눠 만들 때)")
     parser.add_argument("--mino", action="store_true", help="모두 미농지 문서로 만든다")
     parser.add_argument("--hard", action="store_true", help="어려운 상황을 한 장에 2~4개씩 겹쳐 넣는다")
+    parser.add_argument("--envelope", action="store_true", help="서류봉투·돈봉투를 만든다 (--hard·--mino와 함께 쓰지 않음)")
     args = parser.parse_args()
 
     out_dir = Path(args.out)
@@ -1916,7 +2169,15 @@ def main() -> None:
     for index in range(args.start, args.start + args.count):
         sample_seed = args.seed * 100000 + index
         rng = random.Random(sample_seed)
-        options = random_hard_options(index, rng) if args.hard else random_options(index, rng)
+        # CASE 1: 봉투 세트
+        if args.envelope:
+            options = random_envelope_options(index, rng)
+        # CASE 2: 어려운 상황 세트
+        elif args.hard:
+            options = random_hard_options(index, rng)
+        # CASE 3: 보통 세트
+        else:
+            options = random_options(index, rng)
         # CASE: 미농지 세트를 만드는 경우
         if args.mino:
             options = make_mino(options, rng)

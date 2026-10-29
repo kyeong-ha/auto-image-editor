@@ -340,6 +340,9 @@ def feature_names(options: dict, truth: dict) -> str:
         # CASE: 해당 특징이 켜져 있음
         if options.get(key):
             names.append(key)
+    # CASE: 봉투 (서류봉투·돈봉투, 덮개가 펼쳐졌는지)
+    if options.get("envelope"):
+        names.append("envelope_" + options["envelope"] + ("+flap_open" if options.get("envelope_flap_open") else ""))
     # CASE: 300dpi가 아닌 스캔
     if options.get("scan_dpi", 300) != 300:
         names.append(f"dpi{options['scan_dpi']}")
