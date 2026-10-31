@@ -126,3 +126,28 @@ def test_torn_corner_does_not_tilt_document():
     turned = plan_crop_at_angle(mask, text, None, 0.8, PX_PER_MM, 1.0)
     assert turned.background_in_image_mm2 < 0.85 * base.background_in_image_mm2
     assert plan.angle_adjust_deg == 0.0
+
+
+def torn_bottom_left_mask() -> np.ndarray:
+    """왼쪽 아래 모서리가 크게 찢어진 직사각형 종이 (x 40~260, y 50~350, 찢어진 삼각형 변 길이 120px)."""
+    mask = np.zeros((400, 300), dtype=np.uint8)
+    mask[50:350, 40:260] = 255
+    cv2.fillPoly(mask, [np.array([[40, 230], [40, 350], [160, 350]], dtype=np.int32)], 0)
+    return mask
+
+
+def test_side_stopped_by_numbering_keeps_the_paper():
+    """여백을 줄이려 아랫변을 잘라 들어가다 넘버링 1mm에서 멈추면, 종이가 그 아래까지 있으므로 종이를 자르지 않는다."""
+    numbering = np.array([[200, 300], [240, 300], [240, 312], [200, 312]], dtype=np.float64)
+    plan = plan_crop_at_angle(torn_bottom_left_mask(), None, numbering, 0.0, PX_PER_MM, 1.0)
+    assert plan.rect[3] == 350
+    assert not plan.constrained["bottom"]
+
+
+def test_numbering_at_paper_edge_still_gets_its_margin():
+    """넘버링이 종이 끝에 붙어 있으면(종이 끝에서 잘라도 1mm가 안 되면) 종이 밖으로 넓혀 1mm를 남긴다."""
+    mask = np.zeros((400, 300), dtype=np.uint8)
+    mask[50:350, 40:260] = 255
+    numbering = np.array([[200, 335], [240, 335], [240, 348], [200, 348]], dtype=np.float64)
+    plan = plan_crop_at_angle(mask, None, numbering, 0.0, PX_PER_MM, 1.0)
+    assert plan.rect[3] >= 348 + 1.0 * PX_PER_MM - 1

@@ -166,24 +166,32 @@ def paper_cut_depth_mm(paper: np.ndarray, result, mapping: ScaleMapping, work_px
     return float(distance_to_crop[cut_paper].max() / work_px_per_mm)
 
 
-def oracle_crop_mask(plan, shape: tuple) -> np.ndarray:
-    """정답 자르기 영역을 원본 작업 좌표의 마스크로 만든다 (정답대로 잘라도 남는 여백이 어디인지 보려고)."""
+def oracle_crop_polygon(plan) -> np.ndarray:
+    """정답 자르기 영역의 네 꼭짓점 (원본 작업 좌표, 원본 밖으로 나갈 수 있음)."""
     x0, y0, x1, y1 = plan.rect
-    corners = transform_points(invert_affine(plan.frame.matrix), [[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
-    return polygon_to_mask(corners, shape)
+    return transform_points(invert_affine(plan.frame.matrix), [[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
 
 
-def result_margin_mm(paper_with_shadow: np.ndarray, result, mapping: ScaleMapping, work_px_per_mm: float) -> float:
+def result_margin_mm(
+    paper_with_shadow: np.ndarray,
+    result,
+    mapping: ScaleMapping,
+    work_px_per_mm: float,
+    unavoidable_polygon: np.ndarray | None = None,
+) -> float:
     """결과에 남은 여백(진짜 종이·그림자가 아닌 곳, 원본 밖을 채운 부분 포함)이 종이에서 가장 멀리 떨어진 거리(mm).
 
-    paper_with_shadow 대신 '종이 + 정답 자르기 영역'을 주면, 정답대로 잘라도 남는 여백(문서 모양 때문에 어쩔 수 없는 여백)을
-    뺀 '피할 수 있었던 여백'을 잰다.
+    unavoidable_polygon(정답 자르기 영역, 원본 작업 좌표)을 주면 그 안도 여백으로 세지 않아,
+    정답대로 잘라도 남는 여백(문서 모양 때문에 어쩔 수 없는 여백, 원본 밖을 채운 쐐기 포함)을 뺀 '피할 수 있었던 여백'을 잰다.
     """
     crop_points = transform_points(mapping.full_to_work, result.geometry["crop_polygon"])
     height, width = paper_with_shadow.shape
     # 자르기 영역이 원본 밖으로 나갈 수 있어 그만큼 넓힌 판에서 잰다
     pad = int(np.ceil(max(0.0, -crop_points.min(), crop_points[:, 0].max() - width, crop_points[:, 1].max() - height))) + 2
     allowed = cv2.copyMakeBorder(paper_with_shadow, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0)
+    # CASE: 정답 자르기 영역을 받음 → 넓힌 판 좌표로 옮겨 그 안(원본 밖 포함)도 여백이 아닌 곳으로 칠한다
+    if unavoidable_polygon is not None:
+        cv2.fillPoly(allowed, [np.round(np.asarray(unavoidable_polygon) + pad).astype(np.int32)], 255)
     crop = polygon_to_mask(crop_points + pad, allowed.shape)
     margin = (crop > 0) & (allowed == 0)
     # CASE: 남은 여백이 없음
@@ -279,8 +287,7 @@ def evaluate_one(image_path: str, failure_dir: str | None) -> dict:
     record["margin_mm"] = round(result_margin_mm(paper_with_shadow, result, mapping, work_px_per_mm), 2)
     oracle_margin = margin_depth_mm(paper_with_shadow, plan.frame, plan.rect, work_px_per_mm)
     record["oracle_margin_mm"] = round(oracle_margin, 2)
-    unavoidable = cv2.bitwise_or(paper_with_shadow, oracle_crop_mask(plan, work_shape))
-    record["avoidable_margin_mm"] = round(result_margin_mm(unavoidable, result, mapping, work_px_per_mm), 2)
+    record["avoidable_margin_mm"] = round(result_margin_mm(paper_with_shadow, result, mapping, work_px_per_mm, oracle_crop_polygon(plan)), 2)
     record["margin_ok"] = result.status != STATUS_DONE or record["avoidable_margin_mm"] < settings.margin_review_mm
     zone = stamp_zone_position(truth, settings)
     record["stamp_zone"] = zone

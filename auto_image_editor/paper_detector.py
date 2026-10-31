@@ -45,6 +45,9 @@ LIGHTING_STEP_DELTA = 3.0
 # 합성 세트 약 3,000장 중 보정이 켜진 273장: 덮개만 어두워짐 0.10 이하, 조명 0.39 이상
 # (약한 조명에 덮개 자체의 밝기 변화가 섞이면 0.4 안팎까지 내려간다) → 그 사이인 0.25
 LIGHTING_PAPER_FOLLOW_MIN = 0.25
+# 변 끝 너머로 이어진 외곽선이 이 기울기(tan 24° ≈ 0.45)보다 크게 벌어지면 다른 종이가 아니라 같은 종이가 좁아지는 모양으로 본다
+# (펼친 돈봉투의 뾰족한 덮개는 약 50°, 붙어 있는 다른 종이의 변은 기울기 차이 2~10°)
+TAPER_MIN_SLOPE = 0.45
 
 
 @dataclass
@@ -924,16 +927,38 @@ def detect_side_continuation(component: np.ndarray, sides: dict, px_per_mm: floa
             continue
         # 변 직선 가까이(30mm 이내)에 있는 외곽선만 이어짐으로 본다 (반대편 변 끝을 이어짐으로 오인하지 않도록)
         close = across <= 30.0 * px_per_mm
-        start_gap = (np.percentile(along[near], 1) - along[close].min()) / px_per_mm
-        end_gap = (along[close].max() - np.percentile(along[near], 99)) / px_per_mm
+        side_start = np.percentile(along[near], 1)
+        side_end = np.percentile(along[near], 99)
+        start_gap = (side_start - along[close].min()) / px_per_mm
+        end_gap = (along[close].max() - side_end) / px_per_mm
         start_neighbor, end_neighbor = neighbors[side]
-        for gap, neighbor in ((start_gap, start_neighbor), (end_gap, end_neighbor)):
+        beyond_start = close & (along < side_start)
+        beyond_end = close & (along > side_end)
+        for gap, neighbor, beyond, offsets in (
+            (start_gap, start_neighbor, beyond_start, side_start - along),
+            (end_gap, end_neighbor, beyond_end, along - side_end),
+        ):
             neighbor_line = sides.get(neighbor)
             neighbor_found = neighbor_line is not None and neighbor_line.valid
             # CASE: 이웃 변을 못 찾았는데 덩어리가 변 끝보다 한참 더 이어짐 → 다른 종이가 붙어 있음
-            if not neighbor_found and gap >= min_gap_mm:
+            # (단, 변 끝에서 비스듬히 크게 좁아지며 이어지면 같은 종이의 모양이다: 펼친 봉투 덮개처럼 뾰족한 부분)
+            if not neighbor_found and gap >= min_gap_mm and not tapers_from_side(offsets[beyond], across[beyond], px_per_mm):
                 return True, f"문서 변이 끝난 뒤에도 다른 종이가 이어짐 (약 {gap:.0f}mm)"
     return False, ""
+
+
+def tapers_from_side(offsets: np.ndarray, distances: np.ndarray, px_per_mm: float) -> bool:
+    """변 끝 너머로 이어진 외곽선이 변 끝에서 시작해 비스듬히 크게(24° 넘게) 벌어지는지 본다.
+
+    offsets: 변 끝에서 더 나아간 거리, distances: 변 직선에서 떨어진 거리 (픽셀).
+    펼친 봉투 덮개처럼 같은 종이가 좁아지는 모양은 변 끝(모서리)에서 시작해 크게 벌어진다.
+    붙어 있는 다른 종이의 변은 기울기 차이가 작아(2~10°) 거의 나란히 이어진다.
+    """
+    # CASE: 이어진 외곽선 점이 너무 적음 → 판단할 수 없어 좁아지는 모양으로 보지 않는다
+    if len(offsets) < 10 or np.ptp(offsets) < 3 * px_per_mm:
+        return False
+    slope, intercept = np.polyfit(offsets, distances, 1)
+    return bool(slope >= TAPER_MIN_SLOPE and abs(intercept) <= 3.0 * px_per_mm)
 
 
 def detect_outside_text(work_bgr: np.ndarray, quad: np.ndarray, sides: dict, px_per_mm: float) -> tuple:
