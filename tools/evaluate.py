@@ -40,6 +40,8 @@ from auto_image_editor.settings import STATUS_DONE, STATUS_REVIEW, Settings
 ANGLE_TOLERANCE_DEG = 1.0
 TIGHTNESS_TOLERANCE_MM = 1.5
 PAPER_CUT_LIMIT_MM = 3.0  # 내용이 잘리지 않는다면 종이는 이만큼까지만 잘라도 된다 (참고 지표)
+# 종이와 여백 색 차이가 이보다 작고 그림자·경계선도 없으면 사람 눈으로도 문서 외곽을 알 수 없다 (검수필요가 정답)
+INVISIBLE_OUTLINE_DELTA_E = 2.0
 
 _reader = None
 
@@ -74,6 +76,16 @@ def truth_shadow_polygons(truth: dict) -> list:
         polygons.append(truth["shadow"]["polygon"])
     polygons.extend(polygon for polygon in truth.get("extra_shadows", []) if len(polygon))
     return polygons
+
+
+def outline_invisible(truth: dict) -> bool:
+    """종이와 여백 색이 거의 같고(ΔE 2 미만) 그림자·경계선도 없어 문서 외곽을 알 수 없는 이미지인지 (흰 덮개 위 흰 종이 등)."""
+    options = truth["options"]
+    return (
+        truth["paper_background_delta_e"] < INVISIBLE_OUTLINE_DELTA_E
+        and not options.get("shadow_side")
+        and not options.get("outline_shadow")
+    )
 
 
 def stamp_zone_position(truth: dict, settings: Settings) -> str:
@@ -292,8 +304,14 @@ def evaluate_one(image_path: str, failure_dir: str | None) -> dict:
     zone = stamp_zone_position(truth, settings)
     record["stamp_zone"] = zone
 
-    # 결과 분류: 넘버링이 거의 안 보이는 경우는 검수 폴더로 가도 정답으로 본다
-    if truth["numbering"]["hard"]:
+    invisible = outline_invisible(truth)
+    # 결과 분류
+    # CASE: 문서 외곽을 알 수 없음 (색이 거의 같고 그림자·경계선 없음) → 검수필요가 정답
+    if invisible:
+        record["status_ok"] = result.status == STATUS_REVIEW
+        numbering_requirement = True
+    # CASE: 넘버링이 거의 안 보임 → 검수 폴더로 가도 정답으로 본다
+    elif truth["numbering"]["hard"]:
         record["status_ok"] = (result.status == STATUS_DONE and numbering_correct) or result.status == STATUS_REVIEW
         numbering_requirement = True
     # CASE: 넘버링이 우측 하단이 아님 → 우측 하단만 찾으므로 "넘버링 미인식"으로 검수 폴더에 가야 정답
@@ -316,6 +334,9 @@ def evaluate_one(image_path: str, failure_dir: str | None) -> dict:
         record["angle_ok"], record["words_ok"], record["numbering_margin_ok"],
         record["tight_ok"], record["status_ok"], record["margin_ok"], numbering_requirement,
     ])
+    # CASE: 외곽을 알 수 없는 문서를 검수필요로 보냄 → 사람이 직접 자르므로 자르기 결과는 채점하지 않는다
+    if invisible and result.status == STATUS_REVIEW:
+        record["pass"] = True
     save_failure(record, result, loaded, failure_dir)
     return record
 
