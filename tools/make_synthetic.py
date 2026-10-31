@@ -62,6 +62,8 @@ PAPER_COLORS = {
     "mino_faded": (233, 222, 192),
     # 서류봉투 (황색 크라프트지, --envelope 세트에서만 쓴다)
     "kraft": (199, 161, 111),
+    # 흰 덮개와 거의 같은 흰 종이 (--white-shadow 세트에서만 쓴다. 색을 조금만 흔들어 덮개와 ΔE 0~2 차이)
+    "white_plain": (244, 243, 238),
 }
 
 # 여백(스캐너 덮개) 색 후보 (RGB)
@@ -75,6 +77,8 @@ BACKGROUND_COLORS = {
     # 미농지와 비슷한 여백 색 (미농지를 통해 비친 뒤의 색 차이 ΔE: 약 6 / 약 4.5)
     "mino_similar": (220, 217, 205),
     "mino_very_similar": (226, 223, 212),
+    # 흰 종이와 거의 같은 흰 덮개 (--white-shadow 세트에서만 쓴다)
+    "white_same": (244, 243, 238),
 }
 
 # 봉투에 인쇄되는 글 (--envelope 세트, 가상의 이름·주소)
@@ -91,7 +95,9 @@ RANDOM_BACKGROUND_COLOR_NAMES = ["white", "light_gray", "mid_gray", "dark_gray",
 MINO_BACKGROUND_COLOR_NAMES = ["mino_similar", "mino_very_similar", "white", "light_gray"]
 
 # 색을 무작위로 조금 바꿀 때의 폭: 미농지 관련 색은 색 차이가 정해 둔 만큼 유지되도록 작게 바꾼다
+# (흰 종이·흰 덮개 세트의 색도 같은 폭으로 작게 바꿔 둘의 차이를 ΔE 0~2로 둔다)
 MINO_COLOR_JITTER = 2
+SMALL_JITTER_COLOR_NAMES = ("white_plain", "white_same")
 DEFAULT_COLOR_JITTER = 6
 
 # 포스트잇 색 후보 (RGB)
@@ -119,8 +125,8 @@ def jitter_color(rgb, rng: random.Random, amount: int) -> tuple:
 
 def color_jitter_amount(color_name: str) -> int:
     """색 이름에 맞는 무작위 변화 폭을 돌려준다."""
-    # CASE 1: 미농지 또는 미농지와 비슷한 여백 색 → 정해 둔 색 차이가 유지되도록 조금만 바꾼다
-    if color_name.startswith("mino"):
+    # CASE 1: 미농지 또는 미농지와 비슷한 여백 색, 흰 종이·흰 덮개 세트의 색 → 정해 둔 색 차이가 유지되도록 조금만 바꾼다
+    if color_name.startswith("mino") or color_name in SMALL_JITTER_COLOR_NAMES:
         return MINO_COLOR_JITTER
     # CASE 2: 그 밖의 색
     return DEFAULT_COLOR_JITTER
@@ -188,6 +194,7 @@ class SampleOptions:
     # 봉투 (--envelope 세트용). 기본값이면 아무것도 하지 않고 난수도 쓰지 않는다
     envelope: str | None = None  # document(서류봉투: 보내는 곳·받는 곳 인쇄) / money(돈봉투: 가운데 큰 세로 글씨)
     envelope_flap_open: bool = False  # 뒷면 덮개가 펼쳐진 채 스캔됨 (몸통 위로 튀어나오고, 끝이 비스듬하거나 뾰족함)
+    cover_gradient: float = 1.0  # 덮개 밝기 기울기 세기 (1이 기본. 작을수록 덮개가 고르다)
 
 
 @dataclass
@@ -1373,8 +1380,8 @@ def make_background(width: int, height: int, options: SampleOptions, rng: random
         jitter_color(BACKGROUND_COLORS[options.background_color_name], rng, color_jitter_amount(options.background_color_name)),
         dtype=np.float32,
     )
-    gradient_x = np.linspace(-1, 1, width, dtype=np.float32)[None, :] * rng.uniform(-6, 6)
-    gradient_y = np.linspace(-1, 1, height, dtype=np.float32)[:, None] * rng.uniform(-6, 6)
+    gradient_x = np.linspace(-1, 1, width, dtype=np.float32)[None, :] * rng.uniform(-6, 6) * options.cover_gradient
+    gradient_y = np.linspace(-1, 1, height, dtype=np.float32)[:, None] * rng.uniform(-6, 6) * options.cover_gradient
     background = base[None, None, :] + (gradient_x + gradient_y)[..., None]
     return np.clip(background, 0, 255).astype(np.uint8), tuple(int(value) for value in base)
 
@@ -2134,6 +2141,37 @@ def random_envelope_options(index: int, rng: random.Random) -> SampleOptions:
     return options
 
 
+# ── 흰 종이 + 흰 덮개 세트 (--white-shadow) ───────────────────────────
+def random_white_shadow_options(index: int, rng: random.Random) -> SampleOptions:
+    """흰 덮개와 거의 같은 흰 종이(ΔE 0~2)에 한 변 그림자(경계선)가 있는 스캔을 만든다 (--white-shadow 세트).
+
+    덮개 밝기 기울기를 약하게 해 그림자가 없는 세 변은 눈으로 거의 보이지 않게 한다.
+    대부분 A4이고 가끔 다른 크기, 일곱 장에 한 장은 그림자가 없다 (검수필요로 가야 함).
+    """
+    options = SampleOptions(paper_color_name="white_plain", background_color_name="white_same", low_contrast=True)
+    options.cover_gradient = 0.25
+    size_choice = rng.random()
+    # CASE 1: A4 (세로)
+    if size_choice < 0.7:
+        options.paper_size_mm = (210.0, 297.0)
+    # CASE 2: 다른 크기 (B5, 레터, 그 밖의 크기)
+    else:
+        options.paper_size_mm = rng.choice([(182.0, 257.0), (216.0, 279.0), (rng.uniform(150, 215), rng.uniform(200, 300))])
+    # 기울기: 대부분 작고, 일부는 크게
+    if rng.random() < 0.75:
+        options.angle_deg = rng.uniform(-5, 5)
+    # 25%: 5~20도
+    else:
+        options.angle_deg = rng.choice([-1, 1]) * rng.uniform(5, 20)
+    # CASE: 일곱 장에 여섯 장은 한 변에 그림자 (변을 번갈아)
+    if index % 7 != 6:
+        options.shadow_side = ("top", "bottom", "left", "right")[index % 4]
+    options.edge_text = rng.random() < 0.3
+    options.stamp_faint = rng.random() < 0.15
+    options.jpeg_quality = rng.randint(85, 95)
+    return options
+
+
 def save_sample(image_rgb: np.ndarray, truth: dict, path: Path, jpeg_quality: int) -> None:
     """합성 이미지를 JPG(정답의 해상도, 기본 300dpi)로, 정답을 같은 이름의 JSON으로 저장한다."""
     dpi = truth.get("dpi", DPI)
@@ -2162,6 +2200,7 @@ def main() -> None:
     parser.add_argument("--mino", action="store_true", help="모두 미농지 문서로 만든다")
     parser.add_argument("--hard", action="store_true", help="어려운 상황을 한 장에 2~4개씩 겹쳐 넣는다")
     parser.add_argument("--envelope", action="store_true", help="서류봉투·돈봉투를 만든다 (--hard·--mino와 함께 쓰지 않음)")
+    parser.add_argument("--white-shadow", action="store_true", help="흰 덮개 위 흰 종이 + 한 변 그림자 (다른 세트 옵션과 함께 쓰지 않음)")
     args = parser.parse_args()
 
     out_dir = Path(args.out)
@@ -2172,6 +2211,9 @@ def main() -> None:
         # CASE 1: 봉투 세트
         if args.envelope:
             options = random_envelope_options(index, rng)
+        # CASE 1-1: 흰 종이 + 흰 덮개 세트
+        elif args.white_shadow:
+            options = random_white_shadow_options(index, rng)
         # CASE 2: 어려운 상황 세트
         elif args.hard:
             options = random_hard_options(index, rng)

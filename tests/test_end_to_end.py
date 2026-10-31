@@ -85,6 +85,54 @@ def test_overlapping_documents_go_to_review(tmp_path, reader):
     assert result.status == STATUS_REVIEW, (seed, result.reasons)
 
 
+def white_on_white_sample(shadow_side: str | None, seed: int) -> tuple:
+    """흰 덮개와 거의 같은 흰 종이(ΔE 0.8~2.0) 합성 스캔을 만든다 (시드를 넘겨 가며 고른다).
+
+    글꼴(운영체제)에 따라 난수 흐름이 달라져 덮개 색이 바뀌므로, 원하는 색 차이가 나오는 시드를 고른다.
+    돌려주는 값: (이미지, 정답, 고른 시드)
+    """
+    while True:
+        options = SampleOptions(
+            angle_deg=2.5, paper_color_name="white_plain", background_color_name="white_same",
+            cover_gradient=0.25, shadow_side=shadow_side, low_contrast=True,
+        )
+        image, truth = generate_sample(options, seed=seed)
+        # CASE: 원하는 색 차이 → 이 이미지로 검사
+        if 0.8 <= truth["paper_background_delta_e"] <= 2.0:
+            return image, truth, seed
+        seed += 1
+
+
+def test_white_paper_on_white_cover_found_by_one_side_shadow(tmp_path, reader):
+    """흰 덮개 위 흰 종이(그림자 없는 세 변은 눈으로 안 보임)도 한 변 그림자(경계선)를 기준으로 찾아 완료로 처리한다."""
+    image, truth, seed = white_on_white_sample("left", 4100)
+    path = tmp_path / "흰종이_흰덮개.jpg"
+    save_sample(image, truth, path, 92)
+    result = process_loaded(read_image(path, 300), Settings(), reader, path)
+    assert result.status == STATUS_DONE, (seed, result.reasons, result.notes)
+    assert any("그림자(경계선)를 기준으로" in note for note in result.notes), result.notes
+    assert abs(result.paper_angle_deg - truth["paper_angle_deg"]) <= 1.0
+    assert result.numbering == truth["numbering"]["text"]
+    width, height = result.geometry["output_size"]
+    matrix = result.geometry["output_matrix"]
+    for box in truth["words"]:
+        corners = transform_points(matrix, box)
+        assert corners[:, 0].min() >= -1 and corners[:, 1].min() >= -1
+        assert corners[:, 0].max() <= width + 1 and corners[:, 1].max() <= height + 1
+    # 결과 크기가 실제 종이 크기(210 × 297mm)와 1.5mm 안으로 같다 (덮개를 넓게 남기지 않음)
+    px_per_mm = 300 / 25.4
+    assert abs(width / px_per_mm - 210) <= 1.5 and abs(height / px_per_mm - 297) <= 1.5, (width / px_per_mm, height / px_per_mm)
+
+
+def test_white_paper_on_white_cover_without_shadow_goes_to_review(tmp_path, reader):
+    """그림자도 없고 색도 거의 같으면 문서 외곽을 알 수 없어 검수 대상이다."""
+    image, truth, seed = white_on_white_sample(None, 4200)
+    path = tmp_path / "흰종이_흰덮개_그림자없음.jpg"
+    save_sample(image, truth, path, 92)
+    result = process_loaded(read_image(path, 300), Settings(), reader, path)
+    assert result.status == STATUS_REVIEW, (seed, result.reasons)
+
+
 def test_numbering_outside_bottom_right_is_not_found(tmp_path, reader):
     """넘버링은 우측 하단에서만 찾으므로, 좌측 상단에 찍힌 넘버링은 '넘버링 미인식'으로 검수 대상이다."""
     options = SampleOptions(angle_deg=1.5, stamp_position="top_left", paper_color_name="white", background_color_name="mid_gray")

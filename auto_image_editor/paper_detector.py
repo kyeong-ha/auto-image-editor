@@ -17,6 +17,7 @@ import cv2
 import numpy as np
 
 from .geometry import Line, fit_line_ransac, rotation_matrix, side_angle_deg, wrap_angle_90
+from .shadow_anchor import ShadowAnchor, find_paper_by_shadow
 
 SIDES = ("top", "bottom", "left", "right")
 
@@ -107,6 +108,10 @@ class PaperDetection:
     transition_band_masks: dict = field(default_factory=dict)
     # 고르지 않은 조명을 평평하게 고친 양 (작업 이미지 크기 Lab, 픽셀 Lab에서 빼서 쓴다). 조명이 고르면 None
     lab_correction: np.ndarray | None = None
+    # 종이·여백 색이 거의 같아 한 변 그림자(경계선)를 기준으로 네 변을 찾았는지
+    shadow_anchored: bool = False
+    # 그림자 기준으로 찾아 봤지만 찾지 못했을 때 그 이유 (확인용 이미지·참고에 적는다)
+    shadow_anchor_note: str = ""
 
     def corrected_lab(self, work_bgr: np.ndarray) -> np.ndarray:
         """작업 이미지(BGR)를 Lab으로 바꾸고, 고르지 않은 조명을 문서 찾기 때와 같게 평평하게 고친다."""
@@ -1222,8 +1227,68 @@ def hide_scanner_strips(work_bgr: np.ndarray, px_per_mm: float) -> np.ndarray:
     return cleaned
 
 
-def detect_paper(work_bgr: np.ndarray, px_per_mm: float, shadow_min_width_mm: float) -> PaperDetection:
-    """작업 이미지에서 종이를 찾는다."""
+def detection_from_shadow_anchor(
+    anchor: ShadowAnchor,
+    work_lab: np.ndarray,
+    background: BackgroundModel,
+    correction: np.ndarray | None,
+    px_per_mm: float,
+) -> PaperDetection | None:
+    """그림자를 기준으로 찾은 네 변으로 문서 찾기 결과를 만든다. 네 변으로 모양을 만들 수 없으면 None."""
+    quad = build_quad(anchor.lines)
+    # CASE: 네 변으로 종이 모양을 만들 수 없음
+    if quad is None:
+        return None
+    shape = work_lab.shape[:2]
+    paper_mask = polygon_to_mask(quad, shape)
+    erode_size = max(3, int(round(5 * px_per_mm)) | 1)
+    inner = cv2.erode(paper_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_size, erode_size)))
+    paper_lab = np.median(work_lab[(inner if inner.any() else paper_mask) > 0], axis=0)
+    corner_of = {"top": (0, 1), "right": (1, 2), "bottom": (2, 3), "left": (3, 0)}
+    sides = {}
+    for side, line in anchor.lines.items():
+        first, second = corner_of[side]
+        length_mm = float(np.linalg.norm(quad[first] - quad[second])) / px_per_mm
+        is_shadow = side == anchor.shadow_side
+        sides[side] = SideLine(
+            side=side,
+            line=line,
+            angle_deg=side_angle_deg(line.direction, side),
+            inlier_ratio=1.0,
+            span_mm=length_mm,
+            length_mm=length_mm,
+            valid=True,
+            refined=True,
+            has_shadow=is_shadow,
+            shadow_width_mm=anchor.shadow_width_mm if is_shadow else 0.0,
+            transition_width_mm=anchor.shadow_width_mm if is_shadow else 0.0,
+        )
+    # 그림자 띠 (종이 바깥 부분): 그림자 아래 글자를 찾고, 남긴 그림자를 여백으로 세지 않는 데 쓴다
+    band_size = max(3, int(round(1.0 * px_per_mm)) | 1)
+    shadow_band = cv2.dilate(anchor.shadow_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (band_size, band_size)))
+    shadow_band = cv2.bitwise_and(shadow_band, cv2.bitwise_not(paper_mask))
+    return PaperDetection(
+        paper_mask=paper_mask,
+        component_mask=cv2.bitwise_or(paper_mask, shadow_band),
+        sides=sides,
+        quad=quad,
+        coarse_angle_deg=anchor.angle_deg,
+        paper_lab=paper_lab,
+        background=background,
+        edge_band_masks={anchor.shadow_side: shadow_band},
+        transition_band_masks={anchor.shadow_side: shadow_band},
+        shape_reliable=True,
+        lab_correction=correction,
+        shadow_anchored=True,
+    )
+
+
+def detect_paper(work_bgr: np.ndarray, px_per_mm: float, shadow_min_width_mm: float, shadow_anchor_below_score: float = 0.0) -> PaperDetection:
+    """작업 이미지에서 종이를 찾는다.
+
+    shadow_anchor_below_score: 종이·여백 색 차이 점수가 이보다 작으면(색으로는 종이를 가려내기 어려움) 한 변 그림자(경계선)를
+    기준으로도 찾아 보고, 네 변을 확실히 찾았으면 그 결과를 쓴다 (흰 덮개 위 흰 종이). 0이면 하지 않는다.
+    """
     rng = np.random.default_rng(12345)
     # 이미지 끝의 스캐너 띠는 덮개 색으로 덮고 찾는다
     work_bgr = hide_scanner_strips(work_bgr, px_per_mm)
@@ -1333,7 +1398,7 @@ def detect_paper(work_bgr: np.ndarray, px_per_mm: float, shadow_min_width_mm: fl
     # CASE: 그래도 없으면 문서 밖에 글자가 보이는지 확인 (여백과 색이 비슷한 종이)
     if not overlap:
         overlap, overlap_detail = detect_outside_text(work_bgr, quad, sides, px_per_mm)
-    return PaperDetection(
+    detection = PaperDetection(
         paper_mask=paper_mask,
         component_mask=component,
         sides=sides,
@@ -1349,3 +1414,13 @@ def detect_paper(work_bgr: np.ndarray, px_per_mm: float, shadow_min_width_mm: fl
         shape_reliable=shape_reliable,
         lab_correction=correction,
     )
+    # CASE: 종이·여백 색이 거의 같음 → 한 변 그림자(경계선)를 기준으로 찾아 보고, 확실히 찾았으면 그 결과를 쓴다
+    if background.paper_score < shadow_anchor_below_score:
+        notes = {}
+        anchor = find_paper_by_shadow(work_lab, px_per_mm, notes)
+        anchored = None if anchor is None else detection_from_shadow_anchor(anchor, work_lab, background, correction, px_per_mm)
+        # CASE: 그림자 기준으로 네 변을 찾음 → 그 결과를 쓴다
+        if anchored is not None:
+            return anchored
+        detection.shadow_anchor_note = notes.get("reason", "네 변으로 종이 모양을 만들 수 없음")
+    return detection

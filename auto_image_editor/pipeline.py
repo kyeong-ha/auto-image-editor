@@ -359,7 +359,8 @@ def decide_status(
     if deviating and not detection.overlap_suspected:
         reasons.append(f"문서 변 각도가 서로 크게 다름 ({', '.join(deviating)} 변) - 겹친 문서 또는 심한 사다리꼴 의심")
     # CASE: 종이와 여백 색이 거의 같음 (미농지 등) → 문서 외곽을 믿기 어려움
-    if detection.background.low_contrast and detection.background.paper_score < settings.low_contrast_review_score:
+    # (그림자 경계선을 기준으로 네 변을 확실히 찾았으면 외곽을 믿을 수 있어 사유로 보지 않는다)
+    if detection.background.low_contrast and detection.background.paper_score < settings.low_contrast_review_score and not detection.shadow_anchored:
         reasons.append(f"종이와 여백 색이 거의 같아 문서 외곽이 불확실함 (색 차이 점수 {detection.background.paper_score:.1f})")
     # CASE: 네 변으로 만든 문서 모양이 비정상
     if not detection.shape_reliable:
@@ -397,7 +398,8 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     work_px_per_mm = full_px_per_mm / mapping.factor
 
     # 1~3. 문서 찾기
-    detection = detect_paper(work_bgr, work_px_per_mm, settings.shadow_min_width_mm)
+    # 종이·여백 색 차이가 검수 기준보다 작으면(흰 덮개 위 흰 종이 등) 한 변 그림자(경계선)를 기준으로도 찾아 본다
+    detection = detect_paper(work_bgr, work_px_per_mm, settings.shadow_min_width_mm, settings.low_contrast_review_score)
 
     # 4. 기울기 기준 정하기
     decision = angle_selector.choose_angle_from_sides(detection.sides, settings)
@@ -529,6 +531,12 @@ def add_notes(result: ProcessResult, detection: PaperDetection, plan: CropPlan) 
     # CASE: 그림자를 찾은 경우
     if shadow_sides:
         result.notes.append(f"경계선(그림자) 발견: {', '.join(shadow_sides)} 변")
+    # CASE: 종이·여백 색이 거의 같아 그림자 경계선을 기준으로 네 변을 찾은 경우
+    if detection.shadow_anchored:
+        result.notes.append("종이와 여백 색이 거의 같아 그림자(경계선)를 기준으로 문서 외곽을 찾음")
+    # CASE: 그림자 경계선 기준으로 찾아 봤지만 찾지 못한 경우 → 그 이유를 남긴다
+    elif detection.shadow_anchor_note:
+        result.notes.append(f"그림자 기준 외곽 찾기 실패: {detection.shadow_anchor_note}")
     kept_sides = [angle_selector.SIDE_NAMES_KO[side] for side, held in plan.constrained.items() if held]
     # CASE: 글자·넘버링 때문에 여백이 남은 경우
     if kept_sides and plan.background_mm2 > 1.0:

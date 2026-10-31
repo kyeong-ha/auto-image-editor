@@ -85,6 +85,7 @@ python -m pytest -q tests             # 자동 테스트 (합성 이미지를 �
 python -m tools.make_synthetic --out 합성폴더 --count 100 --seed 2          # --mino: 미농지만
 python -m tools.make_synthetic --out 어려운폴더 --count 400 --seed 71 --hard # 어려운 상황 2~4개씩 겹친 세트 (--mino와 함께 쓸 수 있음)
 python -m tools.make_synthetic --out 봉투폴더 --count 60 --seed 502 --envelope # 서류봉투·돈봉투 (세 번에 한 번은 덮개가 펼쳐짐)
+python -m tools.make_synthetic --out 흰종이폴더 --count 140 --seed 801 --white-shadow # 흰 덮개 위 흰 종이 + 한 변 그림자
 python -m tools.evaluate --data 합성폴더 --report 보고서.md --failures 실패폴더
 python -m tools.make_pretest_set --out 사전테스트                           # 상황별 35장 + 정답표
 

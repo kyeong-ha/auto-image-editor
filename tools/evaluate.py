@@ -352,6 +352,9 @@ def feature_names(options: dict, truth: dict) -> str:
         # CASE: 해당 특징이 켜져 있음
         if options.get(key):
             names.append(key)
+    # CASE: 흰 덮개 위 흰 종이 (색 차이 ΔE 0~2)
+    if options.get("background_color_name") == "white_same":
+        names.append("white_on_white")
     # CASE: 봉투 (서류봉투·돈봉투, 덮개가 펼쳐졌는지)
     if options.get("envelope"):
         names.append("envelope_" + options["envelope"] + ("+flap_open" if options.get("envelope_flap_open") else ""))

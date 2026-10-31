@@ -61,6 +61,7 @@
 | `auto_image_editor/batch_runner.py` | 370 | 폴더 전체 처리, 여러 장 동시 처리, 저장, 결과표(CSV), 중복·빠진 번호 |
 | `auto_image_editor/pipeline.py` | 460 | **한 장 처리의 전체 흐름** (각 단계 함수를 차례로 부름) + 결과 분류 |
 | `auto_image_editor/paper_detector.py` | 950 | 여백 색 → 문서 영역 → 네 변 → 그림자 → 겹친 문서 의심 |
+| `auto_image_editor/shadow_anchor.py` | 260 | 종이·여백 색이 거의 같을 때(흰 덮개 위 흰 종이) 한 변 그림자를 기준으로 네 변 찾기 |
 | `auto_image_editor/angle_selector.py` | 100 | 기울기 기준 우선순위 (그림자 → 평행한 두 변 → …) |
 | `auto_image_editor/numbering_reader.py` | 410 | 넘버링 찾기·읽기 (OCR), 본문 숫자와 구별하는 규칙 |
 | `auto_image_editor/content_detector.py` | 200 | 글자(잉크) 영역 찾기, 작고 외딴 점 지우기 |
@@ -98,6 +99,7 @@ flowchart LR
     pipeline --> crop[crop_planner.py]
     pipeline --> io
     paper --> geometry[geometry.py]
+    paper --> anchor[shadow_anchor.py]
     crop --> geometry
     content --> crop
     pipeline --> settings[settings.py]
@@ -181,6 +183,15 @@ flowchart LR
   끊긴 곳 바깥에 '확실한 종이'(그 자리 종이 색과 아주 가까운 색)가 1mm 넘게 이어지면, 그 끊김은 종이 안의 선·글자 줄로 보고 무시합니다.
 - **종이 위에 넓고 옅은 그림자**: 종이 끝에서 4~8mm 안쪽의 실제 종이 색을 기준으로 더 엄격하게 한 번 더 찾고,
   0.6mm 이상 안쪽으로 바뀔 때만 그 결과를 씁니다.
+
+### 4-3-1. 흰 덮개 위 흰 종이 — `shadow_anchor.find_paper_by_shadow`
+**생각:** 종이와 덮개 색이 거의 같으면 색으로 종이 덩어리를 찾을 수 없다. 대신 한 변의 그림자(경계선)에서 시작한다.
+- 색 차이 점수가 2.5(검수 기준)보다 작을 때만 `detect_paper`가 이 방법을 시도하고, 네 변을 확실히 찾았을 때만 그 결과를 씁니다.
+- 그림자 = 길고(60mm 이상) 가는(8mm 이하) 어두운 덩어리. 그 종이 쪽 경계에 직선을 맞추면 기울기와 종이 한 변이 나옵니다.
+- 나머지 변은 그림자 방향을 따라 줄(또는 열)마다 **중간 색**을 구해, 색이 바뀌는 곳을 찾습니다(`strongest_step`).
+  한 줄에 수백 픽셀을 모아 보므로 눈으로는 안 보이는 아주 작은 색 차이(ΔE 0.5~1)도 드러납니다.
+- 변으로 인정하는 조건: 색 변화 ΔE 0.5 이상, 둘레의 다른 변화보다 2배 이상 뚜렷함, 이웃한 변은 그림자 끝에서 4mm 안,
+  찾은 종이 바깥이나 그림자 반대쪽에 글자가 거의 없음. 하나라도 아니면 찾지 못한 것으로 보고 이유를 참고에 남깁니다.
 
 ### 4-4. 겹친 문서 의심 — `detect_overlap` 외 4가지
 두 장이 겹쳐 스캔되면 지금은 나누지 않고 검수필요로 보냅니다(나중에 나누기 기능을 붙일 자리).
