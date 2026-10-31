@@ -1,7 +1,8 @@
-"""사전 테스트용 합성 이미지 만들기 (상황별 1장씩, 35장).
+"""사전 테스트용 합성 이미지 만들기 (상황별 1장씩, 63장).
 
 실제 파일로 돌려 보기 전에 다른 Windows PC에서 프로그램을 시험해 볼 수 있도록
-서로 다른 상황을 한 장씩 만든다. 미농지(얇고 반투명한 종이) 상황을 중심으로 넣었다.
+서로 다른 상황을 한 장씩 만든다. 미농지(얇고 반투명한 종이) 상황을 중심으로 넣었고,
+2026-10-31에 어려운 상황(해상도·조명·먼지·접힌 모서리 등), 봉투, 흰 종이 + 흰 덮개 상황을 더했다.
 
 만들어지는 것:
     출력폴더/01_mino_similar_margin.jpg ...   ← 이 폴더를 프로그램에서 고르면 된다
@@ -41,6 +42,9 @@ class PretestCase:
     seed: int
     expected_status: str = STATUS_DONE
     expected_reason: str = ""
+    # 종이·여백 색 차이(ΔE)를 이 범위로 맞춰야 하는 상황 (None이면 시드를 그대로 쓴다).
+    # 흰 종이 + 흰 덮개는 글꼴(운영체제)에 따라 난수 흐름이 달라져 덮개 색이 바뀌므로, 범위에 들 때까지 시드를 넘긴다
+    delta_e_range: tuple | None = None
 
 
 def mino(**changes) -> SampleOptions:
@@ -66,6 +70,24 @@ def plain(**changes) -> SampleOptions:
     return options
 
 
+def white_on_white(**changes) -> SampleOptions:
+    """흰 덮개와 거의 같은 흰 종이(그림자 없는 변은 눈으로 거의 안 보임) 설정에 바꿀 값을 덮어쓴 설정을 만든다."""
+    options = SampleOptions(
+        paper_color_name="white_plain",
+        background_color_name="white_same",
+        cover_gradient=0.25,
+        low_contrast=True,
+        jpeg_quality=90,
+    )
+    for key, value in changes.items():
+        setattr(options, key, value)
+    return options
+
+
+# 흰 종이 + 흰 덮개 상황의 색 차이 범위 (실제 스캔에서 추정한 ΔE 1.1 전후)
+WHITE_ON_WHITE_DELTA_E = (0.8, 2.0)
+
+
 PRETEST_CASES = [
     # ── 미농지 ──────────────────────────────────────────────
     PretestCase(
@@ -80,9 +102,8 @@ PRETEST_CASES = [
     ),
     PretestCase(
         "03_mino_torn_corner", "미농지 모서리가 살짝 찢어짐 (보풀 있음)",
-        "찢어진 모서리 때문에 기울기나 자르기가 틀어지지 않았는지. 글자 때문에 찢어진 자리가 여백으로 남아 검수필요",
+        "찢어진 모서리 때문에 기울기나 자르기가 틀어지지 않았는지. 찢어진 자리는 여백으로 남기고 완료 (문서 모양 때문에 남는 여백)",
         mino(shape="torn_small", angle_deg=2.5), 1003,
-        STATUS_REVIEW, "결과에 여백이 1.5mm 이상 남음",
     ),
     PretestCase(
         "04_mino_edge_nick", "미농지 변 가운데가 살짝 찢겨 파임 (보풀 있음)",
@@ -132,9 +153,8 @@ PRETEST_CASES = [
     ),
     PretestCase(
         "13_beige_torn_corner", "베이지 종이 모서리가 크게 찢어짐 (B5)",
-        "찢어진 모서리 때문에 기울기가 틀어지지 않았는지. 글자 때문에 찢어진 자리가 여백으로 남아 검수필요",
+        "찢어진 모서리 때문에 기울기가 틀어지지 않았는지. 찢어진 자리는 여백으로 남기고 완료 (문서 모양 때문에 남는 여백)",
         plain(paper_size_mm=B5, paper_color_name="beige", background_color_name="dark_gray", shape="torn", angle_deg=-6.0), 1013,
-        STATUS_REVIEW, "결과에 여백이 1.5mm 이상 남음",
     ),
     PretestCase(
         "14_gray_shadow_on_paper", "회색 종이, 그림자가 종이 안쪽까지 걸치고 그 아래 글자 있음",
@@ -255,6 +275,159 @@ PRETEST_CASES = [
         "미농지 위 옅은 연필 글씨가 종이 끝에서 잘리지 않았는지",
         mino(ink="pencil", edge_text=True, angle_deg=-1.5), 1035,
     ),
+    # ── 어려운 상황 (2026-10-28 --hard 세트의 상황을 하나씩) ───────────
+    PretestCase(
+        "36_scan_200dpi", "스캔 해상도 200dpi (300dpi가 아님)",
+        "해상도가 달라도 넘버링 1mm 여백과 자르기가 mm 기준으로 맞는지",
+        plain(scan_dpi=200, paper_color_name="white", background_color_name="mid_gray", angle_deg=1.2), 1036,
+    ),
+    PretestCase(
+        "37_dpi_missing", "파일에 해상도 정보가 없음 (실제는 300dpi)",
+        "해상도 정보가 없으면 300dpi로 보고 정상 처리하는지",
+        plain(dpi_metadata="missing", paper_color_name="beige", background_color_name="dark_gray", angle_deg=-0.9), 1037,
+    ),
+    PretestCase(
+        "38_dpi_wrong72", "파일에 해상도가 72dpi로 잘못 적힘 (실제는 300dpi)",
+        "스캐너 해상도로 볼 수 없는 값(72dpi)이면 300dpi로 보고 정상 처리하는지",
+        plain(dpi_metadata="wrong72", paper_color_name="white", background_color_name="blue_gray", angle_deg=2.2), 1038,
+    ),
+    PretestCase(
+        "39_uneven_lighting", "고르지 않은 조명 + 스캐너 색 틀어짐",
+        "한쪽이 어둡고 색이 틀어져도 종이 외곽을 찾고 기울기를 바로잡는지",
+        plain(lighting=0.25, color_cast=True, paper_color_name="beige", background_color_name="light_gray", angle_deg=-2.4), 1039,
+    ),
+    PretestCase(
+        "40_blur_heavy_jpeg", "초점이 맞지 않은 흐린 스캔 + JPG 압축이 심함",
+        "흐리고 뭉개진 넘버링을 정확히 읽는지 (읽기 어려우면 검수필요로 가는 것도 정상)",
+        plain(extra_blur=1.8, jpeg_quality=55, paper_color_name="white", background_color_name="mid_gray", angle_deg=0.7), 1040,
+    ),
+    PretestCase(
+        "41_lid_dust_hair", "덮개 먼지·머리카락 (종이 끝에 걸치기도 함)",
+        "먼지·머리카락을 문서 내용으로 보고 여백을 남기지 않는지",
+        plain(lid_dust=True, paper_color_name="white", background_color_name="dark_gray", angle_deg=1.6), 1041,
+    ),
+    PretestCase(
+        "42_scanner_strip", "이미지 오른쪽 끝의 검은 띠 (스캐너 유리 바깥)",
+        "검은 띠를 다른 종이나 문서 내용으로 착각하지 않는지",
+        plain(scanner_strip="right", paper_color_name="white", background_color_name="light_gray", angle_deg=-1.3), 1042,
+    ),
+    PretestCase(
+        "43_dog_ear", "모서리 하나가 앞으로 접힘",
+        "접힌 모서리 때문에 기울기가 틀어지지 않았는지. 접혀 없어진 모서리 자리는 여백으로 남기고 완료",
+        plain(dog_ear=True, paper_color_name="white", background_color_name="mid_gray", angle_deg=2.8), 1043,
+    ),
+    PretestCase(
+        "44_wavy_edges", "종이가 평평하지 않아 변이 살짝 휘어 보임",
+        "휜 변 때문에 종이를 많이 잘라 내거나 여백을 남기지 않았는지",
+        plain(wavy_edges=True, paper_color_name="beige", background_color_name="dark_gray", angle_deg=-1.7), 1044,
+    ),
+    PretestCase(
+        "45_two_shadows", "이웃한 두 변(위·왼쪽)에 그림자",
+        "두 변의 그림자가 모두 결과에서 빠졌는지",
+        plain(shadow_side="top", shadow_side2="left", paper_color_name="white", background_color_name="light_gray", angle_deg=1.1), 1045,
+    ),
+    PretestCase(
+        "46_ruled_lines", "공책처럼 종이 끝 가까이까지 이어지는 가는 가로줄",
+        "줄을 종이 끝이나 그림자로 착각하지 않고, 줄 끝이 잘리지 않았는지",
+        plain(ruled_lines=True, paper_color_name="white", background_color_name="mid_gray", angle_deg=-0.8), 1046,
+    ),
+    PretestCase(
+        "47_handwriting", "손글씨 서명·메모 (일부는 종이 끝 가까이)",
+        "손글씨가 잘리지 않았는지",
+        plain(handwriting=True, paper_color_name="white", background_color_name="dark_gray", angle_deg=2.0), 1047,
+    ),
+    PretestCase(
+        "48_photo_block", "사진·그림 같은 어두운 사각형",
+        "어두운 사각형을 덮개나 다른 종이로 착각하지 않는지",
+        plain(photo_block=True, paper_color_name="white", background_color_name="mid_gray", angle_deg=-1.4), 1048,
+    ),
+    PretestCase(
+        "49_distractor_number", "우측 하단 근처에 넘버링처럼 생긴 본문 숫자가 외따로 있음",
+        "본문 숫자가 아니라 진짜 넘버링을 읽는지",
+        plain(distractor_number=True, paper_color_name="beige", background_color_name="mid_gray", angle_deg=0.6), 1049,
+    ),
+    PretestCase(
+        "50_stamp_small_tilted", "작은 넘버링(2.4~3.2mm) + 도장이 5° 더 기울어 찍힘",
+        "작고 기울어진 넘버링도 정확히 읽는지",
+        plain(stamp_scale="small", stamp_extra_tilt=5.0, paper_color_name="white", background_color_name="dark_gray", angle_deg=-2.1), 1050,
+    ),
+    PretestCase(
+        "51_stamp_large_smudge", "큰 넘버링(5~6.5mm) + 도장이 번지거나 살짝 두 번 찍힘",
+        "번진 넘버링을 정확히 읽는지. 넘버링이 종이 끝에서 1mm 넘게 떨어져 있으면 종이 기준으로 자름 (번진 옅은 자국 때문에 종이를 자르지 않음)",
+        plain(stamp_scale="large", stamp_extra_tilt=-3.0, stamp_smudge=True, paper_color_name="white", background_color_name="mid_gray",
+              angle_deg=1.3), 1051,
+    ),
+    PretestCase(
+        "52_tape", "투명 테이프가 종이 끝을 넘어 붙어 있음",
+        "종이 밖으로 나온 테이프가 결과에서 빠졌는지",
+        plain(tape=True, paper_color_name="white", background_color_name="dark_gray", angle_deg=-1.0), 1052,
+    ),
+    PretestCase(
+        "53_a5_size", "A5 크기 문서 (148×210mm)",
+        "작은 크기 문서도 외곽과 우측 하단 넘버링을 찾는지",
+        plain(paper_size_mm=(148.0, 210.0), paper_color_name="orange", background_color_name="light_gray", angle_deg=3.4), 1053,
+    ),
+    PretestCase(
+        "54_mino_lighting_dust", "미농지 + 고르지 않은 조명 + 덮개 먼지·머리카락",
+        "어두운 쪽에서도 미농지 외곽을 찾는지, 먼지를 내용으로 보지 않는지",
+        mino(lighting=0.2, lid_dust=True, angle_deg=-1.1), 1054,
+    ),
+    PretestCase(
+        "55_mino_blur_jpeg", "미농지 + 흐린 스캔 + JPG 압축이 심함",
+        "흐려도 미농지 외곽과 넘버링을 찾는지 (읽기 어려우면 검수필요로 가는 것도 정상)",
+        mino(extra_blur=1.5, jpeg_quality=60, angle_deg=1.9), 1055,
+    ),
+    # ── 봉투 (2026-10-29) ──────────────────────────────────────
+    PretestCase(
+        "56_document_envelope", "서류봉투 (황색 크라프트지, 보내는 곳·받는 곳 인쇄)",
+        "봉투 외곽에 맞게 잘렸는지, 인쇄된 글자와 넘버링을 찾는지",
+        plain(envelope="document", paper_size_mm=(240.0, 330.0), paper_color_name="kraft", background_color_name="white",
+              angle_deg=2.0), 1056,
+    ),
+    PretestCase(
+        "57_money_envelope", "돈봉투 (흰 봉투, 가운데 큰 세로 글씨)",
+        "작고 긴 봉투도 외곽과 넘버링을 찾는지",
+        plain(envelope="money", paper_size_mm=(95.0, 178.0), paper_color_name="white", background_color_name="dark_gray",
+              angle_deg=-1.5), 1057,
+    ),
+    PretestCase(
+        "58_document_envelope_flap_open", "서류봉투 뒷면 덮개가 펼쳐진 채 스캔됨",
+        "펼친 덮개를 겹친 문서로 보지 않는지. 덮개 끝이 비스듬해 남는 여백은 남기고 완료 (문서 모양 때문에 남는 여백)",
+        plain(envelope="document", envelope_flap_open=True, paper_size_mm=(229.0, 324.0), paper_color_name="kraft",
+              background_color_name="light_gray", angle_deg=1.0), 1058,
+    ),
+    PretestCase(
+        "59_money_envelope_flap_open", "돈봉투 뒷면 덮개가 펼쳐진 채 스캔됨 (덮개 끝이 뾰족함)",
+        "펼친 덮개가 잘리지 않았는지. 뾰족한 덮개 양옆 여백은 남기고 완료 (문서 모양 때문에 남는 여백)",
+        plain(envelope="money", envelope_flap_open=True, paper_size_mm=(100.0, 190.0), paper_color_name="white",
+              background_color_name="mid_gray", angle_deg=-2.0), 1059,
+    ),
+    # ── 흰 종이 + 흰 덮개 (2026-10-31): 그림자 없는 세 변은 눈으로 거의 안 보임 ──
+    PretestCase(
+        "60_white_on_white_shadow_left", "흰 종이 + 흰 덮개 (색 차이 ΔE 0.8~2), 왼쪽 변에만 그림자 (A4)",
+        "한 변 그림자(경계선)를 기준으로 종이를 찾아 A4 크기(210×297mm)로 잘렸는지",
+        white_on_white(shadow_side="left", angle_deg=2.5), 1060,
+        delta_e_range=WHITE_ON_WHITE_DELTA_E,
+    ),
+    PretestCase(
+        "61_white_on_white_shadow_bottom_odd_size", "흰 종이 + 흰 덮개, 아래 변에만 그림자, 비표준 크기 (196×268mm)",
+        "크기가 A4가 아니어도 그림자를 기준으로 종이 크기(196×268mm)에 맞게 잘렸는지",
+        white_on_white(shadow_side="bottom", paper_size_mm=(196.0, 268.0), angle_deg=-4.0), 1061,
+        delta_e_range=WHITE_ON_WHITE_DELTA_E,
+    ),
+    PretestCase(
+        "62_white_on_white_shadow_right_edge_text", "흰 종이 + 흰 덮개, 오른쪽 변에만 그림자, 종이 끝 가까이 글자 (A4, 12° 기울어짐)",
+        "크게 기울어도 그림자를 기준으로 바로잡는지, 종이 끝 가까운 글자가 잘리지 않았는지",
+        white_on_white(shadow_side="right", edge_text=True, angle_deg=12.0), 1062,
+        delta_e_range=WHITE_ON_WHITE_DELTA_E,
+    ),
+    PretestCase(
+        "63_white_on_white_no_shadow", "흰 종이 + 흰 덮개, 그림자 없음",
+        "외곽을 알 수 없어 검수필요로 가는지 (덮개를 넓게 남긴 채 완료로 가면 안 됨)",
+        white_on_white(angle_deg=1.5), 1063,
+        STATUS_REVIEW, "문서 외곽을 찾지 못함 (문서 모양 인식 불확실, 문서 영역이 너무 작음 등)",
+        delta_e_range=WHITE_ON_WHITE_DELTA_E,
+    ),
 ]
 
 README_TEXT = """사전 테스트용 합성 이미지 {count}장
@@ -281,6 +454,26 @@ README_TEXT = """사전 테스트용 합성 이미지 {count}장
 """
 
 
+def generate_case(case: PretestCase) -> tuple:
+    """사전 테스트 한 장을 만든다. 색 차이 범위가 정해진 상황은 범위에 들 때까지 시드를 넘긴다.
+
+    돌려주는 값: (이미지, 정답, 실제로 쓴 시드)
+    """
+    seed = case.seed
+    for _ in range(200):
+        image, truth = generate_sample(case.options, seed)
+        # CASE 1: 색 차이 범위가 없음 → 정해 둔 시드 그대로
+        if case.delta_e_range is None:
+            return image, truth, seed
+        low, high = case.delta_e_range
+        # CASE 2: 색 차이가 범위 안 → 이 이미지로 정한다
+        if low <= truth["paper_background_delta_e"] <= high:
+            return image, truth, seed
+        # CASE 3: 범위 밖 → 다음 시드로 다시 만든다
+        seed += 1
+    raise RuntimeError(f"{case.file_stem}: 색 차이 {case.delta_e_range} 범위에 드는 이미지를 만들지 못함")
+
+
 def build_pretest_set(out_dir: Path) -> list:
     """사전 테스트 이미지(상황별 1장씩)와 정답표·안내문을 만들고, 정답표 줄 목록을 돌려준다."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -288,7 +481,7 @@ def build_pretest_set(out_dir: Path) -> list:
     truth_dir.mkdir(exist_ok=True)
     rows = []
     for number, case in enumerate(PRETEST_CASES, start=1):
-        image, truth = generate_sample(case.options, case.seed)
+        image, truth, seed = generate_case(case)
         image_path = out_dir / f"{case.file_stem}.jpg"
         save_sample(image, truth, image_path, case.options.jpeg_quality)
         # 정답 JSON은 이미지 폴더가 깔끔하도록 하위 폴더로 옮긴다
@@ -304,7 +497,12 @@ def build_pretest_set(out_dir: Path) -> list:
             "예상 결과": case.expected_status,
             "예상 사유": case.expected_reason,
         })
-        print(image_path.name, flush=True)
+        # CASE: 색 차이를 맞추느라 시드를 넘김 → 어떤 시드로 만들었는지 함께 보여 준다
+        if seed != case.seed:
+            print(f"{image_path.name} (시드 {seed}, ΔE {truth['paper_background_delta_e']})", flush=True)
+        # CASE: 정해 둔 시드 그대로
+        else:
+            print(image_path.name, flush=True)
 
     with open(out_dir / "정답표.csv", "w", newline="", encoding="utf-8-sig") as file:
         writer = csv.DictWriter(file, fieldnames=list(rows[0]))

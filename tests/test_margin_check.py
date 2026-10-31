@@ -1,4 +1,4 @@
-"""결과에 남는 여백 깊이 측정 테스트 (여백이 1.5mm 이상 남으면 검수필요로 보내는 기준에 쓰인다)."""
+"""결과에 남는 여백 깊이 측정 테스트 (찾은 문서 바깥까지 잘라 여백이 1.5mm 이상 남으면 검수필요로 보내는 기준에 쓰인다)."""
 
 import cv2
 import numpy as np
@@ -51,3 +51,15 @@ def test_area_outside_image_counts_as_margin():
     extra = int(round(3.0 * PX_PER_MM))
     depth = margin_depth_mm(mask, frame, (-extra, 0, 300, 300), PX_PER_MM)
     assert depth == pytest.approx(3.0, abs=0.3)
+
+
+def test_margin_inside_allowed_box_is_not_counted():
+    """allowed_boxes 안(찾은 종이를 감싸는 직사각형 = 문서 모양 때문에 남는 여백)은 여백으로 세지 않는다."""
+    mask = paper_mask()
+    cv2.fillPoly(mask, [np.array([[100, 100], [160, 100], [100, 160]], dtype=np.int32)], 0)
+    frame = make_rotated_frame(mask.shape, 0.0)
+    assert margin_depth_mm(mask, frame, (100, 100, 500, 700), PX_PER_MM, allowed_boxes=((100, 100, 500, 700),)) == 0.0
+    # 그 직사각형 바깥까지 자르면 그 부분만 잰다
+    extra = int(round(2.0 * PX_PER_MM))
+    depth = margin_depth_mm(mask, frame, (100 - extra, 100, 500, 700), PX_PER_MM, allowed_boxes=((100, 100, 500, 700),))
+    assert depth == pytest.approx(2.0, abs=0.2)

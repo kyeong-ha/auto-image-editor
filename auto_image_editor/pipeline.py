@@ -32,6 +32,11 @@ from .paper_detector import PaperDetection, detect_paper
 from .settings import STATUS_DONE, STATUS_ERROR, STATUS_REVIEW, Settings
 
 
+# 남은 여백을 잴 때, '여백 색이 끝나는 곳 ~ 종이 색이 시작되는 곳' 띠가 이 폭(mm) 이상인 변만 그 띠를 여백으로 세지 않는다
+# (그림자·옅은 그림자는 1.7mm 이상, 보통 종이 끝의 흐린 경계는 0.2~0.6mm. 합성 이미지 측정)
+TRANSITION_BAND_MIN_MM = 0.8
+
+
 @dataclass
 class ProcessResult:
     """파일 1장 처리 결과."""
@@ -148,19 +153,21 @@ def shadow_segments(detection: PaperDetection, mapping: ScaleMapping) -> list:
 def numbering_surroundings_off_paper(
     work_bgr: np.ndarray,
     numbering_polygon: np.ndarray,
-    paper_quad: np.ndarray,
-    paper_lab: np.ndarray,
+    detection: PaperDetection,
     px_per_mm: float,
 ) -> float:
     """넘버링 상자의 네 변 바로 바깥(1.5mm 띠)마다, 종이 위에 있으면서 종이 색이 아닌 부분의 비율을 재서 가장 큰 값을 돌려준다.
 
     포스트잇이 도장 한쪽 끝을 가렸거나 검정 영역에 일부가 묻혔으면, 그쪽 띠가 종이 색이 아니다.
     종이 바깥(여백)은 빼고 보므로 종이 끝 가까이 찍힌 정상 도장에는 영향이 없다.
+    조명이 고르지 않았으면 문서 찾기 때와 같게 평평하게 고친 색으로 비교한다.
     """
-    from .paper_detector import polygon_to_mask, to_lab
+    from .paper_detector import polygon_to_mask
 
     shape = work_bgr.shape[:2]
-    lab = to_lab(cv2.GaussianBlur(work_bgr, (0, 0), 1.0))
+    paper_quad = detection.quad
+    paper_lab = detection.paper_lab
+    lab = detection.corrected_lab(cv2.GaussianBlur(work_bgr, (0, 0), 1.0))
     # 종이 경계의 흐린 부분(0.7mm)은 종이 색이 아니므로 빼고 본다 (종이 끝 가까이 찍힌 도장 오인 방지)
     edge_margin = max(3, int(round(2 * 0.7 * px_per_mm)) | 1)
     paper_area = cv2.erode(polygon_to_mask(paper_quad, shape), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (edge_margin, edge_margin))) > 0
@@ -197,11 +204,20 @@ def shadow_band_mask(detection: PaperDetection) -> np.ndarray | None:
     return mask
 
 
-def margin_depth_mm(allowed_mask: np.ndarray, frame: RotatedFrame, rect: tuple, px_per_mm: float) -> float:
+def margin_depth_mm(
+    allowed_mask: np.ndarray,
+    frame: RotatedFrame,
+    rect: tuple,
+    px_per_mm: float,
+    outside_image_only: bool = False,
+    allowed_boxes: tuple = (),
+) -> float:
     """바로 세운 좌표의 자르기 영역(rect) 안에서 allowed_mask(종이 등, 원본 작업 좌표)가 아닌 곳이
     allowed_mask에서 가장 멀리 떨어진 거리(mm)를 구한다. 그런 곳이 없으면 0.
 
     원본 이미지 밖(바로 세우면 생기는 빈 모서리, 계산 영역 밖)도 allowed가 아닌 곳으로 센다.
+    outside_image_only=True면 원본 이미지 밖(여백 색으로 채우는 곳)만 잰다.
+    allowed_boxes: 바로 세운 좌표의 상자들 (x0, y0, x1, y1). 이 안도 allowed로 본다.
     """
     allowed = cv2.warpAffine(allowed_mask, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
     x0, y0, x1, y1 = (int(round(value)) for value in rect)
@@ -210,33 +226,61 @@ def margin_depth_mm(allowed_mask: np.ndarray, frame: RotatedFrame, rect: tuple, 
     # CASE: 자르기 영역이 계산 영역 밖으로 나감(원본 밖) → 바깥을 0(종이 아님)으로 채워 넓힌다
     if pad > 0:
         allowed = cv2.copyMakeBorder(allowed, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0)
+    for box in allowed_boxes:
+        # CASE: 상자가 있으면 그 안을 allowed로 채운다 (넓힌 판 좌표로 옮겨서)
+        if box is not None:
+            box_x0, box_y0, box_x1, box_y1 = (int(round(value)) + pad for value in box)
+            allowed[max(0, box_y0):max(0, box_y1), max(0, box_x0):max(0, box_x1)] = 255
     distance_to_allowed = cv2.distanceTransform((allowed == 0).astype(np.uint8), cv2.DIST_L2, 5)
     inside_crop = distance_to_allowed[y0 + pad:y1 + pad, x0 + pad:x1 + pad]
     # CASE: 자르기 영역이 비어 있음
     if inside_crop.size == 0:
         return 0.0
+    # CASE: 원본 이미지 밖만 잰다 → 원본 이미지 안은 0으로 둔다
+    if outside_image_only:
+        image_area = cv2.warpAffine(np.full(allowed_mask.shape, 255, dtype=np.uint8), frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
+        image_area = cv2.copyMakeBorder(image_area, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0)
+        inside_crop = np.where(image_area[y0 + pad:y1 + pad, x0 + pad:x1 + pad] > 0, 0.0, inside_crop)
     return float(inside_crop.max()) / px_per_mm
 
 
-def leftover_margin_mm(detection: PaperDetection, plan: CropPlan, px_per_mm: float) -> float:
-    """자른 결과에 남는 여백이 종이에서 가장 멀리 떨어진 거리(mm)를 구한다. 여백이 없으면 0.
+def margin_outside_paper_mm(detection: PaperDetection, plan: CropPlan, px_per_mm: float, outline_trusted: bool = True) -> float:
+    """자른 결과에 남은 여백 중 '찾은 문서 바깥까지 잘라 생긴 여백'이 가장 멀리 떨어진 거리(mm)를 구한다. 없으면 0.
 
-    여백 = 자르기 영역 중 종이도 종이 가장자리 띠도 아닌 곳 (원본 이미지 밖을 여백 색으로 채우는 부분 포함).
-    가장자리 띠는 종이 바로 바깥에서 여백 색이 아닌 곳(그림자, 종이 위에 걸친 옅은 그림자)이다.
-    종이와 여백 색이 비슷하면 옅은 그림자를 놓치므로, 변마다 잰 '여백 색이 끝나는 곳까지의 폭' 띠도 더한다.
-    그림자 아래 글자 때문에 남긴 그림자는 여백으로 세지 않는다 (요구사항: 글자가 잘리면 그림자를 남긴다).
-    찢어진 모서리·사다리꼴 날개 바깥은 여백 색이라 띠에 들지 않아 여백으로 센다.
+    문서 모양 때문에 어쩔 수 없이 남는 여백(찢어진 모서리, 사다리꼴 날개, 덮개가 펼쳐진 봉투, 문서가 이미지 끝에 걸려
+    생기는 빈 모서리)은 세지 않는다 (요구사항 2026-10-31). 그런 여백은 모두 찾은 종이가 차지하는 범위
+    (바로 세운 좌표에서 종이를 감싸는 직사각형) 안에 있으므로, 그 범위 바깥의 여백만 잰다.
+    그 바깥까지 자르게 되는 것은 문서 밖의 얼룩·글자를 내용으로 봤거나 문서 외곽을 잘못 찾은 경우다.
+    넘버링이 종이 끝에 붙어 있어 넘버링 1mm 때문에 종이 밖이 들어간 곳, 그림자 띠(그 아래 글자 때문에 남긴 그림자)도 세지 않는다.
+    outline_trusted=False(문서 변으로 기울기를 정하지 못해 찾은 외곽을 믿을 수 없음)이면 종이를 감싸는 직사각형을 빼지 않고
+    결과의 모든 여백을 잰다 (겹친 문서가 한 덩어리로 잡혀 다른 종이까지 잘라 넣은 경우를 놓치지 않도록).
     """
     allowed = detection.paper_mask
-    for band in list(detection.edge_band_masks.values()) + list(detection.transition_band_masks.values()):
-        allowed = cv2.bitwise_or(allowed, band)
-    return margin_depth_mm(allowed, plan.frame, plan.rect, px_per_mm)
+    # 가장자리 띠는 0.8mm보다 넓은 부분(그림자)만 여백에서 뺀다. 종이 끝 바로 바깥의 흐린 가장자리(0.2~0.5mm)까지 빼면
+    # 찢어진 모서리·날개·채운 쐐기의 여백을 그만큼 작게 잰다
+    fringe_size = max(3, int(round(TRANSITION_BAND_MIN_MM * px_per_mm)) | 1)
+    fringe_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (fringe_size, fringe_size))
+    for band in detection.edge_band_masks.values():
+        allowed = cv2.bitwise_or(allowed, cv2.morphologyEx(band, cv2.MORPH_OPEN, fringe_kernel))
+    for side, band in detection.transition_band_masks.items():
+        side_line = detection.sides.get(side)
+        # CASE: 그림자처럼 넓은 띠(0.8mm 이상)만 여백에서 뺀다
+        # (보통 종이 끝의 흐린 경계는 0.2~0.6mm라, 이것까지 빼면 찢어진 모서리·날개 여백을 그만큼 작게 잰다)
+        if side_line is not None and side_line.transition_width_mm >= TRANSITION_BAND_MIN_MM:
+            allowed = cv2.bitwise_or(allowed, band)
+    rotated_paper = cv2.warpAffine(detection.paper_mask, plan.frame.matrix, plan.frame.size, flags=cv2.INTER_NEAREST)
+    rows = np.where(rotated_paper.any(axis=1))[0]
+    columns = np.where(rotated_paper.any(axis=0))[0]
+    paper_extent = None
+    # CASE: 외곽을 믿을 수 있고 바로 세운 좌표에 종이가 있음 → 종이를 감싸는 직사각형 안은 문서 모양 때문에 남는 여백으로 보고 세지 않는다
+    if outline_trusted and len(rows) and len(columns):
+        paper_extent = (columns[0], rows[0], columns[-1] + 1, rows[-1] + 1)
+    return margin_depth_mm(allowed, plan.frame, plan.rect, px_per_mm, allowed_boxes=(paper_extent, plan.numbering_box))
 
 
 def hidden_area_in_main_corner(
     work_bgr: np.ndarray,
-    paper_mask: np.ndarray,
-    paper_lab: np.ndarray,
+    detection: PaperDetection,
     paper_angle_deg: float,
     px_per_mm: float,
     settings: Settings,
@@ -244,17 +288,19 @@ def hidden_area_in_main_corner(
     """우측 하단 모서리 구역(넘버링이 보통 찍히는 곳)에서 종이 색이 아닌 큰 덩어리가 차지하는 비율을 구한다.
 
     검정 영역·포스트잇처럼 넓게 칠해진 곳만 센다. 글자 획은 가늘어서 2mm 크기로 열기(opening)하면 사라진다.
+    조명이 고르지 않았으면 문서 찾기 때와 같게 평평하게 고친 색으로 비교한다.
     """
-    from .paper_detector import to_lab
-
+    paper_mask = detection.paper_mask
+    paper_lab = detection.paper_lab
     frame = make_rotated_frame(paper_mask.shape, paper_angle_deg)
     paper_box = paper_box_in_frame(paper_mask, frame)
     zone_x0, zone_y0, x1, y1 = bottom_right_area(paper_box, settings.numbering_zone_width_ratio, settings.numbering_zone_height_ratio)
-    rotated_bgr = cv2.warpAffine(work_bgr, frame.matrix, frame.size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    lab = detection.corrected_lab(cv2.GaussianBlur(work_bgr, (0, 0), 1.0))
+    rotated_lab = cv2.warpAffine(lab, frame.matrix, frame.size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     rotated_paper = cv2.warpAffine(paper_mask, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
     columns = slice(int(zone_x0), int(math.ceil(x1)))
     rows = slice(int(zone_y0), int(math.ceil(y1)))
-    zone_lab = to_lab(cv2.GaussianBlur(rotated_bgr, (0, 0), 1.0))[rows, columns]
+    zone_lab = rotated_lab[rows, columns]
     zone_paper = rotated_paper[rows, columns] > 0
     # CASE: 모서리 구역에 종이가 거의 없음 (찢어졌거나 잘림) → 판단하지 않음
     if zone_paper.sum() < 100:
@@ -278,7 +324,8 @@ def decide_status(
 ) -> None:
     """검수가 필요한 사유를 모아 결과 분류를 정한다.
 
-    margin_mm: 결과에 남는 여백이 종이에서 가장 멀리 떨어진 거리 (leftover_margin_mm)
+    margin_mm: 결과에 남은 여백 중 찾은 문서 바깥까지 잘라 생긴 여백의 깊이 (margin_outside_paper_mm).
+        문서 변으로 기울기를 정하지 못했으면 결과의 모든 여백 깊이
     """
     reasons = []
     # CASE: 2장이 겹쳐 스캔된 것으로 보임
@@ -312,7 +359,8 @@ def decide_status(
     if deviating and not detection.overlap_suspected:
         reasons.append(f"문서 변 각도가 서로 크게 다름 ({', '.join(deviating)} 변) - 겹친 문서 또는 심한 사다리꼴 의심")
     # CASE: 종이와 여백 색이 거의 같음 (미농지 등) → 문서 외곽을 믿기 어려움
-    if detection.background.low_contrast and detection.background.paper_score < settings.low_contrast_review_score:
+    # (그림자 경계선을 기준으로 네 변을 확실히 찾았으면 외곽을 믿을 수 있어 사유로 보지 않는다)
+    if detection.background.low_contrast and detection.background.paper_score < settings.low_contrast_review_score and not detection.shadow_anchored:
         reasons.append(f"종이와 여백 색이 거의 같아 문서 외곽이 불확실함 (색 차이 점수 {detection.background.paper_score:.1f})")
     # CASE: 네 변으로 만든 문서 모양이 비정상
     if not detection.shape_reliable:
@@ -329,9 +377,12 @@ def decide_status(
     # CASE: 문서 외곽 대부분이 이미지 끝에 닿음 (여백은 항상 있으므로 인식 오류 가능)
     if detection.border_touch_ratio > 0.6:
         reasons.append("문서가 이미지 끝에 너무 많이 닿아 있음")
-    # CASE: 결과에 여백이 기준 이상 남음 (글자를 자르거나 종이 띠를 많이 잘라야 없앨 수 있는 찢어진 모서리·홈·날개, 원본 밖을 채운 부분 등)
+    # CASE: 찾은 문서 바깥까지 잘라 여백이 기준 이상 남음 (문서 모양 때문에 어쩔 수 없이 남는 찢어진 모서리·날개 등의 여백은 세지 않음)
     if margin_mm >= settings.margin_review_mm:
-        reasons.append(f"결과에 여백이 {settings.margin_review_mm:g}mm 이상 남음 (최대 약 {margin_mm:.1f}mm)")
+        reasons.append(
+            f"결과에 문서 밖 여백이 {settings.margin_review_mm:g}mm 이상 남음 (최대 약 {margin_mm:.1f}mm)"
+            " - 문서 밖 얼룩·글자를 내용으로 봤거나 문서 외곽·겹친 문서를 잘못 찾았을 수 있음"
+        )
     result.reasons = reasons
     result.status = STATUS_REVIEW if reasons else STATUS_DONE
 
@@ -347,7 +398,8 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     work_px_per_mm = full_px_per_mm / mapping.factor
 
     # 1~3. 문서 찾기
-    detection = detect_paper(work_bgr, work_px_per_mm, settings.shadow_min_width_mm)
+    # 종이·여백 색 차이가 검수 기준보다 작으면(흰 덮개 위 흰 종이 등) 한 변 그림자(경계선)를 기준으로도 찾아 본다
+    detection = detect_paper(work_bgr, work_px_per_mm, settings.shadow_min_width_mm, settings.low_contrast_review_score)
 
     # 4. 기울기 기준 정하기
     decision = angle_selector.choose_angle_from_sides(detection.sides, settings)
@@ -369,7 +421,9 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     numbering = read_numbering(reader, full_bgr, mapping, detection.paper_mask, decision.angle_deg, work_px_per_mm, settings) or numbering
 
     # 6. 글자 영역
-    content_points = detect_content_points(work_bgr, detection.paper_mask, detection.edge_band_masks, decision.angle_deg, work_px_per_mm)
+    content_points = detect_content_points(
+        work_bgr, detection.paper_mask, detection.edge_band_masks, decision.angle_deg, work_px_per_mm, detection.component_mask
+    )
 
     # 7. 자를 영역
     plan = plan_crop(
@@ -417,11 +471,13 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     main_corner_hidden_ratio = 0.0
     # CASE: 넘버링을 찾았을 때만 둘레가 종이 색인지, 우측 하단이 가려져 있지 않은지 확인한다
     if numbering is not None:
-        off_paper_ratio = numbering_surroundings_off_paper(work_bgr, numbering.polygon, detection.quad, detection.paper_lab, work_px_per_mm)
-        main_corner_hidden_ratio = hidden_area_in_main_corner(
-            work_bgr, detection.paper_mask, detection.paper_lab, plan.frame.paper_angle_deg, work_px_per_mm, settings
-        )
-    margin_mm = leftover_margin_mm(detection, plan, work_px_per_mm)
+        off_paper_ratio = numbering_surroundings_off_paper(work_bgr, numbering.polygon, detection, work_px_per_mm)
+        main_corner_hidden_ratio = hidden_area_in_main_corner(work_bgr, detection, plan.frame.paper_angle_deg, work_px_per_mm, settings)
+    # 문서 변(그림자·평행한 두 변·수직인 두 변)으로 기울기를 정했을 때만 찾은 외곽을 믿고 문서 모양 때문에 남는 여백을 빼고 잰다
+    outline_trusted = detection.shape_reliable and decision.basis in (
+        angle_selector.BASIS_SHADOW, angle_selector.BASIS_PARALLEL, angle_selector.BASIS_ADJACENT
+    )
+    margin_mm = margin_outside_paper_mm(detection, plan, work_px_per_mm, outline_trusted)
     decide_status(result, detection, decision, numbering, settings, paper_area_ratio, off_paper_ratio, main_corner_hidden_ratio, margin_mm)
     result.elapsed_sec = time.perf_counter() - started
     return result
@@ -475,6 +531,12 @@ def add_notes(result: ProcessResult, detection: PaperDetection, plan: CropPlan) 
     # CASE: 그림자를 찾은 경우
     if shadow_sides:
         result.notes.append(f"경계선(그림자) 발견: {', '.join(shadow_sides)} 변")
+    # CASE: 종이·여백 색이 거의 같아 그림자 경계선을 기준으로 네 변을 찾은 경우
+    if detection.shadow_anchored:
+        result.notes.append("종이와 여백 색이 거의 같아 그림자(경계선)를 기준으로 문서 외곽을 찾음")
+    # CASE: 그림자 경계선 기준으로 찾아 봤지만 찾지 못한 경우 → 그 이유를 남긴다
+    elif detection.shadow_anchor_note:
+        result.notes.append(f"그림자 기준 외곽 찾기 실패: {detection.shadow_anchor_note}")
     kept_sides = [angle_selector.SIDE_NAMES_KO[side] for side, held in plan.constrained.items() if held]
     # CASE: 글자·넘버링 때문에 여백이 남은 경우
     if kept_sides and plan.background_mm2 > 1.0:

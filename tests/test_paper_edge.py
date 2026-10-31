@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from auto_image_editor.paper_detector import first_run, paper_start_from_inside
+from auto_image_editor.paper_detector import first_run, paper_start_from_inside, tapers_from_side
 
 
 def flags(text: str) -> np.ndarray:
@@ -47,3 +47,18 @@ def test_short_fake_paper_in_shadow_is_still_skipped():
     line = flags("..PPPP....PPPPPPPPPP")
     real = flags("...PP.....PPPPPPPPPP")
     assert paper_start_from_inside(line, 0, 3, real, 6) == 10
+
+
+def test_open_envelope_flap_tapers_from_the_side_end():
+    """펼친 돈봉투 덮개처럼 변 끝(모서리)에서 시작해 크게 벌어지는 외곽선은 같은 종이가 좁아지는 모양이다."""
+    px_per_mm = 150 / 25.4
+    offsets = np.linspace(0, 30 * px_per_mm, 50)
+    assert tapers_from_side(offsets, offsets * 1.2, px_per_mm)
+
+
+def test_attached_second_sheet_does_not_taper():
+    """붙어 있는 다른 종이의 변은 거의 나란히(기울기 차이 작게) 이어진다 → 좁아지는 모양이 아니다."""
+    px_per_mm = 150 / 25.4
+    offsets = np.linspace(0, 30 * px_per_mm, 50)
+    assert not tapers_from_side(offsets, 8 * px_per_mm + offsets * 0.1, px_per_mm)
+    assert not tapers_from_side(offsets, offsets * 0.15, px_per_mm)

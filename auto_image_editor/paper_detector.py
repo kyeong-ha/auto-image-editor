@@ -17,6 +17,7 @@ import cv2
 import numpy as np
 
 from .geometry import Line, fit_line_ransac, rotation_matrix, side_angle_deg, wrap_angle_90
+from .shadow_anchor import ShadowAnchor, find_paper_by_shadow
 
 SIDES = ("top", "bottom", "left", "right")
 
@@ -28,6 +29,26 @@ LOW_CONTRAST_SCORE = 6.0
 MIN_SEPARABLE_SCORE = 1.5
 # 색 차이가 작은 경우, 종이로 볼 최소 점수
 LOW_CONTRAST_MIN_THRESHOLD = 1.8
+# 이미지 끝의 스캐너 띠(유리 바깥이 찍힌 검은 띠)로 볼 최대 폭 (mm)
+SCANNER_STRIP_MAX_MM = 15.0
+# 덮개 밝기(L*)가 이미지 가장자리에서 이만큼 넘게 달라지면 조명이 고르지 않은 것으로 보고 평평하게 고친 뒤 찾는다
+LIGHTING_MIN_RANGE = 8.0
+# 찢어진 곳으로 볼 최소 넓이 (mm²). 미농지 변의 작은 홈(폭 4mm·깊이 2mm 안팎, 약 6~10mm²)도 찾도록 6으로 둔다
+# (10이었을 때 여백 색이 확실한 9.6mm² 홈을 종이로 보고 홈 옆 여백 2mm 넘게 남긴 채 완료로 보냈다)
+TEAR_MIN_AREA_MM2 = 6.0
+# 조명 곡면을 맞출 덮개 조각 고르기: 고른 덮개 색에서 이만큼(ΔE) 안이면 시작 조각,
+# 이웃한 3mm 조각끼리 이만큼보다 덜 다르면 조명 변화로 보고 덮개로 넓혀 간다 (종이·포스트잇은 갑자기 달라짐)
+LIGHTING_SEED_DELTA = 6.0
+LIGHTING_STEP_DELTA = 3.0
+# 조명으로 고친 뒤 찾은 종이가 덮개의 밝기 변화를 이 비율 이상 따라가야 조명으로 본다.
+# 덮개만 어두워진 경우(덮개가 들뜨거나 덮개 자체가 고르지 않음)에는 종이가 따라가지 않는데(비율 0 안팎),
+# 그때 고치면 종이에 없던 밝기 변화가 생겨, 색 차이가 작은 미농지는 한쪽이 여백으로 잡힌다.
+# 합성 세트 약 3,000장 중 보정이 켜진 273장: 덮개만 어두워짐 0.10 이하, 조명 0.39 이상
+# (약한 조명에 덮개 자체의 밝기 변화가 섞이면 0.4 안팎까지 내려간다) → 그 사이인 0.25
+LIGHTING_PAPER_FOLLOW_MIN = 0.25
+# 변 끝 너머로 이어진 외곽선이 이 기울기(tan 24° ≈ 0.45)보다 크게 벌어지면 다른 종이가 아니라 같은 종이가 좁아지는 모양으로 본다
+# (펼친 돈봉투의 뾰족한 덮개는 약 50°, 붙어 있는 다른 종이의 변은 기울기 차이 2~10°)
+TAPER_MIN_SLOPE = 0.45
 
 
 @dataclass
@@ -85,6 +106,20 @@ class PaperDetection:
     edge_band_masks: dict = field(default_factory=dict)  # 변 이름 → 종이 바로 바깥 가장자리 띠 마스크
     # 변 이름 → 종이 바로 바깥, 여백 색이 끝나는 곳까지의 띠 (그림자·옅은 그림자. 결과에 남은 여백을 잴 때 여백으로 세지 않음)
     transition_band_masks: dict = field(default_factory=dict)
+    # 고르지 않은 조명을 평평하게 고친 양 (작업 이미지 크기 Lab, 픽셀 Lab에서 빼서 쓴다). 조명이 고르면 None
+    lab_correction: np.ndarray | None = None
+    # 종이·여백 색이 거의 같아 한 변 그림자(경계선)를 기준으로 네 변을 찾았는지
+    shadow_anchored: bool = False
+    # 그림자 기준으로 찾아 봤지만 찾지 못했을 때 그 이유 (확인용 이미지·참고에 적는다)
+    shadow_anchor_note: str = ""
+
+    def corrected_lab(self, work_bgr: np.ndarray) -> np.ndarray:
+        """작업 이미지(BGR)를 Lab으로 바꾸고, 고르지 않은 조명을 문서 찾기 때와 같게 평평하게 고친다."""
+        lab = to_lab(work_bgr)
+        # CASE: 조명을 고쳤음 → 같은 양을 뺀다
+        if self.lab_correction is not None and self.lab_correction.shape == lab.shape:
+            lab = lab - self.lab_correction
+        return lab
 
 
 def to_lab(bgr: np.ndarray) -> np.ndarray:
@@ -101,6 +136,155 @@ def border_band_pixels(image: np.ndarray, band: int) -> np.ndarray:
         image[band:-band, -band:].reshape(-1, image.shape[2]),
     ]
     return np.concatenate(pieces, axis=0)
+
+
+def border_ring_segments(work_lab: np.ndarray, band: int, segment_px: int) -> tuple:
+    """이미지 가장자리 띠를 시계 방향으로 한 바퀴 돌며 짧은 조각으로 나눈다.
+
+    돌려주는 값: (조각별 중간 색 Lab N×3, 조각별 중심 위치 (x, y) N×2, 조각별 이미지 끝 이름 목록)
+    조각 순서가 고리 순서라 앞뒤 조각이 서로 이웃이다 (마지막 조각과 첫 조각도 이웃).
+    """
+    height, width = work_lab.shape[:2]
+    colors, centers, sides = [], [], []
+
+    def add(region: np.ndarray, center: tuple, side: str) -> None:
+        """조각 하나를 더한다 (비어 있으면 건너뜀)."""
+        # CASE: 조각이 비어 있음 (이미지가 아주 작음)
+        if region.size == 0:
+            return
+        colors.append(np.median(region.reshape(-1, 3), axis=0))
+        centers.append(center)
+        sides.append(side)
+
+    for x in range(0, width, segment_px):
+        add(work_lab[:band, x:x + segment_px], (x + segment_px / 2, band / 2), "top")
+    for y in range(0, height, segment_px):
+        add(work_lab[y:y + segment_px, width - band:], (width - band / 2, y + segment_px / 2), "right")
+    for x in range(width, 0, -segment_px):
+        add(work_lab[height - band:, max(0, x - segment_px):x], (x - segment_px / 2, height - band / 2), "bottom")
+    for y in range(height, 0, -segment_px):
+        add(work_lab[max(0, y - segment_px):y, :band], (band / 2, y - segment_px / 2), "left")
+    return np.array(colors, dtype=np.float64), np.array(centers, dtype=np.float64), sides
+
+
+def lighting_design(positions: np.ndarray, height: int, width: int, terms: int) -> np.ndarray:
+    """조명 곡면 계산용 행렬. terms=6: 1, u, v, u², v², uv (2차) / terms=3: 1, u, v (1차).
+    u, v는 이미지 가로·세로를 -1~1로 맞춘 위치."""
+    u = positions[:, 0] / max(width - 1, 1) * 2 - 1
+    v = positions[:, 1] / max(height - 1, 1) * 2 - 1
+    columns = [np.ones_like(u), u, v, u * u, v * v, u * v]
+    return np.stack(columns[:terms], axis=1).astype(np.float64)
+
+
+def lighting_correction(work_lab: np.ndarray, cover_lab: np.ndarray, px_per_mm: float) -> np.ndarray | None:
+    """덮개(여백) 색이 이미지 위치에 따라 크게 달라지면(고르지 않은 조명) 그 변화량 지도를 돌려준다. 고르면 None.
+
+    cover_lab: 여백 색 알아내기(estimate_background)에서 고른 덮개 색 (조명이 고르지 않으면 덮개 일부의 색)
+    1. 이미지 가장자리 띠를 3mm 조각으로 나눠 한 바퀴 돈다.
+    2. 덮개 색과 가까운 조각에서 시작해, 이웃 조각과 색이 조금씩만 다르면(조명 변화) 덮개로 넓혀 간다.
+       이미지 끝에 걸린 종이·겹친 종이·포스트잇은 덮개와 색이 갑자기 달라져 넓혀 가지 않는다.
+    3. 덮개 조각들에 곡면을 맞춘다 (덮개가 세 변 이상에 보이면 2차, 두 변이면 1차, 그보다 적으면 고치지 않음).
+    곡면이 가장자리 안에서 L* 기준 LIGHTING_MIN_RANGE 넘게 달라질 때만 고친다 (보통 스캔은 그대로 둔다).
+    돌려주는 값은 '그 자리 덮개 색 - 덮개 평균 색'이며, 이것을 이미지 전체(종이 포함)에서 빼면 조명이 평평해진다.
+    """
+    height, width = work_lab.shape[:2]
+    band = max(3, int(round(1.5 * px_per_mm)))
+    colors, centers, sides = border_ring_segments(work_lab, band, max(3, int(round(3.0 * px_per_mm))))
+    count = len(colors)
+    # CASE: 조각이 너무 적음 (아주 작은 이미지) → 고치지 않는다
+    if count < 20:
+        return None
+    is_cover = np.linalg.norm(colors - cover_lab, axis=1) < LIGHTING_SEED_DELTA
+    # 덮개 조각에서 이웃으로 넓혀 간다 (고리를 앞뒤로 몇 번 훑어 끝까지 퍼지게 한다)
+    for _ in range(4):
+        changed = False
+        for index in list(range(count)) + list(range(count - 1, -1, -1)):
+            # CASE: 이미 덮개 조각 → 건너뜀
+            if is_cover[index]:
+                continue
+            for neighbor in ((index - 1) % count, (index + 1) % count):
+                # CASE: 이웃이 덮개이고 색 차이가 조명 변화 정도로 작음 → 이 조각도 덮개
+                if is_cover[neighbor] and np.linalg.norm(colors[index] - colors[neighbor]) < LIGHTING_STEP_DELTA:
+                    is_cover[index] = True
+                    changed = True
+                    break
+        # CASE: 더 넓혀지지 않음 → 끝
+        if not changed:
+            break
+    covered_sides = sum(1 for side in SIDES if np.mean([cover for cover, name in zip(is_cover, sides) if name == side]) >= 0.3)
+    # CASE 1: 덮개가 세 변 이상에 보임 → 2차 곡면
+    if covered_sides >= 3:
+        terms = 6
+    # CASE 2: 두 변에만 보임 → 1차 평면 (2차는 덮개가 없는 쪽에서 크게 휠 수 있음)
+    elif covered_sides == 2:
+        terms = 3
+    # CASE 3: 덮개가 한 변 이하 → 조명 변화를 알 수 없어 고치지 않는다
+    else:
+        return None
+    design = lighting_design(centers[is_cover], height, width, terms)
+    coefficients = np.linalg.lstsq(design, colors[is_cover], rcond=None)[0]
+    predicted = design @ coefficients
+    # CASE: 덮개 색이 위치에 따라 별로 달라지지 않음 → 고칠 필요 없음
+    if np.ptp(predicted[:, 0]) < LIGHTING_MIN_RANGE:
+        return None
+    # CASE: 밝기보다 색(a·b)이 크게 달라짐 → 조명이 아니라 덮개로 잘못 넓혀 간 종이 등이 섞인 것으로 보고 고치지 않는다
+    # (조명은 주로 밝기만 바꾼다. 색 차이가 작은 미농지가 이미지 끝에 걸리면 덮개로 넓혀 갈 수 있다)
+    if max(np.ptp(predicted[:, 1]), np.ptp(predicted[:, 2])) > max(2.5, 0.25 * np.ptp(predicted[:, 0])):
+        return None
+    coefficients = np.vstack([coefficients, np.zeros((6 - terms, 3))])
+    cover_mean = predicted.mean(axis=0)
+    # 이미지 전체의 곡면 값 (큰 행렬을 만들지 않도록 가로·세로를 따로 계산해 더한다)
+    u = (np.arange(width, dtype=np.float32) / max(width - 1, 1) * 2 - 1)[None, :, None]
+    v = (np.arange(height, dtype=np.float32) / max(height - 1, 1) * 2 - 1)[:, None, None]
+    c = coefficients.astype(np.float32)
+    correction = c[0] + c[1] * u + c[2] * v + c[3] * u * u + c[4] * v * v + c[5] * u * v - cover_mean.astype(np.float32)
+    # 가장자리로 맞춘 곡면이 가운데에서 지나치게 커지지 않도록 가장자리에서 본 범위 안으로 제한한다
+    low = (predicted - cover_mean).min(axis=0)
+    high = (predicted - cover_mean).max(axis=0)
+    return np.clip(correction, low, high).astype(np.float32)
+
+
+def paper_follows_lighting(
+    original_lab: np.ndarray,
+    correction: np.ndarray,
+    component: np.ndarray,
+    cover_lightness: float,
+    px_per_mm: float,
+) -> bool:
+    """조명 곡면(correction)의 밝기 변화를 종이도 따라가는지 본다 (덮개만 어두워진 것이 아닌지).
+
+    종이 안쪽(덩어리를 5mm 깎은 곳)을 10mm 칸으로 나눠 칸마다 고치기 전 밝기(L*)와 보정량의 중간값을 구한다
+    (글자는 중간값에서 빠진다). 조명은 밝기를 곱으로 바꾸므로, 덮개가 보정량만큼 어두워진 자리에서 종이는
+    보정량 × (종이 L*+16)/(덮개 L*+16) 만큼 어두워질 것으로 보고, 실제 종이 밝기가 이 기대값을 따라가는 비율을 맞춘다.
+    조명이면 비율이 0.4~1 (덮개 자체의 밝기 변화가 섞이면 1보다 작다), 덮개만 어두워졌으면 0 안팎이다.
+    """
+    erode_size = max(3, int(round(5 * px_per_mm)) | 1)
+    inner = cv2.erode(component, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_size, erode_size))) > 0
+    tile = max(4, int(round(10 * px_per_mm)))
+    height, width = inner.shape
+    lightness, amount = [], []
+    for y in range(0, height - tile + 1, tile):
+        for x in range(0, width - tile + 1, tile):
+            cell = inner[y:y + tile, x:x + tile]
+            # CASE: 칸 대부분이 종이 안쪽일 때만 쓴다 (종이 가장자리·여백이 섞인 칸은 뺀다)
+            if cell.mean() < 0.8:
+                continue
+            lightness.append(np.median(original_lab[y:y + tile, x:x + tile, 0][cell]))
+            amount.append(np.median(correction[y:y + tile, x:x + tile, 0][cell]))
+    lightness = np.array(lightness, dtype=np.float64)
+    amount = np.array(amount, dtype=np.float64)
+    # CASE: 종이 칸이 너무 적거나, 종이 안에서 보정량이 거의 같음 → 고쳐도 종이에 주는 영향이 작아 그대로 고친다
+    if len(amount) < 6 or np.ptp(amount) < 2.0:
+        return True
+    expected = amount * (np.median(lightness) + 16.0) / (cover_lightness + 16.0)
+    slope, intercept = np.polyfit(expected, lightness, 1)
+    residual = lightness - (slope * expected + intercept)
+    spread = 1.4826 * np.median(np.abs(residual - np.median(residual)))
+    keep = np.abs(residual) <= max(3.0 * spread, 1.0)
+    # CASE: 사진·표처럼 종이 밝기에서 크게 벗어난 칸이 있음 → 그 칸을 빼고 다시 맞춘다
+    if keep.sum() >= 6 and not keep.all():
+        slope = np.polyfit(expected[keep], lightness[keep], 1)[0]
+    return bool(slope >= LIGHTING_PAPER_FOLLOW_MIN)
 
 
 def estimate_background(work_bgr: np.ndarray, work_lab: np.ndarray, px_per_mm: float) -> BackgroundModel:
@@ -612,15 +796,23 @@ def remove_false_tears(
     여백과 종이 색이 비슷하면 종이 가장자리 질감 일부가 여백으로 잘못 잡혀 얕은 홈이 생긴다.
     진짜 찢어진 곳은 여백 색 그대로라서 여백 색과의 거리가 아주 작고, 잘못 잡힌 홈은 경계값 근처다.
     score_map이 있으면(색 차이가 작은 경우) 여백 거리 대신 종이 쪽으로 치우친 점수가 score_limit 미만인지로 판단한다.
+    종이 모양의 변을 따라 생기는 1~2픽셀 폭의 가는 틈은 찢어진 곳(접힌 모서리 등)과 이어 붙어 한 영역이 되면
+    영역의 색 판단을 흐리므로(경계 픽셀은 여백 거리가 커서 진짜 찢어진 곳까지 종이로 되돌림), 떼어 내고 판단한 뒤 되살린다.
     """
-    count, labels, stats, _ = cv2.connectedComponentsWithStats(missing, connectivity=8)
+    sliver_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    separated = cv2.morphologyEx(missing, cv2.MORPH_OPEN, sliver_kernel)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(separated, connectivity=8)
+    _, raw_labels, raw_stats, _ = cv2.connectedComponentsWithStats(missing, connectivity=8)
     kept = np.zeros_like(missing)
-    min_area_px = 10.0 * px_per_mm * px_per_mm
+    min_area_px = TEAR_MIN_AREA_MM2 * px_per_mm * px_per_mm
+    min_core_px = 2.0 * px_per_mm * px_per_mm
     for label in range(1, count):
-        # CASE: 작은 영역 → 무시
-        if stats[label, cv2.CC_STAT_AREA] < min_area_px:
-            continue
         region = labels == label
+        # 크기는 떼어 내기 전 영역으로 본다 (작은 홈은 떼어 내며 깎이면 기준보다 작아진다). 떼어 낸 뒤에도 2mm² 이상 남아야 한다
+        raw_area = raw_stats[raw_labels[region][0], cv2.CC_STAT_AREA]
+        # CASE: 작은 영역 → 무시
+        if raw_area < min_area_px or stats[label, cv2.CC_STAT_AREA] < min_core_px:
+            continue
         # CASE 1: 색 차이가 작은 경우 → 종이 쪽 점수가 여백 수준이면 찢어진 곳으로 인정
         if score_map is not None:
             is_tear = np.median(score_map[region]) < score_limit
@@ -630,7 +822,16 @@ def remove_false_tears(
         # CASE: 찢어진 곳 → 남긴다 (아니면 종이 질감이 여백으로 잘못 잡힌 것으로 보고 종이로 되돌린다)
         if is_tear:
             kept[region] = 255
-    return kept
+        # CASE: 영역 전체로는 아니지만, 여백 색이 확실한 부분이 영역의 30% 이상이고 넓음 → 그 부분만 찢어진 곳으로 인정
+        # (접혀 올라온 뒷면처럼 여백과 비슷한 어두운 종이가 찢어진 모서리와 붙어 한 영역이 된 경우.
+        #  종이 질감이 잘못 잡힌 홈은 여백 색이 확실한 부분이 흩어져 있어 해당하지 않는다)
+        elif score_map is None:
+            core = cv2.morphologyEx(((distance_map < 1.5) & region).astype(np.uint8) * 255, cv2.MORPH_OPEN, sliver_kernel)
+            core_area = int((core > 0).sum())
+            if core_area >= max(min_area_px, 0.3 * stats[label, cv2.CC_STAT_AREA]):
+                kept[core > 0] = 255
+    # 떼어 낼 때 깎인 찢어진 곳의 가장자리 1~2픽셀을 원래 영역 안에서 되살린다
+    return cv2.bitwise_and(missing, cv2.dilate(kept, sliver_kernel))
 
 
 def detect_overlap(
@@ -703,9 +904,11 @@ def detect_side_continuation(component: np.ndarray, sides: dict, px_per_mm: floa
     """
     contours, _ = cv2.findContours(component, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     points = max(contours, key=cv2.contourArea).reshape(-1, 2).astype(np.float64)
-    # 이미지 끝을 따라가는 외곽선 점은 빼고 본다 (이미지 끝에 걸려 잘린 문서를 겹침으로 오인하지 않도록)
+    # 이미지 끝에서 3mm 안의 외곽선 점은 빼고 본다 (이미지 끝에 걸려 잘린 문서를 겹침으로 오인하지 않도록.
+    # 문서가 이미지 끝에 살짝 걸리면 종이 끝이 이미지 끝 바로 안쪽을 따라 가늘게 보여, 변이 이어지는 것처럼 보인다)
     height, width = component.shape
-    inside_image = (points[:, 0] > 1) & (points[:, 1] > 1) & (points[:, 0] < width - 2) & (points[:, 1] < height - 2)
+    edge = max(2.0, 3.0 * px_per_mm)
+    inside_image = (points[:, 0] > edge) & (points[:, 1] > edge) & (points[:, 0] < width - 1 - edge) & (points[:, 1] < height - 1 - edge)
     points = points[inside_image]
     # CASE: 이미지 안쪽 외곽선 점이 거의 없음 → 판단하지 않음
     if len(points) < 20:
@@ -729,16 +932,38 @@ def detect_side_continuation(component: np.ndarray, sides: dict, px_per_mm: floa
             continue
         # 변 직선 가까이(30mm 이내)에 있는 외곽선만 이어짐으로 본다 (반대편 변 끝을 이어짐으로 오인하지 않도록)
         close = across <= 30.0 * px_per_mm
-        start_gap = (np.percentile(along[near], 1) - along[close].min()) / px_per_mm
-        end_gap = (along[close].max() - np.percentile(along[near], 99)) / px_per_mm
+        side_start = np.percentile(along[near], 1)
+        side_end = np.percentile(along[near], 99)
+        start_gap = (side_start - along[close].min()) / px_per_mm
+        end_gap = (along[close].max() - side_end) / px_per_mm
         start_neighbor, end_neighbor = neighbors[side]
-        for gap, neighbor in ((start_gap, start_neighbor), (end_gap, end_neighbor)):
+        beyond_start = close & (along < side_start)
+        beyond_end = close & (along > side_end)
+        for gap, neighbor, beyond, offsets in (
+            (start_gap, start_neighbor, beyond_start, side_start - along),
+            (end_gap, end_neighbor, beyond_end, along - side_end),
+        ):
             neighbor_line = sides.get(neighbor)
             neighbor_found = neighbor_line is not None and neighbor_line.valid
             # CASE: 이웃 변을 못 찾았는데 덩어리가 변 끝보다 한참 더 이어짐 → 다른 종이가 붙어 있음
-            if not neighbor_found and gap >= min_gap_mm:
+            # (단, 변 끝에서 비스듬히 크게 좁아지며 이어지면 같은 종이의 모양이다: 펼친 봉투 덮개처럼 뾰족한 부분)
+            if not neighbor_found and gap >= min_gap_mm and not tapers_from_side(offsets[beyond], across[beyond], px_per_mm):
                 return True, f"문서 변이 끝난 뒤에도 다른 종이가 이어짐 (약 {gap:.0f}mm)"
     return False, ""
+
+
+def tapers_from_side(offsets: np.ndarray, distances: np.ndarray, px_per_mm: float) -> bool:
+    """변 끝 너머로 이어진 외곽선이 변 끝에서 시작해 비스듬히 크게(24° 넘게) 벌어지는지 본다.
+
+    offsets: 변 끝에서 더 나아간 거리, distances: 변 직선에서 떨어진 거리 (픽셀).
+    펼친 봉투 덮개처럼 같은 종이가 좁아지는 모양은 변 끝(모서리)에서 시작해 크게 벌어진다.
+    붙어 있는 다른 종이의 변은 기울기 차이가 작아(2~10°) 거의 나란히 이어진다.
+    """
+    # CASE: 이어진 외곽선 점이 너무 적음 → 판단할 수 없어 좁아지는 모양으로 보지 않는다
+    if len(offsets) < 10 or np.ptp(offsets) < 3 * px_per_mm:
+        return False
+    slope, intercept = np.polyfit(offsets, distances, 1)
+    return bool(slope >= TAPER_MIN_SLOPE and abs(intercept) <= 3.0 * px_per_mm)
 
 
 def detect_outside_text(work_bgr: np.ndarray, quad: np.ndarray, sides: dict, px_per_mm: float) -> tuple:
@@ -778,10 +1003,24 @@ def detect_outside_text(work_bgr: np.ndarray, quad: np.ndarray, sides: dict, px_
     kernel_size = max(5, int(round(2.5 * px_per_mm)) | 1)
     blackhat = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size)))
     ink = ((blackhat > 25) & (outside > 0)).astype(np.uint8)
-    count, _, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
     min_piece_px = 0.15 * px_per_mm * px_per_mm
-    pieces = stats[1:, cv2.CC_STAT_AREA]
-    pieces = pieces[pieces >= min_piece_px]
+    large_enough = np.zeros(count, dtype=bool)
+    large_enough[1:] = stats[1:, cv2.CC_STAT_AREA] >= min_piece_px
+    # 글자는 옆 글자와 붙어 줄을 이루므로, 2.5mm 안에 다른 조각이 있는 조각만 센다
+    # (덮개 먼지·머리카락은 여기저기 흩어져 있어 세지 않는다)
+    gap_size = max(3, int(round(2.5 * px_per_mm)) * 2 + 1)
+    pieces_mask = large_enough[labels].astype(np.uint8)
+    groups_count, groups = cv2.connectedComponents(cv2.dilate(pieces_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (gap_size, gap_size))), connectivity=8)
+    pieces_per_group = np.zeros(groups_count, dtype=np.int64)
+    piece_group = np.zeros(count, dtype=np.int64)
+    for label in np.where(large_enough)[0]:
+        x, y = stats[label, cv2.CC_STAT_LEFT], stats[label, cv2.CC_STAT_TOP]
+        piece_pixels = labels[y:y + stats[label, cv2.CC_STAT_HEIGHT], x:x + stats[label, cv2.CC_STAT_WIDTH]] == label
+        piece_group[label] = groups[y:y + stats[label, cv2.CC_STAT_HEIGHT], x:x + stats[label, cv2.CC_STAT_WIDTH]][piece_pixels][0]
+        pieces_per_group[piece_group[label]] += 1
+    clustered = large_enough & (pieces_per_group[piece_group] >= 2)
+    pieces = stats[clustered, cv2.CC_STAT_AREA]
     ink_area_mm2 = float(pieces.sum()) / (px_per_mm * px_per_mm)
     # CASE: 글자 조각이 여럿이고 잉크 양도 많음 → 문서 밖에 글자가 있는 다른 종이
     if len(pieces) >= 20 and ink_area_mm2 >= 30.0:
@@ -889,13 +1128,186 @@ def detect_foreign_edges(component: np.ndarray, sides: dict, px_per_mm: float) -
     return False, ""
 
 
-def detect_paper(work_bgr: np.ndarray, px_per_mm: float, shadow_min_width_mm: float) -> PaperDetection:
-    """작업 이미지에서 종이를 찾는다."""
+def image_edge_line(lab: np.ndarray, side: str, depth: int) -> np.ndarray:
+    """이미지 끝(side)에서 depth번째 안쪽 줄의 픽셀들 (Lab, N×3)."""
+    # CASE: 위쪽 끝 → 위에서 depth번째 가로줄
+    if side == "top":
+        return lab[depth]
+    # CASE: 아래쪽 끝 → 아래에서 depth번째 가로줄
+    if side == "bottom":
+        return lab[lab.shape[0] - 1 - depth]
+    # CASE: 왼쪽 끝 → 왼쪽에서 depth번째 세로줄
+    if side == "left":
+        return lab[:, depth]
+    # CASE: 오른쪽 끝 → 오른쪽에서 depth번째 세로줄
+    return lab[:, lab.shape[1] - 1 - depth]
+
+
+def find_scanner_strips(work_bgr: np.ndarray, px_per_mm: float) -> dict:
+    """이미지 끝에 스캐너 유리 바깥이 찍힌 어둡고 고른 띠가 있는지 찾는다.
+
+    돌려주는 값: 이미지 끝 이름 → (띠 폭(픽셀), 띠 바로 안쪽 덮개 색 BGR). 띠가 없으면 빈 사전.
+    띠로 보는 조건:
+    - 그 끝의 줄들이 처음부터 어둡고(L 40 미만) 고르게 같은 색이다 (종이가 걸린 줄은 고르지 않다)
+    - 띠가 끝난 바로 안쪽 색이 다른 이미지 끝(덮개)의 색과 같고, 띠 색과는 확실히 다르다
+      (덮개 자체가 검정이면 띠와 안쪽 색이 같아 띠로 보지 않는다)
+    """
+    lab = to_lab(cv2.GaussianBlur(work_bgr, (0, 0), 1.0))
+    height, width = lab.shape[:2]
+    outer_colors = {side: np.median(image_edge_line(lab, side, 0), axis=0) for side in SIDES}
+    strips = {}
+    for side in SIDES:
+        outer = outer_colors[side]
+        # CASE: 가장 바깥 줄이 어둡지 않음 → 띠 아님
+        if outer[0] >= 40.0:
+            continue
+        side_length = height if side in ("top", "bottom") else width
+        limit = min(int(SCANNER_STRIP_MAX_MM * px_per_mm), side_length // 4)
+        depth = 0
+        while depth < limit:
+            same_color = np.linalg.norm(image_edge_line(lab, side, depth) - outer, axis=1) < 12.0
+            # CASE: 띠 색과 다른 픽셀이 10% 넘게 나옴 → 띠가 끝남
+            if same_color.mean() < 0.9:
+                break
+            depth += 1
+        # CASE: 띠가 너무 얇거나, 찾는 폭 끝까지 이어짐(덮개 자체가 어두움) → 띠 아님
+        if depth < 2 or depth >= limit:
+            continue
+        inner_start = depth + max(2, int(round(0.3 * px_per_mm)))
+        inner_end = min(inner_start + max(2, int(round(1.0 * px_per_mm))), side_length // 2)
+        inner_lab = np.median(np.concatenate([image_edge_line(lab, side, index) for index in range(inner_start, inner_end)]), axis=0)
+        other_colors = [outer_colors[other] for other in SIDES if other != side]
+        matches_cover = min(np.linalg.norm(inner_lab - color) for color in other_colors) < 12.0
+        # CASE: 띠 안쪽이 다른 끝의 덮개 색과 같고 띠와는 확실히 다름 → 스캐너 유리 바깥 띠
+        if matches_cover and np.linalg.norm(inner_lab - outer) > 15.0:
+            inner_pixels = [image_edge_line_bgr(work_bgr, side, index) for index in range(inner_start, inner_end)]
+            strips[side] = (inner_start, tuple(int(value) for value in np.median(np.concatenate(inner_pixels), axis=0)))
+    return strips
+
+
+def image_edge_line_bgr(work_bgr: np.ndarray, side: str, depth: int) -> np.ndarray:
+    """이미지 끝(side)에서 depth번째 안쪽 줄의 픽셀들 (BGR, N×3)."""
+    # CASE: 위쪽 끝 → 위에서 depth번째 가로줄
+    if side == "top":
+        return work_bgr[depth]
+    # CASE: 아래쪽 끝 → 아래에서 depth번째 가로줄
+    if side == "bottom":
+        return work_bgr[work_bgr.shape[0] - 1 - depth]
+    # CASE: 왼쪽 끝 → 왼쪽에서 depth번째 세로줄
+    if side == "left":
+        return work_bgr[:, depth]
+    # CASE: 오른쪽 끝 → 오른쪽에서 depth번째 세로줄
+    return work_bgr[:, work_bgr.shape[1] - 1 - depth]
+
+
+def hide_scanner_strips(work_bgr: np.ndarray, px_per_mm: float) -> np.ndarray:
+    """이미지 끝의 스캐너 띠(유리 바깥이 찍힌 검은 띠)를 바로 안쪽 덮개 색으로 덮은 이미지를 돌려준다.
+
+    띠를 그대로 두면 여백 색을 띠 색으로 잘못 알거나, 띠를 문서 옆의 다른 종이로 오인한다.
+    띠가 없으면 원래 이미지를 그대로 돌려준다.
+    """
+    strips = find_scanner_strips(work_bgr, px_per_mm)
+    # CASE: 띠가 없음
+    if not strips:
+        return work_bgr
+    cleaned = work_bgr.copy()
+    for side, (width, cover_bgr) in strips.items():
+        # CASE: 위쪽 끝의 띠 → 위에서부터 width줄
+        if side == "top":
+            cleaned[:width] = cover_bgr
+        # CASE: 아래쪽 끝의 띠
+        elif side == "bottom":
+            cleaned[-width:] = cover_bgr
+        # CASE: 왼쪽 끝의 띠
+        elif side == "left":
+            cleaned[:, :width] = cover_bgr
+        # CASE: 오른쪽 끝의 띠
+        else:
+            cleaned[:, -width:] = cover_bgr
+    return cleaned
+
+
+def detection_from_shadow_anchor(
+    anchor: ShadowAnchor,
+    work_lab: np.ndarray,
+    background: BackgroundModel,
+    correction: np.ndarray | None,
+    px_per_mm: float,
+) -> PaperDetection | None:
+    """그림자를 기준으로 찾은 네 변으로 문서 찾기 결과를 만든다. 네 변으로 모양을 만들 수 없으면 None."""
+    quad = build_quad(anchor.lines)
+    # CASE: 네 변으로 종이 모양을 만들 수 없음
+    if quad is None:
+        return None
+    shape = work_lab.shape[:2]
+    paper_mask = polygon_to_mask(quad, shape)
+    erode_size = max(3, int(round(5 * px_per_mm)) | 1)
+    inner = cv2.erode(paper_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_size, erode_size)))
+    paper_lab = np.median(work_lab[(inner if inner.any() else paper_mask) > 0], axis=0)
+    corner_of = {"top": (0, 1), "right": (1, 2), "bottom": (2, 3), "left": (3, 0)}
+    sides = {}
+    for side, line in anchor.lines.items():
+        first, second = corner_of[side]
+        length_mm = float(np.linalg.norm(quad[first] - quad[second])) / px_per_mm
+        is_shadow = side == anchor.shadow_side
+        sides[side] = SideLine(
+            side=side,
+            line=line,
+            angle_deg=side_angle_deg(line.direction, side),
+            inlier_ratio=1.0,
+            span_mm=length_mm,
+            length_mm=length_mm,
+            valid=True,
+            refined=True,
+            has_shadow=is_shadow,
+            shadow_width_mm=anchor.shadow_width_mm if is_shadow else 0.0,
+            transition_width_mm=anchor.shadow_width_mm if is_shadow else 0.0,
+        )
+    # 그림자 띠 (종이 바깥 부분): 그림자 아래 글자를 찾고, 남긴 그림자를 여백으로 세지 않는 데 쓴다
+    band_size = max(3, int(round(1.0 * px_per_mm)) | 1)
+    shadow_band = cv2.dilate(anchor.shadow_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (band_size, band_size)))
+    shadow_band = cv2.bitwise_and(shadow_band, cv2.bitwise_not(paper_mask))
+    return PaperDetection(
+        paper_mask=paper_mask,
+        component_mask=cv2.bitwise_or(paper_mask, shadow_band),
+        sides=sides,
+        quad=quad,
+        coarse_angle_deg=anchor.angle_deg,
+        paper_lab=paper_lab,
+        background=background,
+        edge_band_masks={anchor.shadow_side: shadow_band},
+        transition_band_masks={anchor.shadow_side: shadow_band},
+        shape_reliable=True,
+        lab_correction=correction,
+        shadow_anchored=True,
+    )
+
+
+def detect_paper(work_bgr: np.ndarray, px_per_mm: float, shadow_min_width_mm: float, shadow_anchor_below_score: float = 0.0) -> PaperDetection:
+    """작업 이미지에서 종이를 찾는다.
+
+    shadow_anchor_below_score: 종이·여백 색 차이 점수가 이보다 작으면(색으로는 종이를 가려내기 어려움) 한 변 그림자(경계선)를
+    기준으로도 찾아 보고, 네 변을 확실히 찾았으면 그 결과를 쓴다 (흰 덮개 위 흰 종이). 0이면 하지 않는다.
+    """
     rng = np.random.default_rng(12345)
+    # 이미지 끝의 스캐너 띠는 덮개 색으로 덮고 찾는다
+    work_bgr = hide_scanner_strips(work_bgr, px_per_mm)
     smooth_bgr = cv2.GaussianBlur(work_bgr, (0, 0), 1.0)
     work_lab = to_lab(smooth_bgr)
     background = estimate_background(work_bgr, work_lab, px_per_mm)
+    correction = lighting_correction(work_lab, background.mean_lab, px_per_mm)
+    original_lab, original_background = work_lab, background
+    # CASE: 조명이 고르지 않음 → 덮개 색 변화를 이미지 전체에서 빼 평평하게 한 뒤 여백 색부터 다시 알아낸다
+    # (한쪽이 어두워진 덮개가 종이 색과 비슷해져 종이로 잡히는 것을 막는다)
+    if correction is not None:
+        work_lab = work_lab - correction
+        background = estimate_background(work_bgr, work_lab, px_per_mm)
     component, background_distance_map, other_blobs = segment_paper(work_lab, background, px_per_mm)
+    # CASE: 고쳐서 찾은 종이가 그 밝기 변화를 따라가지 않음 → 조명이 아니라 덮개만 어두워진 것이므로 고치지 않고 다시 찾는다
+    if correction is not None and not paper_follows_lighting(original_lab, correction, component, original_background.mean_lab[0], px_per_mm):
+        correction = None
+        work_lab, background = original_lab, original_background
+        component, background_distance_map, other_blobs = segment_paper(work_lab, background, px_per_mm)
 
     erode_size = max(3, int(round(5 * px_per_mm)) | 1)
     inner = cv2.erode(component, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_size, erode_size)))
@@ -986,7 +1398,7 @@ def detect_paper(work_bgr: np.ndarray, px_per_mm: float, shadow_min_width_mm: fl
     # CASE: 그래도 없으면 문서 밖에 글자가 보이는지 확인 (여백과 색이 비슷한 종이)
     if not overlap:
         overlap, overlap_detail = detect_outside_text(work_bgr, quad, sides, px_per_mm)
-    return PaperDetection(
+    detection = PaperDetection(
         paper_mask=paper_mask,
         component_mask=component,
         sides=sides,
@@ -1000,4 +1412,15 @@ def detect_paper(work_bgr: np.ndarray, px_per_mm: float, shadow_min_width_mm: fl
         edge_band_masks=edge_band_masks,
         transition_band_masks=transition_band_masks,
         shape_reliable=shape_reliable,
+        lab_correction=correction,
     )
+    # CASE: 종이·여백 색이 거의 같음 → 한 변 그림자(경계선)를 기준으로 찾아 보고, 확실히 찾았으면 그 결과를 쓴다
+    if background.paper_score < shadow_anchor_below_score:
+        notes = {}
+        anchor = find_paper_by_shadow(work_lab, px_per_mm, notes)
+        anchored = None if anchor is None else detection_from_shadow_anchor(anchor, work_lab, background, correction, px_per_mm)
+        # CASE: 그림자 기준으로 네 변을 찾음 → 그 결과를 쓴다
+        if anchored is not None:
+            return anchored
+        detection.shadow_anchor_note = notes.get("reason", "네 변으로 종이 모양을 만들 수 없음")
+    return detection

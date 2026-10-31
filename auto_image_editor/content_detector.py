@@ -21,6 +21,16 @@ from .crop_planner import make_rotated_frame
 from .geometry import invert_affine, transform_points
 
 INK_THRESHOLD = 18  # 주변보다 이만큼 어두우면 잉크로 본다 (0~255)
+# 색 채널(파랑·초록·빨강) 하나라도 주변보다 이만큼 어두우면 잉크로 본다.
+# 회색 밝기로는 종이와 거의 같은 색 잉크(주황 종이 위 회색·하늘색 줄 등)를 놓치기 때문이다. 잡음에 덜 흔들리도록 회색 기준보다 높다
+COLOR_INK_THRESHOLD = 22
+# 색 채널로 잉크를 찾을 때 주변 밝기를 '종이 색 + 이 값'까지만 친다 (종이보다 밝은 덮개가 종이 끝을 잉크처럼 보이게 하지 않도록)
+COLOR_PAPER_CAP = 10
+# 가장자리 띠 안의 잉크가 덩어리 바깥(여백)에서 이 거리(mm) 안에 있으면 글자로 보지 않는다
+# (종이 끝에 붙은 덮개 먼지·머리카락, 휜 변 끝의 가는 종이 조각. 그림자 아래 글자는 그림자 진 종이 안에 있어 여백에 닿지 않는다)
+BAND_INK_COVER_GAP_MM = 0.3
+# 단, 종이 안쪽 잉크와 이 거리(mm) 안으로 이어지면 종이 끝까지 이어진 내용(끝이 잘린 표 선·글자)으로 보고 남긴다
+BAND_INK_LINK_MM = 0.5
 
 # 작고 외딴 점: 이보다 작고(mm²) 주변 SPECK_GAP_MM 안에 점이 아닌 잉크가 없으면 글자로 보지 않는다
 SPECK_MAX_AREA_MM2 = 0.3
@@ -75,6 +85,25 @@ def remove_isolated_specks(
     return result
 
 
+def remove_ink_touching(ink: np.ndarray, forbidden: np.ndarray, rescue: np.ndarray | None = None) -> np.ndarray:
+    """forbidden 영역에 한 픽셀이라도 닿은 잉크 덩어리를 통째로 지운다.
+
+    rescue가 있으면, forbidden에 닿았더라도 rescue 영역에도 닿은 덩어리는 남긴다.
+    """
+    count, labels = cv2.connectedComponents(ink, connectivity=8)
+    # CASE: 잉크가 없음
+    if count <= 1:
+        return ink
+    touching = np.unique(labels[(forbidden > 0) & (ink > 0)])
+    # CASE: 살려 줄 영역이 있음 → 거기에 닿은 덩어리는 지울 목록에서 뺀다
+    if rescue is not None:
+        touching = np.setdiff1d(touching, np.unique(labels[(rescue > 0) & (ink > 0)]))
+    keep = np.ones(count, dtype=bool)
+    keep[0] = False
+    keep[touching] = False
+    return (keep[labels] * 255).astype(np.uint8)
+
+
 def make_line_kernel(direction: np.ndarray, length_px: int) -> np.ndarray:
     """변 방향(direction)으로 비스듬히 놓인 1픽셀 두께 직선 커널을 만든다.
 
@@ -103,10 +132,12 @@ def detect_content_points(
     edge_band_masks: dict,
     paper_angle_deg: float,
     px_per_mm: float,
+    component_mask: np.ndarray | None = None,
 ) -> np.ndarray:
     """문서 안 글자들을 감싸는 볼록 껍질 점들(원본 작업 좌표)을 돌려준다. 글자가 없으면 빈 배열.
 
     작업 이미지를 돌리지 않고 기울어진 원래 모습 그대로에서 잉크를 찾고, 잉크 표시만 바로 세운 좌표로 옮긴다.
+    component_mask: 여백과 다른 색으로 잡힌 덩어리 (종이 + 그림자 등). 있으면 가장자리 띠 잉크 중 덩어리 바깥(여백)에 닿은 것을 뺀다
     """
     frame = make_rotated_frame(paper_mask.shape, paper_angle_deg)
     inverse_linear = np.linalg.inv(frame.matrix[:, :2])
@@ -127,11 +158,34 @@ def detect_content_points(
     # 이미지 테두리 밖은 테두리 픽셀을 이어 붙여 계산한다 (이미지 끝에 걸린 얇은 여백 줄이 글자처럼 잡히지 않게)
     pad = long_size
     gray_padded = cv2.copyMakeBorder(gray, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
-    blackhat = cv2.morphologyEx(
-        gray_padded, cv2.MORPH_BLACKHAT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
-    )[pad:-pad, pad:-pad]
-    ink_original = ((blackhat > INK_THRESHOLD) & (paper_inner > 0)).astype(np.uint8) * 255
+    ink_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
+    blackhat = cv2.morphologyEx(gray_padded, cv2.MORPH_BLACKHAT, ink_kernel)[pad:-pad, pad:-pad]
+    dark = blackhat > INK_THRESHOLD
+    # 색 채널마다 블랙햇(닫기 - 원래)을 구해 가장 큰 값 (회색 밝기로는 종이와 비슷한 색 잉크용).
+    # 닫기 전에 채널마다 밝기를 종이 색 + COLOR_PAPER_CAP 까지만 남겨, 종이보다 밝은 덮개 옆의 종이 끝(찢어진 이빨 등)이
+    # 잉크처럼 보이지 않게 한다 (주황 종이는 회색 덮개보다 파랑 채널이 훨씬 어둡다).
+    # 닫기(팽창 후 침식)라 넓고 어두운 곳(이미지 끝에 걸린 문서 옆 덮개 등)은 글자로 보지 않는다
+    paper_pixels = work_bgr[paper_inner > 0]
+    # CASE: 종이 안쪽이 있을 때만 (아주 작은 문서는 건너뜀)
+    if len(paper_pixels) > 0:
+        paper_reference = np.median(paper_pixels[:: max(1, len(paper_pixels) // 50000)], axis=0)
+        cap = np.clip(paper_reference + COLOR_PAPER_CAP, 0, 255).astype(np.uint8)
+        capped = np.minimum(cv2.copyMakeBorder(work_bgr, pad, pad, pad, pad, cv2.BORDER_REPLICATE), cap)
+        color_blackhat = cv2.morphologyEx(capped, cv2.MORPH_BLACKHAT, ink_kernel)[pad:-pad, pad:-pad]
+        dark |= color_blackhat.max(axis=2) > COLOR_INK_THRESHOLD
+    ink_original = (dark & (paper_inner > 0)).astype(np.uint8) * 255
     ink = cv2.warpAffine(ink_original, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
+
+    # 덩어리 바깥(여백)과 그 둘레 0.3mm: 가장자리 띠에서 여기에 닿은 잉크는 글자가 아니다.
+    # 단, 종이 안쪽 잉크와 0.5mm 안으로 이어진 잉크는 종이 끝까지 이어진 내용(끝이 잘린 표 선 등)이라 남긴다
+    cover_near = None
+    inner_ink_near = None
+    # CASE: 덩어리 마스크가 있을 때만
+    if component_mask is not None:
+        gap_size = max(3, int(round(BAND_INK_COVER_GAP_MM * px_per_mm)) * 2 + 1)
+        cover_near = cv2.dilate((component_mask == 0).astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (gap_size, gap_size)))
+        link_size = max(3, int(round(BAND_INK_LINK_MM * px_per_mm)) * 2 + 1)
+        inner_ink_near = cv2.dilate(ink_original, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (link_size, link_size)))
 
     # 종이 바로 바깥 띠(그림자 등) 안의 글자: 그림자는 변을 따라 길게 이어지므로 변 방향 긴 커널로 닫으면 그림자는 남고 글자만 빠진다
     height, width = gray.shape
@@ -158,6 +212,10 @@ def detect_content_points(
         band_blackhat = cv2.morphologyEx(gray_padded[y0:y1 + 2 * pad, x0:x1 + 2 * pad], cv2.MORPH_BLACKHAT, kernel)[pad:-pad, pad:-pad]
         band_ink_original = np.zeros_like(gray)
         band_ink_original[y0:y1, x0:x1] = ((band_blackhat > INK_THRESHOLD) & (band_original[y0:y1, x0:x1] > 0)).astype(np.uint8) * 255
+        # CASE: 덩어리 마스크가 있음 → 여백에 닿은 띠 잉크(종이 끝에 붙은 먼지·머리카락, 휜 변 끝의 가는 종이)는 지운다
+        # (종이 안쪽 잉크와 이어진 것은 종이 끝까지 이어진 내용이라 남긴다)
+        if cover_near is not None:
+            band_ink_original = remove_ink_touching(band_ink_original, cover_near, inner_ink_near)
 
         band_rotated = cv2.warpAffine(band_original, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
         band_ink = cv2.warpAffine(band_ink_original, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)

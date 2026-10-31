@@ -29,7 +29,7 @@ import cv2
 import numpy as np
 
 from auto_image_editor.crop_planner import plan_crop_at_angle
-from auto_image_editor.geometry import transform_points
+from auto_image_editor.geometry import invert_affine, transform_points
 from auto_image_editor.image_io import read_image
 from auto_image_editor.numbering_reader import NumberingReader
 from auto_image_editor.paper_detector import polygon_to_mask
@@ -40,9 +40,8 @@ from auto_image_editor.settings import STATUS_DONE, STATUS_REVIEW, Settings
 ANGLE_TOLERANCE_DEG = 1.0
 TIGHTNESS_TOLERANCE_MM = 1.5
 PAPER_CUT_LIMIT_MM = 3.0  # 내용이 잘리지 않는다면 종이는 이만큼까지만 잘라도 된다 (참고 지표)
-# 정답 자르기에 남는 여백이 기준(설정 margin_review_mm)에서 이 폭 안이면 완료·검수필요 어느 쪽도 정답으로 본다
-# (프로그램은 찾은 종이 외곽으로, 정답은 진짜 종이 외곽으로 재므로 기준 근처에서는 갈릴 수 있다)
-MARGIN_AMBIGUOUS_MM = 0.3
+# 종이와 여백 색 차이가 이보다 작고 그림자·경계선도 없으면 사람 눈으로도 문서 외곽을 알 수 없다 (검수필요가 정답)
+INVISIBLE_OUTLINE_DELTA_E = 2.0
 
 _reader = None
 
@@ -54,6 +53,64 @@ def get_reader() -> NumberingReader:
     if _reader is None:
         _reader = NumberingReader(threads=1)
     return _reader
+
+
+def truth_numbering_points(truth: dict) -> list:
+    """정답 넘버링 잉크를 감싸는 점들: 잉크 볼록 껍질이 있으면 그것, 없으면(예전 정답) 잉크 영역 네 꼭짓점.
+
+    네 꼭짓점은 기울어진 직사각형이라 기울어 찍힌 도장에서 모서리가 실제 잉크보다 튀어나와 1mm 여백을 작게 잰다.
+    """
+    hull = truth["numbering"].get("hull")
+    # CASE 1: 잉크 볼록 껍질이 있음
+    if hull:
+        return hull
+    # CASE 2: 예전 정답 (네 꼭짓점만 있음)
+    return truth["numbering"]["box"]
+
+
+def truth_shadow_polygons(truth: dict) -> list:
+    """정답의 그림자 다각형 목록 (첫 번째 그림자 + 이웃한 변의 두 번째 그림자)."""
+    polygons = []
+    # CASE: 첫 번째 그림자가 있음
+    if truth.get("shadow") and len(truth["shadow"]["polygon"]):
+        polygons.append(truth["shadow"]["polygon"])
+    polygons.extend(polygon for polygon in truth.get("extra_shadows", []) if len(polygon))
+    return polygons
+
+
+def outline_invisible(truth: dict) -> bool:
+    """종이와 여백 색이 거의 같고(ΔE 2 미만) 그림자·경계선도 없어 문서 외곽을 알 수 없는 이미지인지 (흰 덮개 위 흰 종이 등)."""
+    options = truth["options"]
+    return (
+        truth["paper_background_delta_e"] < INVISIBLE_OUTLINE_DELTA_E
+        and not options.get("shadow_side")
+        and not options.get("outline_shadow")
+    )
+
+
+def stamp_zone_position(truth: dict, settings: Settings) -> str:
+    """정답 넘버링 중심이 문서 모서리 구역(오른쪽 25% × 아래 15%) 안인지 본다.
+
+    돌려주는 값: "inside"(안) / "outside"(밖) / "border"(경계 2mm 안팎이라 어느 쪽으로 판단해도 됨)
+    작은 문서(영수증 등)에서는 모서리 구역도 작아져, 종이 끝에서 조금 떨어진 도장이 구역 밖이 될 수 있다.
+    """
+    angle = np.radians(truth["paper_angle_deg"])
+    # 종이 기울기만큼 되돌려 바로 세운 좌표 (회전 중심은 상관없음)
+    unrotate = np.array([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]])
+    paper = np.asarray(truth["paper_polygon"], dtype=np.float64) @ unrotate.T
+    center = np.asarray(truth["numbering"]["box"], dtype=np.float64).mean(axis=0) @ unrotate.T
+    px_per_mm = truth.get("dpi", 300) / 25.4
+    x0, y0 = paper.min(axis=0)
+    x1, y1 = paper.max(axis=0)
+    zone_x0 = x1 - settings.numbering_zone_width_ratio * (x1 - x0)
+    zone_y0 = y1 - settings.numbering_zone_height_ratio * (y1 - y0)
+    # 모서리 구역 왼쪽·위쪽 경계에서 안쪽(+)으로 떨어진 거리 (mm)
+    inside_mm = min(center[0] - zone_x0, center[1] - zone_y0) / px_per_mm
+    # CASE 1: 경계 근처
+    if abs(inside_mm) < 2.0:
+        return "border"
+    # CASE 2: 안 / 밖
+    return "inside" if inside_mm > 0 else "outside"
 
 
 def oracle_sides(truth: dict, loaded, settings: Settings) -> tuple:
@@ -68,12 +125,12 @@ def oracle_sides(truth: dict, loaded, settings: Settings) -> tuple:
 
     paper = polygon_to_mask(transform_points(to_work, truth["paper_polygon"]), work_bgr.shape[:2])
     # CASE: 그림자가 있으면 그림자 영역은 종이에서 뺀다
-    if truth.get("shadow"):
-        shadow = polygon_to_mask(transform_points(to_work, truth["shadow"]["polygon"]), work_bgr.shape[:2])
+    for polygon in truth_shadow_polygons(truth):
+        shadow = polygon_to_mask(transform_points(to_work, polygon), work_bgr.shape[:2])
         paper = cv2.bitwise_and(paper, cv2.bitwise_not(shadow))
     words = np.array(truth["words"], dtype=np.float64).reshape(-1, 2) if truth["words"] else np.zeros((0, 2))
     content = transform_points(to_work, words) if len(words) else None
-    numbering = transform_points(to_work, truth["numbering"]["box"])
+    numbering = transform_points(to_work, truth_numbering_points(truth))
     plan = plan_crop_at_angle(paper, content, numbering, truth["paper_angle_deg"], work_px_per_mm, settings.numbering_margin_mm)
     return plan, mapping
 
@@ -103,10 +160,10 @@ def truth_paper_masks(truth: dict, mapping: ScaleMapping, work_shape: tuple) -> 
     paper_without_shadow = paper
     paper_with_shadow = paper
     # CASE: 그림자가 있음 → 그림자를 종이에서 뺀 것과 종이에 더한 것을 따로 만든다
-    if truth.get("shadow"):
-        shadow = polygon_to_mask(transform_points(to_work, truth["shadow"]["polygon"]), work_shape)
-        paper_without_shadow = cv2.bitwise_and(paper, cv2.bitwise_not(shadow))
-        paper_with_shadow = cv2.bitwise_or(paper, shadow)
+    for polygon in truth_shadow_polygons(truth):
+        shadow = polygon_to_mask(transform_points(to_work, polygon), work_shape)
+        paper_without_shadow = cv2.bitwise_and(paper_without_shadow, cv2.bitwise_not(shadow))
+        paper_with_shadow = cv2.bitwise_or(paper_with_shadow, shadow)
     return paper_without_shadow, paper_with_shadow
 
 
@@ -121,13 +178,32 @@ def paper_cut_depth_mm(paper: np.ndarray, result, mapping: ScaleMapping, work_px
     return float(distance_to_crop[cut_paper].max() / work_px_per_mm)
 
 
-def result_margin_mm(paper_with_shadow: np.ndarray, result, mapping: ScaleMapping, work_px_per_mm: float) -> float:
-    """결과에 남은 여백(진짜 종이·그림자가 아닌 곳, 원본 밖을 채운 부분 포함)이 종이에서 가장 멀리 떨어진 거리(mm)."""
+def oracle_crop_polygon(plan) -> np.ndarray:
+    """정답 자르기 영역의 네 꼭짓점 (원본 작업 좌표, 원본 밖으로 나갈 수 있음)."""
+    x0, y0, x1, y1 = plan.rect
+    return transform_points(invert_affine(plan.frame.matrix), [[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+
+
+def result_margin_mm(
+    paper_with_shadow: np.ndarray,
+    result,
+    mapping: ScaleMapping,
+    work_px_per_mm: float,
+    unavoidable_polygon: np.ndarray | None = None,
+) -> float:
+    """결과에 남은 여백(진짜 종이·그림자가 아닌 곳, 원본 밖을 채운 부분 포함)이 종이에서 가장 멀리 떨어진 거리(mm).
+
+    unavoidable_polygon(정답 자르기 영역, 원본 작업 좌표)을 주면 그 안도 여백으로 세지 않아,
+    정답대로 잘라도 남는 여백(문서 모양 때문에 어쩔 수 없는 여백, 원본 밖을 채운 쐐기 포함)을 뺀 '피할 수 있었던 여백'을 잰다.
+    """
     crop_points = transform_points(mapping.full_to_work, result.geometry["crop_polygon"])
     height, width = paper_with_shadow.shape
     # 자르기 영역이 원본 밖으로 나갈 수 있어 그만큼 넓힌 판에서 잰다
     pad = int(np.ceil(max(0.0, -crop_points.min(), crop_points[:, 0].max() - width, crop_points[:, 1].max() - height))) + 2
     allowed = cv2.copyMakeBorder(paper_with_shadow, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0)
+    # CASE: 정답 자르기 영역을 받음 → 넓힌 판 좌표로 옮겨 그 안(원본 밖 포함)도 여백이 아닌 곳으로 칠한다
+    if unavoidable_polygon is not None:
+        cv2.fillPoly(allowed, [np.round(np.asarray(unavoidable_polygon) + pad).astype(np.int32)], 255)
     crop = polygon_to_mask(crop_points + pad, allowed.shape)
     margin = (crop > 0) & (allowed == 0)
     # CASE: 남은 여백이 없음
@@ -194,7 +270,7 @@ def evaluate_one(image_path: str, failure_dir: str | None) -> dict:
     record["words_ok"] = cut_words == 0
 
     margin_px = settings.numbering_margin_mm * loaded.dpi / 25.4
-    numbering_corners = transform_points(matrix, truth["numbering"]["box"])
+    numbering_corners = transform_points(matrix, truth_numbering_points(truth))
     margins = [
         numbering_corners[:, 0].min(),
         numbering_corners[:, 1].min(),
@@ -218,28 +294,36 @@ def evaluate_one(image_path: str, failure_dir: str | None) -> dict:
     paper_without_shadow, paper_with_shadow = truth_paper_masks(truth, mapping, work_shape)
     record["paper_cut_mm"] = round(paper_cut_depth_mm(paper_without_shadow, result, mapping, work_px_per_mm), 2)
     record["paper_cut_ok"] = record["paper_cut_mm"] <= PAPER_CUT_LIMIT_MM
-    # 여백: 완료 파일에는 기준 이상 남으면 안 된다. 정답 자르기에도 기준 이상 남는 문서는 검수필요가 정답이다
+    # 여백 (요구사항 2026-10-31): 찢어진 모서리·사다리꼴 날개·펼친 봉투 덮개처럼 문서 모양 때문에 정답대로 잘라도 남는 여백은
+    # 남긴 채 완료가 정답이다. 완료 파일에는 그보다 더 남긴 여백(문서를 잘못 찾아 생긴 여백)이 기준 이상이면 안 된다
     record["margin_mm"] = round(result_margin_mm(paper_with_shadow, result, mapping, work_px_per_mm), 2)
-    record["margin_ok"] = result.status != STATUS_DONE or record["margin_mm"] < settings.margin_review_mm
     oracle_margin = margin_depth_mm(paper_with_shadow, plan.frame, plan.rect, work_px_per_mm)
     record["oracle_margin_mm"] = round(oracle_margin, 2)
-    margin_needs_review = oracle_margin >= settings.margin_review_mm + MARGIN_AMBIGUOUS_MM
-    margin_either = abs(oracle_margin - settings.margin_review_mm) < MARGIN_AMBIGUOUS_MM
+    record["avoidable_margin_mm"] = round(result_margin_mm(paper_with_shadow, result, mapping, work_px_per_mm, oracle_crop_polygon(plan)), 2)
+    record["margin_ok"] = result.status != STATUS_DONE or record["avoidable_margin_mm"] < settings.margin_review_mm
+    zone = stamp_zone_position(truth, settings)
+    record["stamp_zone"] = zone
 
-    # 결과 분류: 넘버링이 거의 안 보이는 경우는 검수 폴더로 가도 정답으로 본다
-    if truth["numbering"]["hard"]:
-        record["status_ok"] = (result.status == STATUS_DONE and numbering_correct and not margin_needs_review) or result.status == STATUS_REVIEW
+    invisible = outline_invisible(truth)
+    # 결과 분류
+    # CASE: 문서 외곽을 알 수 없음 (색이 거의 같고 그림자·경계선 없음) → 검수필요가 정답
+    if invisible:
+        record["status_ok"] = result.status == STATUS_REVIEW
+        numbering_requirement = True
+    # CASE: 넘버링이 거의 안 보임 → 검수 폴더로 가도 정답으로 본다
+    elif truth["numbering"]["hard"]:
+        record["status_ok"] = (result.status == STATUS_DONE and numbering_correct) or result.status == STATUS_REVIEW
         numbering_requirement = True
     # CASE: 넘버링이 우측 하단이 아님 → 우측 하단만 찾으므로 "넘버링 미인식"으로 검수 폴더에 가야 정답
     elif options.get("stamp_position", "bottom_right") != "bottom_right":
         record["status_ok"] = result.status == STATUS_REVIEW
         numbering_requirement = True
-    # CASE: 정답 자르기에도 여백이 기준 이상 남음 (남길 수밖에 없는 찢어진 모서리 등) → 검수필요가 정답
-    elif margin_needs_review:
+    # CASE: 넘버링이 우측 하단이지만 문서 모서리 구역 밖 (작은 문서) → "모서리 구역 밖"으로 검수필요가 정답
+    elif zone == "outside":
         record["status_ok"] = result.status == STATUS_REVIEW
         numbering_requirement = True
-    # CASE: 정답 자르기의 여백이 기준 근처 → 완료·검수필요 모두 정답 (완료면 넘버링을 정확히 읽어야 함)
-    elif margin_either:
+    # CASE: 넘버링이 모서리 구역 경계 근처 → 완료·검수필요 모두 정답 (완료면 넘버링을 정확히 읽어야 함)
+    elif zone == "border":
         record["status_ok"] = result.status in (STATUS_DONE, STATUS_REVIEW)
         numbering_requirement = numbering_correct or result.status == STATUS_REVIEW
     # CASE: 일반 넘버링 → 완료로 분류되고 정확히 읽어야 정답
@@ -250,6 +334,9 @@ def evaluate_one(image_path: str, failure_dir: str | None) -> dict:
         record["angle_ok"], record["words_ok"], record["numbering_margin_ok"],
         record["tight_ok"], record["status_ok"], record["margin_ok"], numbering_requirement,
     ])
+    # CASE: 외곽을 알 수 없는 문서를 검수필요로 보냄 → 사람이 직접 자르므로 자르기 결과는 채점하지 않는다
+    if invisible and result.status == STATUS_REVIEW:
+        record["pass"] = True
     save_failure(record, result, loaded, failure_dir)
     return record
 
@@ -279,10 +366,62 @@ def feature_names(options: dict, truth: dict) -> str:
     # CASE: 이미지 끝에 걸린 변 있음
     if options.get("cut_sides"):
         names.append("cut:" + ",".join(options["cut_sides"]))
-    for key in ("postit", "overlap", "dark_corner", "stamp_near_edge", "stamp_faint", "edge_text", "low_contrast"):
+    for key in ("postit", "overlap", "dark_corner", "stamp_near_edge", "stamp_faint", "edge_text", "low_contrast",
+                "lid_dust", "dog_ear", "wavy_edges", "ruled_lines", "handwriting", "photo_block", "distractor_number",
+                "stamp_smudge", "tape", "color_cast", "content_bleed", "aged", "fold_line", "punch_holes", "stain",
+                "staple", "outline_shadow"):
         # CASE: 해당 특징이 켜져 있음
         if options.get(key):
             names.append(key)
+    # CASE: 흰 덮개 위 흰 종이 (색 차이 ΔE 0~2)
+    if options.get("background_color_name") == "white_same":
+        names.append("white_on_white")
+    # CASE: 봉투 (서류봉투·돈봉투, 덮개가 펼쳐졌는지)
+    if options.get("envelope"):
+        names.append("envelope_" + options["envelope"] + ("+flap_open" if options.get("envelope_flap_open") else ""))
+    # CASE: 300dpi가 아닌 스캔
+    if options.get("scan_dpi", 300) != 300:
+        names.append(f"dpi{options['scan_dpi']}")
+    # CASE: 파일의 해상도 정보가 없거나 틀림
+    if options.get("dpi_metadata", "normal") != "normal":
+        names.append("dpi_" + options["dpi_metadata"])
+    # CASE: 고르지 않은 조명
+    if options.get("lighting", 0) > 0:
+        names.append("lighting")
+    # CASE: 초점이 맞지 않은 흐린 스캔
+    if options.get("extra_blur", 0) > 0:
+        names.append("blur")
+    # CASE: JPG 압축이 심함
+    if options.get("jpeg_quality", 90) < 75:
+        names.append("jpeg_low")
+    # CASE: 이미지 끝의 검은 띠
+    if options.get("scanner_strip"):
+        names.append("scanner_strip")
+    # CASE: 이웃한 두 변에 그림자
+    if options.get("shadow_side2"):
+        names.append("shadow2")
+    # CASE: 넘버링 글자 크기가 작거나 큼
+    if options.get("stamp_scale", "normal") != "normal":
+        names.append("stamp_" + options["stamp_scale"])
+    # CASE: 넘버링 도장이 더 기울어 찍힘
+    if options.get("stamp_extra_tilt", 0):
+        names.append("stamp_tilt")
+    # CASE: 표만 있는 문서
+    if options.get("content_style", "text") != "text":
+        names.append(options["content_style"])
+    # CASE: 연필 글씨
+    if options.get("ink", "print") != "print":
+        names.append(options["ink"])
+    # CASE: 빨간·파란 넘버링
+    if options.get("stamp_ink", "black") != "black":
+        names.append("stamp_" + options["stamp_ink"])
+    paper_w, paper_h = options.get("paper_size_mm", (210, 297))
+    # CASE: 짧은 변이 140mm 미만인 작은 문서 (영수증 등)
+    if min(paper_w, paper_h) < 140:
+        names.append("small_paper")
+    # CASE: 가로로 긴 문서
+    if paper_w > paper_h:
+        names.append("landscape")
     # CASE: 넘버링이 우측 하단이 아님
     if options.get("stamp_position") != "bottom_right":
         names.append("stamp@" + options["stamp_position"])
@@ -338,7 +477,7 @@ def write_report(records: list, report_path: Path) -> None:
         f"- 겹치지 않은 문서 {len(normal)}장 중 완료로 자동 처리: {len(done_normal)}장 (자동 처리율 {len(done_normal) / max(len(normal), 1) * 100:.1f}%)",
         f"- 완료 파일 중 문제가 있는 파일: {problem_files}장 ({', '.join(f'{name} {count}' for name, count in problem_counts.items())})",
         f"- 완료 파일 중 정답보다 여백을 1.5mm 넘게 남긴 파일 (내용 손실 없음): {loose}장",
-        f"- 완료 파일 중 결과에 여백이 1.5mm 이상 남은 파일 (검수필요로 가야 함): {wide_margin}장",
+        f"- 완료 파일 중 피할 수 있었던 여백(문서를 잘못 찾아 남긴 여백)이 1.5mm 이상인 파일: {wide_margin}장",
         f"- 겹친 문서를 완료로 처리: {len(done_overlap)}장 / 겹친 문서 {total - len(normal)}장",
     ]
     reason_counts = defaultdict(int)
@@ -365,7 +504,8 @@ def write_report(records: list, report_path: Path) -> None:
     if failed:
         lines += ["", "## 실패 목록", "", "| 파일 | 특징 | 원인 |", "|---|---|---|"]
         for record in failed:
-            causes = [key for key in ("angle_ok", "words_ok", "numbering_margin_ok", "numbering_ok", "tight_ok", "status_ok", "margin_ok") if record.get(key) is False]
+            # (numpy 참/거짓도 세도록 "is False" 대신 값으로 본다. 겹친 문서처럼 항목이 없으면 None)
+            causes = [key for key in ("angle_ok", "words_ok", "numbering_margin_ok", "numbering_ok", "tight_ok", "status_ok", "margin_ok") if record.get(key) is not None and not record.get(key)]
             detail = f"{', '.join(causes)} | 각도오차 {record.get('angle_error')} 넘버링 {record['numbering_truth']}→{record['numbering_read']} 자르기 {record.get('tight_detail', '')} {record['reasons']}"
             lines.append(f"| {record['file']} | {record['features']} | {detail} |")
     report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")

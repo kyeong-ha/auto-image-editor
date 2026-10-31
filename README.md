@@ -11,6 +11,8 @@
 ### 1. 프로그램 받기
 1. GitHub 저장소의 **Actions** 탭 → **Windows 실행 파일 빌드** → 가장 최근의 성공(초록 체크) 실행을 엽니다.
 2. 아래쪽 **Artifacts**의 `ScanCropper-windows`를 내려받아 압축을 풉니다.
+   (Artifacts는 저장 용량 때문에 main 빌드는 7일, 다른 브랜치 빌드는 1일만 보관됩니다. 지난 실행이면 Actions 탭에서 [Run workflow]로 다시 빌드하세요.
+   저장 용량(무료 500MB)이 차면 빌드는 성공해도 Artifacts가 비어 있을 수 있습니다. 이때는 다음 날 다시 빌드하세요)
 3. 풀린 `ScanCropper` 폴더를 원하는 곳에 둡니다. **폴더째** 있어야 실행됩니다.
 
 ### 2. 실행
@@ -46,8 +48,8 @@
 - 문서의 곧은 변을 찾지 못해 기울기 기준이 부족할 때
 - 종이와 여백 색이 거의 같아(미농지 등) 문서 외곽을 믿기 어려울 때
 - 문서가 너무 작게 잡혔거나 대부분 이미지 끝에 닿아 있을 때
-- 결과에 여백이 1.5mm 이상 남았을 때 (찢어진 모서리·홈을 없애려면 글자를 자르거나 변 전체를 따라 종이를 많이 잘라야 해서
-  남긴 경우, 이미지 끝에 걸린 문서라 원본 밖을 여백 색으로 채운 경우 등. 글자 아래 그림자는 여백으로 세지 않음)
+- 찾은 문서 바깥까지 잘라 결과에 여백이 1.5mm 이상 남았을 때 (문서 밖 얼룩·글자를 내용으로 봤거나 문서 외곽을 잘못 찾은 경우.
+  찢어진 모서리·사다리꼴 날개·펼친 봉투 덮개처럼 문서 모양 때문에 남는 여백과 글자 아래 그림자는 세지 않고 완료로 처리)
 
 ### 기준값 바꾸기 (`settings.txt`)
 `ScanCropper` 폴더의 `settings.txt`를 메모장으로 열어, 바꾸고 싶은 줄 맨 앞의 `#`을 지우고 숫자를 고친 뒤 저장합니다.
@@ -55,7 +57,7 @@
 (예: 넘버링 확신도 기준, 넘버링 모서리 구역 크기, 동시에 처리할 파일 수)
 
 ### 사전 테스트용 합성 이미지
-같은 Actions 실행 화면의 Artifacts에서 `pretest-images`를 내려받으면, 상황별 합성 이미지 35장(미농지 12장 포함)과
+같은 Actions 실행 화면의 Artifacts에서 `pretest-images`를 내려받으면, 상황별 합성 이미지 63장(미농지 14장, 봉투 4장, 흰 종이 + 흰 덮개 4장 포함)과
 `정답표.csv`(넘버링 정답, 예상 결과, 확인할 점)가 들어 있습니다. 압축을 푼 폴더를 프로그램으로 처리해 정답표와 비교해 보세요.
 
 ## 개인정보 보호
@@ -83,8 +85,11 @@ python -m pytest -q tests             # 자동 테스트 (합성 이미지를 �
 
 # 합성 이미지로 정확도 측정
 python -m tools.make_synthetic --out 합성폴더 --count 100 --seed 2          # --mino: 미농지만
+python -m tools.make_synthetic --out 어려운폴더 --count 400 --seed 71 --hard # 어려운 상황 2~4개씩 겹친 세트 (--mino와 함께 쓸 수 있음)
+python -m tools.make_synthetic --out 봉투폴더 --count 60 --seed 502 --envelope # 서류봉투·돈봉투 (세 번에 한 번은 덮개가 펼쳐짐)
+python -m tools.make_synthetic --out 흰종이폴더 --count 140 --seed 801 --white-shadow # 흰 덮개 위 흰 종이 + 한 변 그림자
 python -m tools.evaluate --data 합성폴더 --report 보고서.md --failures 실패폴더
-python -m tools.make_pretest_set --out 사전테스트                           # 상황별 35장 + 정답표
+python -m tools.make_pretest_set --out 사전테스트                           # 상황별 63장 + 정답표
 
 pyinstaller ScanCropper.spec --noconfirm   # exe 빌드 (Windows에서 실행해야 Windows용이 나옴)
 ```
