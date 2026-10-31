@@ -27,15 +27,9 @@ CASES = {
     "가로문서": SampleOptions(angle_deg=-2.0, paper_size_mm=(297.0, 210.0), paper_color_name="white", background_color_name="dark_gray"),
 }
 
-# 결과에 여백이 1.5mm 이상 남아 검수필요가 정답인 경우
-# (찢어짐_연한도장: 왼쪽 아래 모서리가 찢어졌는데, 오른쪽 아래 넘버링 때문에 아랫변을, 왼쪽 글자 때문에 왼쪽 변을
-#  더 안으로 옮길 수 없어 찢어진 자리(약 15mm)가 여백으로 남는다)
-MARGIN_REVIEW_CASES = {"찢어짐_연한도장"}
-# 여백이 남아 검수필요가 정답이지만, 프로그램이 그 여백을 알아보는지가 환경에 따라 갈리는 경우 (알려진 한계)
-# (미농지_살짝찢어짐: 정답 자르기에도 찢어진 모서리 자리 약 2.5mm가 남는다. 미농지와 여백 색이 거의 같아
-#  찢어진 자리를 종이로 볼 때가 있다. 합성 이미지는 글꼴이 다르면(Linux DejaVu, Windows Arial 등) 글자 배치와 그 뒤 난수가 달라져
-#  다른 이미지가 되며, Linux에서는 완료, Windows에서는 검수필요(여백 약 3.0mm)가 된다)
-MARGIN_EITHER_CASES = {"미농지_살짝찢어짐"}
+# 찢어진 모서리처럼 문서 모양 때문에 어쩔 수 없이 여백이 남는 문서도 여백을 남긴 채 완료가 정답이다 (요구사항 2026-10-31)
+# (찢어짐_연한도장: 왼쪽 아래 모서리가 찢어졌는데, 왼쪽 글자 때문에 왼쪽 변을 더 안으로 옮길 수 없어 찢어진 자리가 여백으로 남는다.
+#  미농지_살짝찢어짐: 찢어진 모서리 자리 약 2.5mm가 남는다)
 
 
 @pytest.fixture(scope="module")
@@ -46,7 +40,7 @@ def reader():
 
 @pytest.mark.parametrize("name", list(CASES))
 def test_synthetic_scan(name, tmp_path, reader):
-    """기울기 1° 이내, 글자 잘림 없음, 넘버링 정확, 넘버링 1mm 여백, 완료 분류 (여백이 남는 경우는 검수필요)."""
+    """기울기 1° 이내, 글자 잘림 없음, 넘버링 정확, 넘버링 1mm 여백, 완료 분류 (문서 모양 때문에 남는 여백이 있어도 완료)."""
     options = CASES[name]
     image, truth = generate_sample(options, seed=1000 + list(CASES).index(name))
     path = tmp_path / f"{name}.jpg"
@@ -55,17 +49,7 @@ def test_synthetic_scan(name, tmp_path, reader):
     loaded = read_image(path, 300)
     result = process_loaded(loaded, Settings(), reader, path)
 
-    # CASE 1: 여백이 남을 수밖에 없는 문서 → 여백 사유 하나로만 검수필요
-    if name in MARGIN_REVIEW_CASES:
-        assert result.status == STATUS_REVIEW, result.reasons
-        assert len(result.reasons) == 1 and result.reasons[0].startswith("결과에 여백이"), result.reasons
-    # CASE 2: 여백을 알아보는지가 환경에 따라 갈리는 문서 → 완료, 또는 여백 사유 하나로만 검수필요
-    elif name in MARGIN_EITHER_CASES:
-        assert result.status in (STATUS_DONE, STATUS_REVIEW), result.reasons
-        assert all(reason.startswith("결과에 여백이") for reason in result.reasons), result.reasons
-    # CASE 3: 보통 → 완료
-    else:
-        assert result.status == STATUS_DONE, result.reasons
+    assert result.status == STATUS_DONE, result.reasons
     assert abs(result.paper_angle_deg - truth["paper_angle_deg"]) <= 1.0
     assert result.numbering == truth["numbering"]["text"]
 

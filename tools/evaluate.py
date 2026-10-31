@@ -29,7 +29,7 @@ import cv2
 import numpy as np
 
 from auto_image_editor.crop_planner import plan_crop_at_angle
-from auto_image_editor.geometry import transform_points
+from auto_image_editor.geometry import invert_affine, transform_points
 from auto_image_editor.image_io import read_image
 from auto_image_editor.numbering_reader import NumberingReader
 from auto_image_editor.paper_detector import polygon_to_mask
@@ -40,9 +40,6 @@ from auto_image_editor.settings import STATUS_DONE, STATUS_REVIEW, Settings
 ANGLE_TOLERANCE_DEG = 1.0
 TIGHTNESS_TOLERANCE_MM = 1.5
 PAPER_CUT_LIMIT_MM = 3.0  # 내용이 잘리지 않는다면 종이는 이만큼까지만 잘라도 된다 (참고 지표)
-# 정답 자르기에 남는 여백이 기준(설정 margin_review_mm)에서 이 폭 안이면 완료·검수필요 어느 쪽도 정답으로 본다
-# (프로그램은 찾은 종이 외곽으로, 정답은 진짜 종이 외곽으로 재므로 기준 근처에서는 갈릴 수 있다)
-MARGIN_AMBIGUOUS_MM = 0.3
 
 _reader = None
 
@@ -169,8 +166,19 @@ def paper_cut_depth_mm(paper: np.ndarray, result, mapping: ScaleMapping, work_px
     return float(distance_to_crop[cut_paper].max() / work_px_per_mm)
 
 
+def oracle_crop_mask(plan, shape: tuple) -> np.ndarray:
+    """정답 자르기 영역을 원본 작업 좌표의 마스크로 만든다 (정답대로 잘라도 남는 여백이 어디인지 보려고)."""
+    x0, y0, x1, y1 = plan.rect
+    corners = transform_points(invert_affine(plan.frame.matrix), [[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+    return polygon_to_mask(corners, shape)
+
+
 def result_margin_mm(paper_with_shadow: np.ndarray, result, mapping: ScaleMapping, work_px_per_mm: float) -> float:
-    """결과에 남은 여백(진짜 종이·그림자가 아닌 곳, 원본 밖을 채운 부분 포함)이 종이에서 가장 멀리 떨어진 거리(mm)."""
+    """결과에 남은 여백(진짜 종이·그림자가 아닌 곳, 원본 밖을 채운 부분 포함)이 종이에서 가장 멀리 떨어진 거리(mm).
+
+    paper_with_shadow 대신 '종이 + 정답 자르기 영역'을 주면, 정답대로 잘라도 남는 여백(문서 모양 때문에 어쩔 수 없는 여백)을
+    뺀 '피할 수 있었던 여백'을 잰다.
+    """
     crop_points = transform_points(mapping.full_to_work, result.geometry["crop_polygon"])
     height, width = paper_with_shadow.shape
     # 자르기 영역이 원본 밖으로 나갈 수 있어 그만큼 넓힌 판에서 잰다
@@ -266,19 +274,20 @@ def evaluate_one(image_path: str, failure_dir: str | None) -> dict:
     paper_without_shadow, paper_with_shadow = truth_paper_masks(truth, mapping, work_shape)
     record["paper_cut_mm"] = round(paper_cut_depth_mm(paper_without_shadow, result, mapping, work_px_per_mm), 2)
     record["paper_cut_ok"] = record["paper_cut_mm"] <= PAPER_CUT_LIMIT_MM
-    # 여백: 완료 파일에는 기준 이상 남으면 안 된다. 정답 자르기에도 기준 이상 남는 문서는 검수필요가 정답이다
+    # 여백 (요구사항 2026-10-31): 찢어진 모서리·사다리꼴 날개·펼친 봉투 덮개처럼 문서 모양 때문에 정답대로 잘라도 남는 여백은
+    # 남긴 채 완료가 정답이다. 완료 파일에는 그보다 더 남긴 여백(문서를 잘못 찾아 생긴 여백)이 기준 이상이면 안 된다
     record["margin_mm"] = round(result_margin_mm(paper_with_shadow, result, mapping, work_px_per_mm), 2)
-    record["margin_ok"] = result.status != STATUS_DONE or record["margin_mm"] < settings.margin_review_mm
     oracle_margin = margin_depth_mm(paper_with_shadow, plan.frame, plan.rect, work_px_per_mm)
     record["oracle_margin_mm"] = round(oracle_margin, 2)
-    margin_needs_review = oracle_margin >= settings.margin_review_mm + MARGIN_AMBIGUOUS_MM
-    margin_either = abs(oracle_margin - settings.margin_review_mm) < MARGIN_AMBIGUOUS_MM
+    unavoidable = cv2.bitwise_or(paper_with_shadow, oracle_crop_mask(plan, work_shape))
+    record["avoidable_margin_mm"] = round(result_margin_mm(unavoidable, result, mapping, work_px_per_mm), 2)
+    record["margin_ok"] = result.status != STATUS_DONE or record["avoidable_margin_mm"] < settings.margin_review_mm
     zone = stamp_zone_position(truth, settings)
     record["stamp_zone"] = zone
 
     # 결과 분류: 넘버링이 거의 안 보이는 경우는 검수 폴더로 가도 정답으로 본다
     if truth["numbering"]["hard"]:
-        record["status_ok"] = (result.status == STATUS_DONE and numbering_correct and not margin_needs_review) or result.status == STATUS_REVIEW
+        record["status_ok"] = (result.status == STATUS_DONE and numbering_correct) or result.status == STATUS_REVIEW
         numbering_requirement = True
     # CASE: 넘버링이 우측 하단이 아님 → 우측 하단만 찾으므로 "넘버링 미인식"으로 검수 폴더에 가야 정답
     elif options.get("stamp_position", "bottom_right") != "bottom_right":
@@ -288,12 +297,8 @@ def evaluate_one(image_path: str, failure_dir: str | None) -> dict:
     elif zone == "outside":
         record["status_ok"] = result.status == STATUS_REVIEW
         numbering_requirement = True
-    # CASE: 정답 자르기에도 여백이 기준 이상 남음 (남길 수밖에 없는 찢어진 모서리 등) → 검수필요가 정답
-    elif margin_needs_review:
-        record["status_ok"] = result.status == STATUS_REVIEW
-        numbering_requirement = True
-    # CASE: 정답 자르기의 여백이 기준 근처, 또는 넘버링이 모서리 구역 경계 근처 → 완료·검수필요 모두 정답 (완료면 넘버링을 정확히 읽어야 함)
-    elif margin_either or zone == "border":
+    # CASE: 넘버링이 모서리 구역 경계 근처 → 완료·검수필요 모두 정답 (완료면 넘버링을 정확히 읽어야 함)
+    elif zone == "border":
         record["status_ok"] = result.status in (STATUS_DONE, STATUS_REVIEW)
         numbering_requirement = numbering_correct or result.status == STATUS_REVIEW
     # CASE: 일반 넘버링 → 완료로 분류되고 정확히 읽어야 정답
@@ -441,7 +446,7 @@ def write_report(records: list, report_path: Path) -> None:
         f"- 겹치지 않은 문서 {len(normal)}장 중 완료로 자동 처리: {len(done_normal)}장 (자동 처리율 {len(done_normal) / max(len(normal), 1) * 100:.1f}%)",
         f"- 완료 파일 중 문제가 있는 파일: {problem_files}장 ({', '.join(f'{name} {count}' for name, count in problem_counts.items())})",
         f"- 완료 파일 중 정답보다 여백을 1.5mm 넘게 남긴 파일 (내용 손실 없음): {loose}장",
-        f"- 완료 파일 중 결과에 여백이 1.5mm 이상 남은 파일 (검수필요로 가야 함): {wide_margin}장",
+        f"- 완료 파일 중 피할 수 있었던 여백(문서를 잘못 찾아 남긴 여백)이 1.5mm 이상인 파일: {wide_margin}장",
         f"- 겹친 문서를 완료로 처리: {len(done_overlap)}장 / 겹친 문서 {total - len(normal)}장",
     ]
     reason_counts = defaultdict(int)

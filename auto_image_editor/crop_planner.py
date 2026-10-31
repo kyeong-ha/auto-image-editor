@@ -4,6 +4,8 @@
 - 조건: 글자 전체와 "넘버링 + 1mm"는 반드시 들어가야 한다.
 - 목표: 그 조건 안에서 여백(종이가 아닌 부분)이 가장 적게, 종이는 가능한 많이 남긴다.
   → 사다리꼴·찢어진 문서의 날개 부분에 글자가 없으면 잘라내고, 있으면 여백째 남긴다.
+- 넘버링 1mm는 종이 끝에서 잘랐을 때 1mm가 안 될 때만 자르기 위치를 정한다. 여백을 줄이려고 종이를 잘라 들어가다
+  넘버링 1mm에서 멈추게 되는 변은, 종이가 넘버링 바깥까지 있으면 그 변의 종이를 자르지 않는다 (요구사항 2026-10-31).
 - 글자 때문에 여백이 남으면 허용 오차(±1°) 안에서 기울기를 조금씩 바꿔 더 딱 맞는 각도를 찾는다.
   이때 이미지를 다시 돌리지 않고 원본 좌표로만 계산하므로 문서가 더 잘려 나가지 않는다.
 """
@@ -40,6 +42,7 @@ class CropPlan:
     frame: RotatedFrame
     rect: tuple  # (x0, y0, x1, y1), x1·y1은 포함하지 않음
     required_box: tuple | None  # 반드시 들어가야 하는 영역 (글자 + 넘버링 여백)
+    numbering_box: tuple | None = None  # 그중 넘버링 + 1mm 상자 (바로 세운 좌표)
     constrained: dict = field(default_factory=dict)  # 변 이름 → 글자·넘버링 때문에 더 못 잘랐는지
     text_constrained: dict = field(default_factory=dict)  # 변 이름 → 글자 때문에 더 못 잘랐는지 (넘버링 제외)
     background_mm2: float = 0.0  # 결과에 남은 여백 넓이 (원본 이미지 밖을 채운 부분 포함)
@@ -127,59 +130,123 @@ def best_end(costs: np.ndarray, low: int, high: int) -> int:
     return low + int(np.argmin(prefix))
 
 
-def optimize_rect(paper: np.ndarray, required: tuple | None) -> tuple:
+def to_pixel_box(box: tuple | None, width: int, height: int) -> tuple | None:
+    """상자를 바깥쪽으로 반올림한 정수 픽셀 상자로 바꾸고 캔버스 안으로 제한한다. 상자가 없으면 None."""
+    # CASE: 상자가 없음
+    if box is None:
+        return None
+    return (
+        max(0, int(math.floor(box[0]))),
+        max(0, int(math.floor(box[1]))),
+        min(width, int(math.ceil(box[2]))),
+        min(height, int(math.ceil(box[3]))),
+    )
+
+
+def adjust_sides(calculator: RectCostCalculator, rect: tuple, outer: tuple, required_int: tuple | None, locked: dict) -> tuple:
+    """변마다 번갈아 여백은 적게, 종이는 많이 남기는 위치로 옮긴다 (locked에 있는 변은 그 위치에 고정).
+
+    rect: 시작 직사각형 (x0, y0, x1, y1), outer: 변이 움직일 수 있는 가장 바깥 범위
+    """
+    x0, y0, x1, y1 = rect
+    for _ in range(4):
+        previous = (x0, y0, x1, y1)
+        paper_per_row = calculator.row_paper(x0, x1)
+        row_costs = (x1 - x0 - paper_per_row) - PAPER_KEEP_WEIGHT * paper_per_row
+        # 위쪽 경계 (CASE: 고정된 변이면 그대로)
+        if "top" in locked:
+            y0 = locked["top"]
+        else:
+            top_limit = min(required_int[1], y1 - 1) if required_int else y1 - 1
+            y0 = best_start(row_costs, outer[1], top_limit)
+        # 아래쪽 경계 (CASE: 고정된 변이면 그대로)
+        if "bottom" in locked:
+            y1 = locked["bottom"]
+        else:
+            bottom_limit = max(required_int[3], y0 + 1) if required_int else y0 + 1
+            y1 = best_end(row_costs, bottom_limit, outer[3])
+        paper_per_column = calculator.column_paper(y0, y1)
+        column_costs = (y1 - y0 - paper_per_column) - PAPER_KEEP_WEIGHT * paper_per_column
+        # 왼쪽 경계 (CASE: 고정된 변이면 그대로)
+        if "left" in locked:
+            x0 = locked["left"]
+        else:
+            left_limit = min(required_int[0], x1 - 1) if required_int else x1 - 1
+            x0 = best_start(column_costs, outer[0], left_limit)
+        # 오른쪽 경계 (CASE: 고정된 변이면 그대로)
+        if "right" in locked:
+            x1 = locked["right"]
+        else:
+            right_limit = max(required_int[2], x0 + 1) if required_int else x0 + 1
+            x1 = best_end(column_costs, right_limit, outer[2])
+        # CASE: 더 바뀌지 않음 → 끝
+        if (x0, y0, x1, y1) == previous:
+            break
+    return x0, y0, x1, y1
+
+
+def numbering_stopped_sides(rect: tuple, paper_extent: tuple, content_int: tuple | None, numbering_int: tuple | None) -> dict:
+    """여백을 줄이려고 종이를 잘라 들어가다 넘버링 1mm에서 멈춘 변을 찾아, 그 변을 둘 종이 끝 위치를 돌려준다.
+
+    조건: 변이 넘버링 상자(넘버링 + 1mm) 끝에 있고, 글자는 거기까지 오지 않으며, 종이가 그보다 바깥까지 있음.
+    넘버링이 종이 끝에 붙어 있으면(종이 끝에서 잘라도 1mm가 안 되면) 종이가 넘버링 상자 바깥까지 없으므로 해당하지 않는다.
+    돌려주는 값: 변 이름 → 종이 끝 위치 (해당하는 변만)
+    """
+    # CASE: 넘버링이 없음
+    if numbering_int is None:
+        return {}
+    x0, y0, x1, y1 = rect
+    sides = {}
+    # CASE: 위쪽 변이 넘버링 상자에서 멈췄고 종이가 더 위까지 있음
+    if y0 == numbering_int[1] and (content_int is None or content_int[1] > y0) and paper_extent[1] < y0:
+        sides["top"] = paper_extent[1]
+    # CASE: 아래쪽 변이 넘버링 상자에서 멈췄고 종이가 더 아래까지 있음
+    if y1 == numbering_int[3] and (content_int is None or content_int[3] < y1) and paper_extent[3] > y1:
+        sides["bottom"] = paper_extent[3]
+    # CASE: 왼쪽 변이 넘버링 상자에서 멈췄고 종이가 더 왼쪽까지 있음
+    if x0 == numbering_int[0] and (content_int is None or content_int[0] > x0) and paper_extent[0] < x0:
+        sides["left"] = paper_extent[0]
+    # CASE: 오른쪽 변이 넘버링 상자에서 멈췄고 종이가 더 오른쪽까지 있음
+    if x1 == numbering_int[2] and (content_int is None or content_int[2] < x1) and paper_extent[2] > x1:
+        sides["right"] = paper_extent[2]
+    return sides
+
+
+def optimize_rect(paper: np.ndarray, content: tuple | None, numbering: tuple | None = None) -> tuple:
     """여백은 적게, 종이는 많이 남기는 직사각형을 변마다 번갈아 조정하며 찾는다.
 
+    content: 반드시 들어가야 하는 글자 상자, numbering: 반드시 들어가야 하는 넘버링 상자 (넘버링 + 1mm)
+    여백을 줄이려고 종이를 잘라 들어가다 넘버링 상자에서 멈춘 변은, 종이가 그 바깥까지 있으면 종이를 자르지 않고 종이 끝에 둔다.
     돌려주는 값: (x0, y0, x1, y1, 변 이름 → 글자·넘버링 때문에 더 못 잘랐는지)
     """
     height, width = paper.shape
     calculator = RectCostCalculator(paper)
     rows = np.where(paper.any(axis=1))[0]
     columns = np.where(paper.any(axis=0))[0]
-    outer = (int(columns[0]), int(rows[0]), int(columns[-1]) + 1, int(rows[-1]) + 1)
+    paper_extent = (int(columns[0]), int(rows[0]), int(columns[-1]) + 1, int(rows[-1]) + 1)
+    outer = paper_extent
 
     # 반드시 들어가야 하는 영역 (정수 픽셀, 캔버스 안으로 제한)
-    if required is not None:
-        required_int = (
-            max(0, int(math.floor(required[0]))),
-            max(0, int(math.floor(required[1]))),
-            min(width, int(math.ceil(required[2]))),
-            min(height, int(math.ceil(required[3]))),
-        )
+    content_int = to_pixel_box(content, width, height)
+    numbering_int = to_pixel_box(numbering, width, height)
+    required_int = to_pixel_box(union_box(content, numbering), width, height)
+    # CASE: 반드시 들어가야 하는 영역이 있음 → 변이 움직일 수 있는 범위를 그만큼 넓힌다
+    if required_int is not None:
         outer = (
             min(outer[0], required_int[0]),
             min(outer[1], required_int[1]),
             max(outer[2], required_int[2]),
             max(outer[3], required_int[3]),
         )
-    # CASE: 반드시 들어가야 하는 영역이 없음 (글자·넘버링 없음)
-    else:
-        required_int = None
 
-    x0, y0, x1, y1 = outer
-    for _ in range(4):
-        previous = (x0, y0, x1, y1)
-        # 위쪽 경계
-        paper_per_row = calculator.row_paper(x0, x1)
-        row_costs = (x1 - x0 - paper_per_row) - PAPER_KEEP_WEIGHT * paper_per_row
-        top_limit = min(required_int[1], y1 - 1) if required_int else y1 - 1
-        y0 = best_start(row_costs, outer[1], top_limit)
-        # 아래쪽 경계
-        bottom_limit = max(required_int[3], y0 + 1) if required_int else y0 + 1
-        y1 = best_end(row_costs, bottom_limit, outer[3])
-        # 왼쪽 경계
-        paper_per_column = calculator.column_paper(y0, y1)
-        column_costs = (y1 - y0 - paper_per_column) - PAPER_KEEP_WEIGHT * paper_per_column
-        left_limit = min(required_int[0], x1 - 1) if required_int else x1 - 1
-        x0 = best_start(column_costs, outer[0], left_limit)
-        # 오른쪽 경계
-        right_limit = max(required_int[2], x0 + 1) if required_int else x0 + 1
-        x1 = best_end(column_costs, right_limit, outer[2])
-        # CASE: 더 바뀌지 않음 → 끝
-        if (x0, y0, x1, y1) == previous:
-            break
+    x0, y0, x1, y1 = adjust_sides(calculator, outer, outer, required_int, {})
+    stopped = numbering_stopped_sides((x0, y0, x1, y1), paper_extent, content_int, numbering_int)
+    # CASE: 넘버링 1mm에서 멈춘 변이 있음 → 그 변은 종이 끝에 두고 나머지 변을 다시 맞춘다
+    if stopped:
+        x0, y0, x1, y1 = adjust_sides(calculator, (x0, y0, x1, y1), outer, required_int, stopped)
 
     # 변마다 글자·넘버링 때문에 더 못 잘랐는지 판정: 조건이 없을 때의 최적 위치가 더 안쪽이면 제약된 것
+    # (넘버링 1mm에서 멈춰 종이 끝에 둔 변은 일부러 종이를 남긴 것이라 제약으로 보지 않는다)
     constrained = {side: False for side in SIDE_ORDER}
     # CASE: 글자·넘버링 조건이 있을 때만 판정
     if required_int is not None:
@@ -191,6 +258,8 @@ def optimize_rect(paper: np.ndarray, required: tuple | None) -> tuple:
         constrained["bottom"] = y1 == required_int[3] and best_end(row_costs, y0 + 1, outer[3]) < y1
         constrained["left"] = x0 == required_int[0] and best_start(column_costs, outer[0], x1 - 1) > x0
         constrained["right"] = x1 == required_int[2] and best_end(column_costs, x0 + 1, outer[2]) < x1
+        for side in stopped:
+            constrained[side] = False
     return x0, y0, x1, y1, constrained
 
 
@@ -228,7 +297,7 @@ def plan_crop_at_angle(
         numbering_box = (x0 - margin, y0 - margin, x1 + margin, y1 + margin)
     required = union_box(content_box, numbering_box)
 
-    x0, y0, x1, y1, constrained = optimize_rect(paper, required)
+    x0, y0, x1, y1, constrained = optimize_rect(paper, content_box, numbering_box)
     area = (x1 - x0) * (y1 - y0)
     calculator = RectCostCalculator(paper)
     paper_px = calculator.paper_count(x0, y0, x1, y1)
@@ -273,6 +342,7 @@ def plan_crop_at_angle(
         frame=frame,
         rect=(x0, y0, x1, y1),
         required_box=required,
+        numbering_box=numbering_box,
         constrained=constrained,
         text_constrained=text_constrained,
         background_mm2=background_px / (px_per_mm * px_per_mm),

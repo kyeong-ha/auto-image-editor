@@ -20,6 +20,7 @@ FONT_CANDIDATES = [
     Path("C:/Windows/Fonts/gulim.ttc"),
     Path("/usr/share/fonts/truetype/nanum/NanumGothic.ttf"),
     Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+    Path("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"),
     Path("/System/Library/Fonts/AppleSDGothicNeo.ttc"),
     Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
 ]
