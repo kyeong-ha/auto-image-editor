@@ -11,7 +11,8 @@
 ### 1. 프로그램 받기
 1. GitHub 저장소의 **Actions** 탭 → **Windows 실행 파일 빌드** → 가장 최근의 성공(초록 체크) 실행을 엽니다.
 2. 아래쪽 **Artifacts**의 `ScanCropper-windows`를 내려받아 압축을 풉니다.
-   (Artifacts는 저장 용량 때문에 빌드 후 7일 동안만 보관됩니다. 지난 실행이면 Actions 탭에서 [Run workflow]로 다시 빌드하세요)
+   (Artifacts는 저장 용량 때문에 main 빌드는 7일, 다른 브랜치 빌드는 1일만 보관됩니다. 지난 실행이면 Actions 탭에서 [Run workflow]로 다시 빌드하세요.
+   저장 용량(무료 500MB)이 차면 빌드는 성공해도 Artifacts가 비어 있을 수 있습니다. 이때는 다음 날 다시 빌드하세요)
 3. 풀린 `ScanCropper` 폴더를 원하는 곳에 둡니다. **폴더째** 있어야 실행됩니다.
 
 ### 2. 실행

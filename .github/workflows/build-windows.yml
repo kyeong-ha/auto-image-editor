@@ -1,7 +1,8 @@
 # Windows용 실행 파일(exe) 자동 빌드
 # - 합성 이미지로 테스트한 뒤 exe를 만들고, 인터넷 연결을 막은 상태에서 exe가 동작하는지 확인한다.
 # - 결과물(ScanCropper-windows.zip)은 Actions 실행 화면의 Artifacts에서 내려받는다.
-# - Artifacts 저장 용량(무료 한도)이 차지 않도록 결과물은 7일만 보관한다.
+# - Artifacts 저장 용량(무료 한도 500MB)이 차지 않도록 결과물은 main 빌드는 7일, 다른 브랜치 빌드는 1일만 보관한다.
+#   용량이 차서 결과물을 올리지 못해도 빌드는 실패로 치지 않는다 (테스트·exe 확인·사전 테스트 채점은 그 전에 끝남).
 # - 실제 스캔 이미지는 사용하지 않는다.
 name: Windows 실행 파일 빌드
 
@@ -52,13 +53,8 @@ jobs:
           Write-Output ("프로그램 폴더 크기: {0:N0} MB" -f $size)
           Compress-Archive -Path dist\ScanCropper -DestinationPath ScanCropper-windows.zip
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ScanCropper-windows
-          path: ScanCropper-windows.zip
-          retention-days: 7
-
       # 사전 테스트용 합성 이미지 63장 (미농지·어려운 상황·봉투·흰 종이 + 흰 덮개 등 상황별 1장씩)을 만들고 자동 채점 결과를 기록에 남긴다
+      # (결과물 올리기보다 먼저 돌려, 저장 용량 때문에 올리기가 막혀도 채점 결과는 이 단계 로그에 남는다)
       - name: 사전 테스트 이미지 만들기와 채점
         env:
           PYTHONUTF8: "1"
@@ -66,8 +62,20 @@ jobs:
           python -m tools.make_pretest_set --out pretest
           python -m tools.evaluate --data pretest --report pretest-report.md --workers 2
 
-      - uses: actions/upload-artifact@v4
+      # 결과물 올리기: 보관 기간은 main 빌드 7일, 다른 브랜치 빌드 1일.
+      # 저장 용량이 차서 막히면 이 단계만 실패로 표시하고 빌드는 성공으로 둔다
+      - name: 결과물 올리기 (프로그램)
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: ScanCropper-windows
+          path: ScanCropper-windows.zip
+          retention-days: ${{ github.ref == 'refs/heads/main' && 7 || 1 }}
+
+      - name: 결과물 올리기 (사전 테스트 이미지)
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: pretest-images
           path: pretest
-          retention-days: 7
+          retention-days: ${{ github.ref == 'refs/heads/main' && 7 || 1 }}
