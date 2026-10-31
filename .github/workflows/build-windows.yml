@@ -1,6 +1,7 @@
 # Windows용 실행 파일(exe) 자동 빌드
 # - 합성 이미지로 테스트한 뒤 exe를 만들고, 인터넷 연결을 막은 상태에서 exe가 동작하는지 확인한다.
 # - 결과물(ScanCropper-windows.zip)은 Actions 실행 화면의 Artifacts에서 내려받는다.
+# - Artifacts 저장 용량(무료 한도)이 차지 않도록 결과물은 7일만 보관한다.
 # - 실제 스캔 이미지는 사용하지 않는다.
 name: Windows 실행 파일 빌드
 
@@ -55,7 +56,7 @@ jobs:
         with:
           name: ScanCropper-windows
           path: ScanCropper-windows.zip
-          retention-days: 30
+          retention-days: 7
 
       # 사전 테스트용 합성 이미지 63장 (미농지·어려운 상황·봉투·흰 종이 + 흰 덮개 등 상황별 1장씩)을 만들고 자동 채점 결과를 기록에 남긴다
       - name: 사전 테스트 이미지 만들기와 채점
@@ -69,4 +70,4 @@ jobs:
         with:
           name: pretest-images
           path: pretest
-          retention-days: 30
+          retention-days: 7
