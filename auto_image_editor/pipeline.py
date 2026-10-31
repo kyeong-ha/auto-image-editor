@@ -244,7 +244,7 @@ def margin_depth_mm(
     return float(inside_crop.max()) / px_per_mm
 
 
-def margin_outside_paper_mm(detection: PaperDetection, plan: CropPlan, px_per_mm: float) -> float:
+def margin_outside_paper_mm(detection: PaperDetection, plan: CropPlan, px_per_mm: float, outline_trusted: bool = True) -> float:
     """자른 결과에 남은 여백 중 '찾은 문서 바깥까지 잘라 생긴 여백'이 가장 멀리 떨어진 거리(mm)를 구한다. 없으면 0.
 
     문서 모양 때문에 어쩔 수 없이 남는 여백(찢어진 모서리, 사다리꼴 날개, 덮개가 펼쳐진 봉투, 문서가 이미지 끝에 걸려
@@ -252,6 +252,8 @@ def margin_outside_paper_mm(detection: PaperDetection, plan: CropPlan, px_per_mm
     (바로 세운 좌표에서 종이를 감싸는 직사각형) 안에 있으므로, 그 범위 바깥의 여백만 잰다.
     그 바깥까지 자르게 되는 것은 문서 밖의 얼룩·글자를 내용으로 봤거나 문서 외곽을 잘못 찾은 경우다.
     넘버링이 종이 끝에 붙어 있어 넘버링 1mm 때문에 종이 밖이 들어간 곳, 그림자 띠(그 아래 글자 때문에 남긴 그림자)도 세지 않는다.
+    outline_trusted=False(문서 변으로 기울기를 정하지 못해 찾은 외곽을 믿을 수 없음)이면 종이를 감싸는 직사각형을 빼지 않고
+    결과의 모든 여백을 잰다 (겹친 문서가 한 덩어리로 잡혀 다른 종이까지 잘라 넣은 경우를 놓치지 않도록).
     """
     allowed = detection.paper_mask
     # 가장자리 띠는 0.8mm보다 넓은 부분(그림자)만 여백에서 뺀다. 종이 끝 바로 바깥의 흐린 가장자리(0.2~0.5mm)까지 빼면
@@ -270,8 +272,8 @@ def margin_outside_paper_mm(detection: PaperDetection, plan: CropPlan, px_per_mm
     rows = np.where(rotated_paper.any(axis=1))[0]
     columns = np.where(rotated_paper.any(axis=0))[0]
     paper_extent = None
-    # CASE: 바로 세운 좌표에 종이가 있음 → 종이를 감싸는 직사각형 안은 문서 모양 때문에 남는 여백으로 보고 세지 않는다
-    if len(rows) and len(columns):
+    # CASE: 외곽을 믿을 수 있고 바로 세운 좌표에 종이가 있음 → 종이를 감싸는 직사각형 안은 문서 모양 때문에 남는 여백으로 보고 세지 않는다
+    if outline_trusted and len(rows) and len(columns):
         paper_extent = (columns[0], rows[0], columns[-1] + 1, rows[-1] + 1)
     return margin_depth_mm(allowed, plan.frame, plan.rect, px_per_mm, allowed_boxes=(paper_extent, plan.numbering_box))
 
@@ -322,7 +324,8 @@ def decide_status(
 ) -> None:
     """검수가 필요한 사유를 모아 결과 분류를 정한다.
 
-    margin_mm: 결과에 남은 여백 중 찾은 문서 바깥까지 잘라 생긴 여백의 깊이 (margin_outside_paper_mm)
+    margin_mm: 결과에 남은 여백 중 찾은 문서 바깥까지 잘라 생긴 여백의 깊이 (margin_outside_paper_mm).
+        문서 변으로 기울기를 정하지 못했으면 결과의 모든 여백 깊이
     """
     reasons = []
     # CASE: 2장이 겹쳐 스캔된 것으로 보임
@@ -376,8 +379,8 @@ def decide_status(
     # CASE: 찾은 문서 바깥까지 잘라 여백이 기준 이상 남음 (문서 모양 때문에 어쩔 수 없이 남는 찢어진 모서리·날개 등의 여백은 세지 않음)
     if margin_mm >= settings.margin_review_mm:
         reasons.append(
-            f"찾은 문서 바깥까지 잘라 여백이 {settings.margin_review_mm:g}mm 이상 남음 (최대 약 {margin_mm:.1f}mm)"
-            " - 문서 밖 얼룩·글자를 내용으로 봤거나 문서 외곽을 잘못 찾았을 수 있음"
+            f"결과에 문서 밖 여백이 {settings.margin_review_mm:g}mm 이상 남음 (최대 약 {margin_mm:.1f}mm)"
+            " - 문서 밖 얼룩·글자를 내용으로 봤거나 문서 외곽·겹친 문서를 잘못 찾았을 수 있음"
         )
     result.reasons = reasons
     result.status = STATUS_REVIEW if reasons else STATUS_DONE
@@ -468,7 +471,11 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     if numbering is not None:
         off_paper_ratio = numbering_surroundings_off_paper(work_bgr, numbering.polygon, detection, work_px_per_mm)
         main_corner_hidden_ratio = hidden_area_in_main_corner(work_bgr, detection, plan.frame.paper_angle_deg, work_px_per_mm, settings)
-    margin_mm = margin_outside_paper_mm(detection, plan, work_px_per_mm)
+    # 문서 변(그림자·평행한 두 변·수직인 두 변)으로 기울기를 정했을 때만 찾은 외곽을 믿고 문서 모양 때문에 남는 여백을 빼고 잰다
+    outline_trusted = detection.shape_reliable and decision.basis in (
+        angle_selector.BASIS_SHADOW, angle_selector.BASIS_PARALLEL, angle_selector.BASIS_ADJACENT
+    )
+    margin_mm = margin_outside_paper_mm(detection, plan, work_px_per_mm, outline_trusted)
     decide_status(result, detection, decision, numbering, settings, paper_area_ratio, off_paper_ratio, main_corner_hidden_ratio, margin_mm)
     result.elapsed_sec = time.perf_counter() - started
     return result
