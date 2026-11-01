@@ -550,9 +550,9 @@ PRETEST_CASES = [
     ),
     # 2026-11-01 추가: 종이 끝 안쪽 띠의 색이 변마다 다른 문서 (그림이 일부 변의 종이 끝까지 닿음)
     PretestCase(
-        "87_scenery_bleed_top", "흑백 풍경 그림이 위 변 종이 끝까지 닿음",
+        "87_scenery_bleed_top", "흑백 풍경 그림이 위 변 종이 끝까지 닿음 + 검정 덮개",
         "그림이 닿은 변을 종이 끝이나 여백으로 착각하지 않고, 종이 색을 제대로 재는지 (검수필요로 가지 않는지)",
-        plain(content_style="scenery", picture_bleed_sides=("top",), paper_color_name="white", background_color_name="mid_gray", angle_deg=1.0), 1087,
+        plain(content_style="scenery", picture_bleed_sides=("top",), paper_color_name="white", background_color_name="black", angle_deg=1.0), 1087,
     ),
     PretestCase(
         "88_scenery_bleed_top_left", "흑백 풍경 그림이 위·왼쪽 두 변 종이 끝까지 닿음",

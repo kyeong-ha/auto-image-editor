@@ -120,8 +120,12 @@ def test_large_dog_ear_keeps_whole_paper(options, tmp_path, reader):
 
 
 def test_scenery_reaching_paper_edge_is_not_cut(tmp_path, reader):
-    """흑백 풍경 그림이 위 변 종이 끝까지 닿음: 그림(정답 내용)이 결과에서 잘리지 않는다."""
-    options = SampleOptions(angle_deg=1.0, content_style="scenery", picture_bleed_sides=("top",), paper_color_name="white", background_color_name="mid_gray")
+    """흑백 풍경 그림이 위 변 종이 끝까지 닿음: 그림(정답 내용)이 결과에서 잘리지 않는다.
+
+    덮개는 그림 하늘(회색)과 확실히 다른 검정으로 둔다. 덮개가 하늘과 같은 회색이면 그 변의 종이 끝이 보이지 않아
+    검수필요로 가는 것이 맞다 (운영체제 글꼴에 따라 난수 흐름이 바뀌어 하늘 색이 달라지므로 그런 이미지가 나올 수 있다).
+    """
+    options = SampleOptions(angle_deg=1.0, content_style="scenery", picture_bleed_sides=("top",), paper_color_name="white", background_color_name="black")
     result, truth, _ = process_sample(options, 1087, tmp_path, reader)
     assert result.status == STATUS_DONE
     width, height = result.geometry["output_size"]
