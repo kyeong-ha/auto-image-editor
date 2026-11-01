@@ -133,3 +133,16 @@ def test_scenery_reaching_paper_edge_is_not_cut(tmp_path, reader):
         corners = transform_points(result.geometry["output_matrix"], box)
         assert corners[:, 0].min() >= -1 and corners[:, 1].min() >= -1
         assert corners[:, 0].max() <= width + 1 and corners[:, 1].max() <= height + 1
+
+
+def test_paper_cut_off_by_image_edge_is_not_filled_as_missing_corner(tmp_path, reader):
+    """문서가 이미지 아래 끝에 걸리고 기울어짐 (어려운 세트 시드 91의 284번 설정): 종이 끝과 이미지 끝 사이 쐐기 여백을
+    없어진 모서리로 보고 채우지 않는다 (채우면 결과에 여백이 2mm 남아 검수필요가 되었다)."""
+    options = SampleOptions(
+        paper_size_mm=(182.0, 257.0), paper_color_name="gray", background_color_name="blue_gray", angle_deg=2.963927753329224,
+        shadow_side="right", cut_sides=["bottom"], low_contrast=True, jpeg_quality=81, staple=True, handwriting=True,
+        stamp_scale="large", stamp_extra_tilt=4.983620517683956, stamp_smudge=True,
+    )
+    result, _, _ = process_sample(options, 91 * 100000 + 284, tmp_path, reader)
+    assert result.status == STATUS_DONE
+    assert not any("모서리" in note for note in result.notes)

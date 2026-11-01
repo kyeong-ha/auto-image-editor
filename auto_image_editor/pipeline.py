@@ -237,14 +237,21 @@ def fill_missing_corners(detection: PaperDetection, paper_angle_deg: float, px_p
     reach_px = MISSING_CORNER_REACH_MM * px_per_mm
     filled = paper.copy()
     filled_count = 0
+    # 꼭짓점 순서(위왼쪽, 위오른쪽, 아래오른쪽, 아래왼쪽)마다 그 꼭짓점에서 만나는 두 변
+    corner_sides = (("top", "left"), ("top", "right"), ("bottom", "right"), ("bottom", "left"))
     count, labels, stats, _ = cv2.connectedComponentsWithStats((missing > 0).astype(np.uint8), connectivity=8)
     for label in range(1, count):
         part = labels == label
         ys, xs = np.nonzero(part)
         points = np.stack([xs, ys], axis=1).astype(np.float64)
+        corner_distances = [float(np.min(np.linalg.norm(points - corner, axis=1))) for corner in quad]
+        nearest_corner = int(np.argmin(corner_distances))
         # CASE: 꼭짓점 가까이에 닿지 않음 (변 가운데의 홈·구멍 등) → 채우지 않는다
-        near_corner = min(float(np.min(np.linalg.norm(points - corner, axis=1))) for corner in quad)
-        if near_corner > reach_px:
+        if corner_distances[nearest_corner] > reach_px:
+            continue
+        # CASE: 그 꼭짓점에서 만나는 두 변 중 하나라도 곧은 변으로 찾지 못함 (문서가 이미지 끝에 걸려 그 변을 이미지 끝으로 대신한 경우 등)
+        #       → 꼭짓점 위치를 믿을 수 없고, 빈 곳이 이미지 끝과 종이 사이의 여백일 수 있어 채우지 않는다
+        if not all(detection.sides.get(side) is not None and detection.sides[side].valid for side in corner_sides[nearest_corner]):
             continue
         # CASE: 얇게 빈 곳 (휜 변·흐린 경계) → 채우지 않는다
         if float(depth_map[part].max()) < MISSING_CORNER_MIN_DEPTH_MM:
