@@ -31,7 +31,7 @@ from auto_image_editor.outline_model import fit_outline
 from auto_image_editor.paper_detector import detect_paper, polygon_to_mask
 from auto_image_editor.pipeline import ScaleMapping, make_work_image
 from auto_image_editor.settings import Settings
-from tools.evaluate import feature_names, truth_shadow_polygons
+from tools.evaluate import feature_names, truth_path_for, truth_shadow_polygons
 
 SIDE_NAMES = ("top", "bottom", "left", "right")
 # 변 위치로 치는 최소 픽셀 수 (바로 세운 좌표의 한 행·열에 이만큼 종이가 있어야 그 행·열을 종이 끝으로 본다)
@@ -89,7 +89,7 @@ def truth_outline(truth: dict, mapping: ScaleMapping, work_shape: tuple) -> tupl
 def evaluate_one(image_path: str) -> dict:
     """이미지 1장에서 두 방법의 외곽을 찾아 정답과 비교한다."""
     path = Path(image_path)
-    truth = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+    truth = json.loads(truth_path_for(path).read_text(encoding="utf-8"))
     record = {"set": path.parent.name, "file": path.name, "features": feature_names(truth["options"], truth)}
     # CASE: 겹친 문서 → 외곽 하나로 채점할 수 없어 건너뛴다
     if truth["overlap"]:
@@ -106,9 +106,11 @@ def evaluate_one(image_path: str) -> dict:
     frame = make_rotated_frame(shape, truth_angle)
     truth_mask, truth_polygon = truth_outline(truth, mapping, shape)
     truth_sides = side_extremes(truth_mask, frame)
+    # 이미지 끝에 걸린 변: 종이 다각형 전체의 끝이 이미지 안에 보이는 종이(그림자를 빼기 전)의 끝보다 바깥
     whole_paper = polygon_extremes(truth_polygon, frame)
-    cut = [side for side in SIDE_NAMES if abs(whole_paper[side] - truth_sides[side]) / px_per_mm > CUT_SIDE_MIN_MM
-           and (whole_paper[side] < truth_sides[side] if side in ("top", "left") else whole_paper[side] > truth_sides[side])]
+    visible_paper = side_extremes(polygon_to_mask(truth_polygon, shape), frame)
+    cut = [side for side in SIDE_NAMES if abs(whole_paper[side] - visible_paper[side]) / px_per_mm > CUT_SIDE_MIN_MM
+           and (whole_paper[side] < visible_paper[side] if side in ("top", "left") else whole_paper[side] > visible_paper[side])]
     record["cut_sides"] = "+".join(cut)
 
     # 지금의 문서 찾기 (프로그램과 같은 설정)
@@ -123,7 +125,8 @@ def evaluate_one(image_path: str) -> dict:
 
     # 새 외곽 모형 맞추기
     started = time.perf_counter()
-    fit = fit_outline(work_bgr, px_per_mm)
+    # 처리 흐름에 넣을 때처럼, 지금 방식이 찾은 기울기도 후보로 준다
+    fit = fit_outline(work_bgr, px_per_mm, hint_angles=(old_angle,))
     record["new_seconds"] = round(time.perf_counter() - started, 2)
     new_found = None
     # CASE: 사각형을 찾음 → 이미지 안쪽만 남겨 잰다 (정답도 이미지 안에 보이는 종이 기준)
@@ -134,6 +137,8 @@ def evaluate_one(image_path: str) -> dict:
     record["new_confident"] = fit.confident
     record["new_reasons"] = " / ".join(fit.reasons)
     record["new_candidates"] = fit.candidate_count
+    record["new_outside_cover"] = round(fit.outside_cover_ratio, 3)
+    record["new_inside_cover"] = round(fit.inside_cover_ratio, 3)
     record["new_support"] = " ".join(f"{name[0]}{side.support:.2f}" for name, side in fit.sides.items())
 
     for prefix, errors in (("old", old_errors), ("new", new_errors)):
@@ -152,7 +157,7 @@ def angle_difference(found: float, truth: float) -> float:
 def write_report(records: list, report_path: Path) -> None:
     """요약 보고서(마크다운)를 쓴다."""
     scored = [record for record in records if "skipped" not in record]
-    lines = ["# 외곽 찾기 비교 (지금 방식 old / 새 모형 new)", "", f"채점한 이미지: {len(scored)}장 (겹친 문서 {len(records) - len(scored)}장 제외)", ""]
+    lines = ["# 외곽 찾기 비교 (지금 방식 old / 새 모형 new)", "", "새 모형에는 지금 방식이 찾은 기울기도 후보로 준다 (처리 흐름에 넣을 때와 같게).", "", f"채점한 이미지: {len(scored)}장 (겹친 문서 {len(records) - len(scored)}장 제외)", ""]
     lines += ["| 기준 | old | new |", "|---|---|---|"]
     for limit in (GOOD_ERROR_MM, 2.0, 5.0):
         counts = []
@@ -185,22 +190,18 @@ def main() -> None:
     arguments = parser.parse_args()
     paths = [str(Path(item)) for item in arguments.images]
     for folder in arguments.data:
-        paths += sorted(str(path) for path in Path(folder).rglob("*.jpg") if path.with_suffix(".json").exists())
-    # CASE: 여러 작업자로 나눠 돌림
+        paths += sorted(str(path) for path in Path(folder).rglob("*.jpg") if truth_path_for(path).exists())
+    records = []
+    # CASE: 여러 작업자로 나눠 돌림 → 끝나는 대로 한 줄씩 찍는다 (작업자마다 OpenCV 스레드는 하나만 써서 CPU를 겹쳐 쓰지 않게)
     if arguments.workers > 1:
-        with ProcessPoolExecutor(arguments.workers) as pool:
-            records = list(pool.map(evaluate_one, paths))
+        with ProcessPoolExecutor(arguments.workers, initializer=cv2.setNumThreads, initargs=(1,)) as pool:
+            for record in pool.map(evaluate_one, paths):
+                records.append(record)
+                print_record(record)
     else:
-        records = [evaluate_one(path) for path in paths]
-    for record in records:
-        # CASE: 건너뛴 이미지
-        if "skipped" in record:
-            print(record["set"], record["file"], "건너뜀:", record["skipped"], flush=True)
-            continue
-        old = " ".join("-" if record[f"old_{side}"] is None else f"{record[f'old_{side}']:+.1f}" for side in SIDE_NAMES)
-        new = " ".join("-" if record[f"new_{side}"] is None else f"{record[f'new_{side}']:+.1f}" for side in SIDE_NAMES)
-        print(f"{record['set']}/{record['file']} [{record['cut_sides']}] old {old} a{record['old_angle_error']:+.1f} | new {new} "
-              f"a{record['new_angle_error']:+.1f} {'O' if record['new_confident'] else 'X'} {record['new_support']} {record['new_seconds']}s", flush=True)
+        for path in paths:
+            records.append(evaluate_one(path))
+            print_record(records[-1])
     # CASE: 표 파일을 달라고 함
     if arguments.csv:
         keys = sorted({key for record in records for key in record})
@@ -211,6 +212,18 @@ def main() -> None:
     # CASE: 보고서를 달라고 함
     if arguments.report:
         write_report(records, Path(arguments.report))
+
+
+def print_record(record: dict) -> None:
+    """채점 결과 한 줄을 찍는다."""
+    # CASE: 건너뛴 이미지
+    if "skipped" in record:
+        print(record["set"], record["file"], "건너뜀:", record["skipped"], flush=True)
+        return
+    old = " ".join("-" if record[f"old_{side}"] is None else f"{record[f'old_{side}']:+.1f}" for side in SIDE_NAMES)
+    new = " ".join("-" if record[f"new_{side}"] is None else f"{record[f'new_{side}']:+.1f}" for side in SIDE_NAMES)
+    print(f"{record['set']}/{record['file']} [{record['cut_sides']}] old {old} a{record['old_angle_error']:+.1f} | new {new} "
+          f"a{record['new_angle_error']:+.1f} {'O' if record['new_confident'] else 'X'} {record['new_support']} {record['new_seconds']}s", flush=True)
 
 
 if __name__ == "__main__":
