@@ -2260,6 +2260,65 @@ def random_hard_options(index: int, rng: random.Random) -> SampleOptions:
     return options
 
 
+# ── 새 상황을 섞은 세트 (--varied, 2026-11-01) ─────────────────────
+# 사전 테스트에 1장씩만 있던 상황(한글, 표·그림·그래프·서식, 접힐 위치·크기를 정한 모서리, 찢어진 모서리)을 무작위 세트에 섞는다
+VARIED_FEATURES = ("korean", "table", "scenery", "chart", "sparse", "form", "dog_ear", "torn")
+
+
+def random_varied_options(index: int, rng: random.Random) -> SampleOptions:
+    """기본 무작위 옵션에 새 상황 하나를 번호 순서대로 돌려 넣는다 (--varied 세트).
+
+    표·그림·그래프·서식은 곧은 직사각형 종이에만 넣는다 (찢어지거나 접혀 없어진 곳까지 그린 선·그림이 정답에 들어가지 않도록).
+    그런 종이가 아니면 한글 본문으로 바꾼다.
+    """
+    options = random_options(index, rng)
+    feature = VARIED_FEATURES[index % len(VARIED_FEATURES)]
+    # CASE: 그림·선이 종이 전체에 걸리는 내용인데 곧은 직사각형 종이가 아님 → 한글 본문으로 바꾼다
+    if feature in ("table", "scenery", "chart", "form") and not plain_rectangle(options):
+        feature = "korean"
+    # CASE 1: 한글 본문
+    if feature == "korean":
+        options.language = "korean"
+    # CASE 2: 표만 있는 문서 (절반은 한글)
+    elif feature == "table":
+        options.content_style = "table"
+        options.language = "korean" if rng.random() < 0.5 else "latin"
+    # CASE 3: 흑백 풍경 그림 (30%는 위·왼쪽·오른쪽 중 1~2개 변의 종이 끝까지 닿음)
+    elif feature == "scenery":
+        options.content_style = "scenery"
+        # CASE: 그림이 종이 끝까지 닿는 경우
+        if rng.random() < 0.3:
+            options.picture_bleed_sides = tuple(rng.sample(["top", "left", "right"], rng.choice([1, 2])))
+    # CASE 4: 막대그래프 (절반은 한글)
+    elif feature == "chart":
+        options.content_style = "chart"
+        options.language = "korean" if rng.random() < 0.5 else "latin"
+    # CASE 5: 거의 빈 문서
+    elif feature == "sparse":
+        options.content_style = "sparse"
+    # CASE 6: 서식 문서 (70%는 한글)
+    elif feature == "form":
+        options.content_style = "form"
+        options.language = "korean" if rng.random() < 0.7 else "latin"
+    # CASE 7: 접힌 모서리 (그림자 없는 곧은 직사각형 종이만, 위치·크기 무작위)
+    elif feature == "dog_ear":
+        # CASE: 접을 수 있는 종이 → 넘버링 모서리가 아닌 곳을 3~30mm로 접는다
+        if options.shape == "rect" and options.shadow_side is None:
+            options.dog_ear = True
+            options.dog_ear_corner = rng.choice(["top_left", "top_right", "bottom_left"])
+            options.dog_ear_size_mm = rng.uniform(3, 30)
+        # CASE: 접을 수 없는 종이 → 한글 본문으로 바꾼다
+        else:
+            options.language = "korean"
+    # CASE 8: 찢어진 모서리 (크게 또는 살짝, 절반은 한글)
+    else:
+        options.shape = rng.choice(["torn", "torn_small"])
+        options.language = "korean" if rng.random() < 0.5 else "latin"
+    # 맨 위 가로줄은 30% 더 넣는다 (기본 40%와 별개로)
+    options.top_rule_line = rng.random() < 0.3
+    return options
+
+
 # ── 봉투 세트 (--envelope) ─────────────────────────────────────
 # 봉투 몸통 크기 (mm): 서류봉투는 각대봉투·C4·C5·규격 소봉투(가로), 돈봉투는 세로로 긴 작은 봉투
 ENVELOPE_SIZES = {
@@ -2361,6 +2420,7 @@ def main() -> None:
     parser.add_argument("--hard", action="store_true", help="어려운 상황을 한 장에 2~4개씩 겹쳐 넣는다")
     parser.add_argument("--envelope", action="store_true", help="서류봉투·돈봉투를 만든다 (--hard·--mino와 함께 쓰지 않음)")
     parser.add_argument("--white-shadow", action="store_true", help="흰 덮개 위 흰 종이 + 한 변 그림자 (다른 세트 옵션과 함께 쓰지 않음)")
+    parser.add_argument("--varied", action="store_true", help="한글·표·그림·그래프·서식·접히거나 찢어진 모서리를 섞는다 (다른 세트 옵션과 함께 쓰지 않음)")
     args = parser.parse_args()
 
     out_dir = Path(args.out)
@@ -2374,6 +2434,9 @@ def main() -> None:
         # CASE 1-1: 흰 종이 + 흰 덮개 세트
         elif args.white_shadow:
             options = random_white_shadow_options(index, rng)
+        # CASE 1-2: 새 상황을 섞은 세트
+        elif args.varied:
+            options = random_varied_options(index, rng)
         # CASE 2: 어려운 상황 세트
         elif args.hard:
             options = random_hard_options(index, rng)

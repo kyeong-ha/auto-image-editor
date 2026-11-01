@@ -191,3 +191,25 @@ def test_torn_corner_records_intact_rectangle(shape):
     assert len(intact) == 4
     for point in truth["paper_polygon"]:
         assert cv2.pointPolygonTest(intact, (float(point[0]), float(point[1])), True) >= -1.0
+
+
+def test_varied_options_cover_new_situations_reproducibly():
+    """--varied 세트: 같은 시드면 같은 설정이고, 8장마다 새 상황(한글·표·그림·그래프·거의 빈 문서·서식·접히거나 찢어진 모서리)이 돌아가며 들어간다."""
+    from tools.make_synthetic import random_varied_options
+
+    def options_for(index: int):
+        """번호에 맞는 시드로 --varied 설정을 만든다 (make_synthetic main과 같은 방식)."""
+        return random_varied_options(index, random.Random(107 * 100000 + index))
+
+    assert options_for(3).__dict__ == options_for(3).__dict__
+    found = set()
+    for index in range(64):
+        options = options_for(index)
+        found.add(options.language)
+        found.add(options.content_style)
+        found.add("dog_ear" if options.dog_ear else options.shape)
+        # 표·그림·그래프·서식은 곧은 직사각형 종이에만 들어간다
+        if options.content_style in ("table", "scenery", "chart", "form"):
+            assert options.shape == "rect" and not options.dog_ear and not options.wavy_edges
+    assert {"korean", "table", "scenery", "chart", "sparse", "form", "dog_ear"} <= found
+    assert found & {"torn", "torn_small"}
