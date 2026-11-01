@@ -57,7 +57,7 @@
 (예: 넘버링 확신도 기준, 넘버링 모서리 구역 크기, 동시에 처리할 파일 수)
 
 ### 사전 테스트용 합성 이미지
-같은 Actions 실행 화면의 Artifacts에서 `pretest-images`를 내려받으면, 상황별 합성 이미지 63장(미농지 14장, 봉투 4장, 흰 종이 + 흰 덮개 4장 포함)과
+같은 Actions 실행 화면의 Artifacts에서 `pretest-images`를 내려받으면, 상황별 합성 이미지 89장(미농지 15장, 봉투 4장, 흰 종이 + 흰 덮개 4장, 접힌 모서리 9장, 찢어진 모서리 5장, 한글 문서 9장 포함)과
 `정답표.csv`(넘버링 정답, 예상 결과, 확인할 점)가 들어 있습니다. 압축을 푼 폴더를 프로그램으로 처리해 정답표와 비교해 보세요.
 
 ## 개인정보 보호
@@ -89,7 +89,7 @@ python -m tools.make_synthetic --out 어려운폴더 --count 400 --seed 71 --har
 python -m tools.make_synthetic --out 봉투폴더 --count 60 --seed 502 --envelope # 서류봉투·돈봉투 (세 번에 한 번은 덮개가 펼쳐짐)
 python -m tools.make_synthetic --out 흰종이폴더 --count 140 --seed 801 --white-shadow # 흰 덮개 위 흰 종이 + 한 변 그림자
 python -m tools.evaluate --data 합성폴더 --report 보고서.md --failures 실패폴더
-python -m tools.make_pretest_set --out 사전테스트                           # 상황별 63장 + 정답표
+python -m tools.make_pretest_set --out 사전테스트                           # 상황별 89장 + 정답표
 
 pyinstaller ScanCropper.spec --noconfirm   # exe 빌드 (Windows에서 실행해야 Windows용이 나옴)
 ```

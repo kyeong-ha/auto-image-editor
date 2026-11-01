@@ -2,6 +2,7 @@
 
 import random
 
+import cv2
 import numpy as np
 import pytest
 
@@ -36,6 +37,15 @@ OPTION_CASES = {
     "테이프": dict(tape=True),
     "서류봉투": dict(envelope="document", paper_color_name="kraft"),
     "돈봉투 덮개 펼침": dict(envelope="money", envelope_flap_open=True),
+    # 사전 테스트 64~83번 (2026-11-01)
+    "접힌 모서리 위치·크기": dict(dog_ear=True, dog_ear_corner="top_left", dog_ear_size_mm=15, top_rule_line=True),
+    "흑백 풍경 그림": dict(content_style="scenery"),
+    "막대그래프": dict(content_style="chart"),
+    "거의 빈 문서": dict(content_style="sparse"),
+    "한글 본문": dict(language="korean"),
+    "한글 표": dict(language="korean", content_style="table"),
+    "한글 서식": dict(language="korean", content_style="form"),
+    "한글 막대그래프": dict(language="korean", content_style="chart"),
 }
 
 
@@ -121,3 +131,63 @@ def test_open_envelope_flap_sticks_out_above_body():
     body_top = paper[:, 1].max() - 190.0 * 300 / 25.4
     assert body_top - paper[:, 1].min() > 25 * 300 / 25.4
     assert all(np.asarray(box)[:, 1].min() > body_top for box in truth["words"])
+
+
+@pytest.mark.parametrize("corner, corner_index", [("top_left", 0), ("top_right", 1), ("bottom_left", 3)])
+def test_dog_ear_corner_and_size_can_be_chosen(corner, corner_index):
+    """접힌 모서리 위치·크기를 정하면 그 모서리가 정한 크기(±15%)만큼 접히고, 접히기 전 직사각형도 정답에 남는다."""
+    options = SampleOptions(paper_size_mm=(120.0, 170.0), dog_ear=True, dog_ear_corner=corner, dog_ear_size_mm=20)
+    _, truth = generate_sample(options, seed=5)
+    unfolded = np.asarray(truth["paper_polygon_intact"])
+    paper = [tuple(point) for point in np.asarray(truth["paper_polygon"]).round(2)]
+    assert len(unfolded) == 4
+    # 접힌 모서리 꼭짓점만 종이 외곽에서 빠진다
+    for index, point in enumerate(unfolded.round(2)):
+        assert (tuple(point) in paper) == (index != corner_index)
+    # 빠진 꼭짓점과 가장 가까운 종이 꼭짓점까지 = 접힌 삼각형 변 길이 (20mm ± 15%, 300dpi)
+    distance_mm = min(np.linalg.norm(np.asarray(point) - unfolded[corner_index]) for point in paper) / (300 / 25.4)
+    assert 20 * 0.85 - 0.1 <= distance_mm <= 20 * 1.15 + 0.1
+
+
+def test_flat_paper_has_no_intact_outline():
+    """모서리가 접히거나 찢어지지 않은 종이는 원래 직사각형 외곽을 정답에 넣지 않는다 (채점기가 보통 외곽을 쓰도록)."""
+    _, truth = generate_sample(SampleOptions(paper_size_mm=(120.0, 170.0)), seed=5)
+    assert "paper_polygon_intact" not in truth
+
+
+def test_scenery_picture_is_one_large_dark_block():
+    """흑백 풍경 그림: 정답 내용 중 가장 큰 상자가 그림이고, 종이 폭의 절반이 넘으며, 그림 안이 회색조다.
+
+    (40% 확률로 넣는 위쪽 가로줄 상자가 하나 더 있을 수 있다)
+    """
+    image, truth = generate_sample(SampleOptions(paper_size_mm=(120.0, 170.0), content_style="scenery"), seed=5)
+    boxes = [np.asarray(box) for box in truth["words"]]
+    box = max(boxes, key=lambda points: np.ptp(points[:, 0]) * np.ptp(points[:, 1]))
+    assert len(boxes) <= 2
+    assert np.ptp(box[:, 0]) > image.shape[1] * 0.4
+    x0, y0 = box.min(axis=0).astype(int) + 20
+    x1, y1 = box.max(axis=0).astype(int) - 20
+    picture = image[y0:y1, x0:x1].astype(int)
+    # 색이 없는 흑백: 채널 평균이 거의 같다 (픽셀마다는 스캔 잡음·압축 때문에 조금씩 다르다)
+    channel_means = picture.reshape(-1, 3).mean(axis=0)
+    assert np.ptp(channel_means) < 4
+    assert picture.mean() < 170
+
+
+def test_korean_document_uses_korean_words():
+    """한글 문서: 같은 시드의 영문 문서와 글자 배치가 달라지고(한글 글꼴), 정답 글자 상자가 충분히 많다."""
+    _, latin = generate_sample(SampleOptions(paper_size_mm=(120.0, 170.0)), seed=5)
+    _, korean = generate_sample(SampleOptions(paper_size_mm=(120.0, 170.0), language="korean"), seed=5)
+    assert korean["options"]["language"] == "korean"
+    assert len(korean["words"]) > 50
+    assert korean["words"] != latin["words"]
+
+
+@pytest.mark.parametrize("shape", ["torn", "torn_small"])
+def test_torn_corner_records_intact_rectangle(shape):
+    """찢어진 모서리: 원래 직사각형(꼭짓점 4개)이 정답에 남고, 찢어진 종이 외곽은 모두 그 안에 있다."""
+    _, truth = generate_sample(SampleOptions(paper_size_mm=(120.0, 170.0), shape=shape), seed=5)
+    intact = np.asarray(truth["paper_polygon_intact"], dtype=np.float32)
+    assert len(intact) == 4
+    for point in truth["paper_polygon"]:
+        assert cv2.pointPolygonTest(intact, (float(point[0]), float(point[1])), True) >= -1.0

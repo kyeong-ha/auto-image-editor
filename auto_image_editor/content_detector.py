@@ -8,6 +8,8 @@
 - 종이 바로 바깥 띠(종이 위까지 걸친 그림자 등) 안의 글자는, 변을 따라 길게 이어지는 그림자와 구별하기 위해
   변 기울기대로 비스듬히 놓은 긴 직선 커널로 찾는다.
 - 종이 결·찢어진 보풀·얼룩 같은 작고 외딴 점은 글자로 보지 않는다 (여백을 남기는 원인).
+- 그림·사진처럼 넓게 칠해진 영역은 가는 획이 아니라 블랙햇으로 잡히지 않으므로, 종이 색과 크게 다른 넓은 영역도 내용으로 본다
+  (종이 끝까지 닿은 그림이 종이 끝을 살짝 잘라 내는 자르기 때문에 잘리지 않도록. 2026-11-01).
 - 결과는 원본 작업 좌표의 볼록 껍질 점들이다. 어떤 각도로 돌려도 글자를 감싸는 상자는
   이 점들만으로 정확히 구할 수 있어, 기울기를 다시 맞춰 볼 때 다시 계산할 필요가 없다.
 """
@@ -39,6 +41,12 @@ SPECK_GAP_MM = 2.0
 SLIVER_MAX_AREA_MM2 = 0.6
 SLIVER_MAX_THICKNESS_MM = 0.35
 SLIVER_MAX_LENGTH_MM = 2.0
+
+# 넓게 칠해진 영역(그림·사진): 종이 색과 이 색 차이(ΔE)보다 크게 다르고,
+# 이 지름(mm) 원으로 열어도 남으며(글자·선 같은 가는 획은 사라짐), 이 넓이(mm²) 이상인 덩어리
+BLOCK_MIN_DELTA_E = 25.0
+BLOCK_OPEN_MM = 3.0
+BLOCK_MIN_AREA_MM2 = 100.0
 
 
 def remove_small_components(mask: np.ndarray, min_area_px: int) -> np.ndarray:
@@ -126,6 +134,17 @@ def make_line_kernel(direction: np.ndarray, length_px: int) -> np.ndarray:
     return kernel
 
 
+def find_filled_blocks(work_lab: np.ndarray, paper_lab: np.ndarray, paper_inner: np.ndarray, frame, px_per_mm: float) -> np.ndarray:
+    """종이 안에서 종이 색과 크게 다른 넓은 영역(그림·사진 등)을 찾아 바로 세운 좌표의 흑백 표시로 돌려준다."""
+    different = (np.linalg.norm(work_lab - paper_lab, axis=2) > BLOCK_MIN_DELTA_E) & (paper_inner > 0)
+    open_size = max(3, int(round(BLOCK_OPEN_MM * px_per_mm)) | 1)
+    blocks = cv2.morphologyEx(different.astype(np.uint8) * 255, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (open_size, open_size)))
+    # 열기는 덩어리 끝을 조금 깎으므로, 깎인 만큼 원래 다른 색이던 곳까지 되살린다 (그림 끝이 종이 끝에 닿은 경우를 놓치지 않도록)
+    blocks = cv2.bitwise_and(cv2.dilate(blocks, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (open_size, open_size))), different.astype(np.uint8) * 255)
+    blocks = remove_small_components(blocks, int(round(BLOCK_MIN_AREA_MM2 * px_per_mm * px_per_mm)))
+    return cv2.warpAffine(blocks, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
+
+
 def detect_content_points(
     work_bgr: np.ndarray,
     paper_mask: np.ndarray,
@@ -133,11 +152,14 @@ def detect_content_points(
     paper_angle_deg: float,
     px_per_mm: float,
     component_mask: np.ndarray | None = None,
+    paper_lab: np.ndarray | None = None,
+    work_lab: np.ndarray | None = None,
 ) -> np.ndarray:
     """문서 안 글자들을 감싸는 볼록 껍질 점들(원본 작업 좌표)을 돌려준다. 글자가 없으면 빈 배열.
 
     작업 이미지를 돌리지 않고 기울어진 원래 모습 그대로에서 잉크를 찾고, 잉크 표시만 바로 세운 좌표로 옮긴다.
     component_mask: 여백과 다른 색으로 잡힌 덩어리 (종이 + 그림자 등). 있으면 가장자리 띠 잉크 중 덩어리 바깥(여백)에 닿은 것을 뺀다
+    paper_lab, work_lab: 종이 색과 작업 이미지의 Lab (조명을 평평하게 고친 것). 둘 다 있으면 넓게 칠해진 그림·사진 영역도 내용으로 본다
     """
     frame = make_rotated_frame(paper_mask.shape, paper_angle_deg)
     inverse_linear = np.linalg.inv(frame.matrix[:, :2])
@@ -247,6 +269,9 @@ def detect_content_points(
         sliver_thickness_px=SLIVER_MAX_THICKNESS_MM * px_per_mm,
         sliver_length_px=SLIVER_MAX_LENGTH_MM * px_per_mm,
     )
+    # CASE: 종이 색을 알 때만 → 그림·사진처럼 넓게 칠해진 영역도 내용으로 더한다
+    if paper_lab is not None and work_lab is not None:
+        ink = cv2.bitwise_or(ink, find_filled_blocks(work_lab, paper_lab, paper_inner, frame, px_per_mm))
     rows_with_ink = np.where(ink.any(axis=1))[0]
     # CASE: 글자가 하나도 없음 (빈 문서)
     if len(rows_with_ink) == 0:

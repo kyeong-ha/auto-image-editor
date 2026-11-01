@@ -50,6 +50,15 @@ FAKE_WORDS = (
     "2019 2020 2021 No. 12 345 6789 A-1 B-2 total date name"
 ).split()
 
+# 한글 문서용 낱말 (language="korean"). 가상의 사무 문서처럼 보이게 고른 흔한 낱말들
+KOREAN_WORDS = (
+    "회의 결과 보고서 다음과 같이 합니다 계약 서류 관리 담당자 확인 기록 보존 기간 부서 협조 요청 사항 "
+    "제1조 제2조 목적 이 규정은 업무 처리 절차 정한다 신청서 접수 일자 2021년 3월 15일 금액 원정 "
+    "위와 같이 증명합니다 첨부 별지 참조 검토 의견 승인 결재 대표이사 총무팀 인사 예산 집행 내역 "
+    "주소 성명 연락처 비고 합계 수량 단가 품목 납품 기한 내 반드시 제출 바랍니다 감사합니다"
+).split()
+KOREAN_TITLES = ["회의 결과 보고서", "업무 협조 요청", "물품 납품 확인서", "예산 집행 내역", "자료 보존 기록부", "신청서"]
+
 # 종이 색 후보 (RGB): 흰색, 베이지색, 주황색, 갈색, 회색, 미농지(얇고 반투명한 연한 미색 종이)
 PAPER_COLORS = {
     "white": (244, 243, 238),
@@ -162,7 +171,7 @@ class SampleOptions:
     fibers: bool = False  # 섬유 결·구름 무늬, 찢어진 곳의 보풀
     show_through: bool = False  # 뒷면 글자가 좌우 반전되어 옅게 비침
     # 추가 상황 (사전 테스트용). 기본값이면 아무것도 하지 않고 난수도 쓰지 않아 기존 세트가 그대로 만들어진다
-    content_style: str = "text"  # text(본문 글) / table(표만 있는 문서)
+    content_style: str = "text"  # text(본문 글) / table(표만) / scenery(흑백 풍경 그림만) / chart(막대그래프) / sparse(거의 빈 문서) / form(제목+표+본문 서식)
     ink: str = "print"  # print(인쇄 글자) / pencil(연필 글씨: 옅은 회색, 줄이 조금씩 흔들리고 결이 거침)
     aged: bool = False  # 빛바램: 가장자리부터 누렇게 변색, 갈색 반점
     content_bleed: bool = False  # 원본 자체가 글자·표가 종이 끝에서 잘려 있음 (내용에 여백이 없음)
@@ -195,6 +204,14 @@ class SampleOptions:
     envelope: str | None = None  # document(서류봉투: 보내는 곳·받는 곳 인쇄) / money(돈봉투: 가운데 큰 세로 글씨)
     envelope_flap_open: bool = False  # 뒷면 덮개가 펼쳐진 채 스캔됨 (몸통 위로 튀어나오고, 끝이 비스듬하거나 뾰족함)
     cover_gradient: float = 1.0  # 덮개 밝기 기울기 세기 (1이 기본. 작을수록 덮개가 고르다)
+    # 내용·모양을 정해서 만드는 상황 (사전 테스트용, 2026-11-01). 기본값이면 아무것도 하지 않고 난수 흐름도 그대로다
+    language: str = "latin"  # 본문 글자: latin(영문 흉내 글) / korean(한글)
+    dog_ear_corner: str | None = None  # 접힐 모서리를 정함: top_left / top_right / bottom_left (None이면 무작위)
+    dog_ear_size_mm: float | None = None  # 접힌 삼각형 변 길이(mm, ±15% 흔듦). None이면 8~25mm 무작위
+    top_rule_line: bool = False  # 위쪽 가로줄(문서에 인쇄된 선)을 반드시 넣음 (False면 40% 확률)
+    # 흑백 풍경 그림이 종이 끝까지 닿는 변 (top / left / right 중에서. 아래는 넘버링 자리라 뺀다).
+    # 그 변만 종이 끝 안쪽 띠가 그림 색이 되어, 변마다 띠 색이 다른 문서가 된다
+    picture_bleed_sides: tuple = ()
 
 
 @dataclass
@@ -210,6 +227,7 @@ class PaperLayout:
     numbering_hard: bool
     paper_rgb: tuple = (0, 0, 0)  # 글자를 넣기 전 종이 바탕색
     numbering_hull: np.ndarray | None = None  # 넘버링 잉크의 볼록 껍질 점들 (종이 좌표)
+    intact_polygon: np.ndarray | None = None  # 모서리가 접히거나 찢어진 종이의 원래 직사각형 외곽 (그런 종이가 아니면 None)
 
 
 def make_paper_polygon(width: float, height: float, options: SampleOptions, rng: random.Random) -> np.ndarray:
@@ -326,13 +344,27 @@ def fold_corner(polygon: np.ndarray, options: SampleOptions, rng: random.Random)
 
     돌려주는 값: (모서리가 대각선으로 없어진 종이 다각형, 접혀 올라온 뒷면 삼각형 3점)
     """
-    stamp_corner = {"top_left": 0, "top_right": 1, "bottom_right": 2, "bottom_left": 3}.get(options.stamp_position)
-    corner_index = rng.choice([index for index in range(4) if index != stamp_corner])
+    corner_numbers = {"top_left": 0, "top_right": 1, "bottom_right": 2, "bottom_left": 3}
+    # CASE 1: 접힐 모서리를 정해 둠 (사전 테스트)
+    if options.dog_ear_corner is not None:
+        corner_index = corner_numbers[options.dog_ear_corner]
+    # CASE 2: 넘버링 모서리가 아닌 곳 중 무작위
+    else:
+        stamp_corner = corner_numbers.get(options.stamp_position)
+        corner_index = rng.choice([index for index in range(4) if index != stamp_corner])
     corner = polygon[corner_index]
     previous_corner = polygon[corner_index - 1]
     next_corner = polygon[(corner_index + 1) % 4]
-    leg_a = corner + (previous_corner - corner) / np.linalg.norm(previous_corner - corner) * mm_to_px(rng.uniform(8, 25))
-    leg_b = corner + (next_corner - corner) / np.linalg.norm(next_corner - corner) * mm_to_px(rng.uniform(8, 25))
+    # CASE 1: 접힌 크기를 정해 둠 → 그 크기에서 ±15%만 흔든다
+    if options.dog_ear_size_mm is not None:
+        leg_a_mm = options.dog_ear_size_mm * rng.uniform(0.85, 1.15)
+        leg_b_mm = options.dog_ear_size_mm * rng.uniform(0.85, 1.15)
+    # CASE 2: 8~25mm 무작위
+    else:
+        leg_a_mm = rng.uniform(8, 25)
+        leg_b_mm = rng.uniform(8, 25)
+    leg_a = corner + (previous_corner - corner) / np.linalg.norm(previous_corner - corner) * mm_to_px(leg_a_mm)
+    leg_b = corner + (next_corner - corner) / np.linalg.norm(next_corner - corner) * mm_to_px(leg_b_mm)
     # 접힌 모서리 끝 = 접는 선(leg_a ~ leg_b)에 대해 원래 모서리를 뒤집은 점
     fold_unit = (leg_b - leg_a) / np.linalg.norm(leg_b - leg_a)
     projected = leg_a + fold_unit * np.dot(corner - leg_a, fold_unit)
@@ -380,6 +412,69 @@ def make_photo_block(block_w: int, block_h: int, rng: random.Random) -> np.ndarr
     gray = low + np.clip(pattern, 0, 1) * (high - low)
     tint = np.array([rng.uniform(0.9, 1.1) for _ in range(3)], dtype=np.float32)
     return np.clip(gray[..., None] * tint, 0, 255).astype(np.uint8)
+
+
+def make_landscape_picture(picture_w: int, picture_h: int, rng: random.Random) -> np.ndarray:
+    """흑백 풍경 그림(하늘·구름·해·먼 산·가까운 산·나무·들판)을 만든다 (RGB, 회색조)."""
+    rows = np.linspace(0.0, 1.0, picture_h, dtype=np.float32)[:, None]
+    sky_top, sky_bottom = rng.uniform(110, 160), rng.uniform(185, 220)
+    image = np.repeat(sky_top + (sky_bottom - sky_top) * rows, picture_w, axis=1)
+    # 구름: 낮은 주파수 무늬를 하늘 위쪽에만
+    cloud_grid = np.array([[rng.random() for _ in range(9)] for _ in range(6)], dtype=np.float32)
+    clouds = cv2.resize(cloud_grid, (picture_w, picture_h), interpolation=cv2.INTER_CUBIC)
+    image += np.clip(clouds - 0.55, 0, 1) * 70 * np.clip(1.0 - rows * 1.6, 0, 1)
+    # 해
+    radius = int(min(picture_w, picture_h) * rng.uniform(0.05, 0.09))
+    cv2.circle(image, (int(picture_w * rng.uniform(0.15, 0.85)), int(picture_h * rng.uniform(0.12, 0.3))), radius, 245, -1, cv2.LINE_AA)
+    # 산: 먼 산(밝게) → 가까운 산(어둡게) 순서로 겹쳐 그린다
+    for level, value in ((rng.uniform(0.35, 0.45), rng.uniform(140, 165)), (rng.uniform(0.5, 0.6), rng.uniform(90, 115)), (rng.uniform(0.68, 0.78), rng.uniform(45, 70))):
+        step = max(4, picture_w // rng.randint(8, 16))
+        ridge_x = np.arange(0, picture_w + step, step, dtype=np.float32)
+        ridge_y = np.array([picture_h * (level + rng.uniform(-0.12, 0.08)) for _ in ridge_x], dtype=np.float32)
+        ridge = smooth_curve(np.stack([ridge_x, ridge_y], axis=1), rounds=3)
+        outline = np.vstack([ridge, [[picture_w, picture_h], [0, picture_h]]])
+        cv2.fillPoly(image, [np.round(outline).astype(np.int32)], float(value), cv2.LINE_AA)
+    # 가까운 들판의 나무: 어두운 세모 모양
+    for _ in range(rng.randint(4, 10)):
+        tree_x = rng.uniform(0.03, 0.97) * picture_w
+        tree_bottom = picture_h * rng.uniform(0.82, 0.97)
+        tree_h = picture_h * rng.uniform(0.08, 0.18)
+        tree_w = tree_h * rng.uniform(0.35, 0.5)
+        tree = np.array([[tree_x, tree_bottom - tree_h], [tree_x + tree_w / 2, tree_bottom], [tree_x - tree_w / 2, tree_bottom]])
+        cv2.fillPoly(image, [np.round(tree).astype(np.int32)], float(rng.uniform(15, 35)), cv2.LINE_AA)
+    # 인쇄된 사진 같은 고운 알갱이
+    grain = np.random.default_rng(rng.randrange(2 ** 32)).normal(0.0, 4.0, size=(picture_h, picture_w)).astype(np.float32)
+    image += cv2.GaussianBlur(grain, (0, 0), 1.0)
+    gray = np.clip(image, 0, 255).astype(np.uint8)
+    return np.repeat(gray[..., None], 3, axis=2)
+
+
+def draw_bar_chart(draw, box: tuple, text_color: tuple, font, korean: bool, place_word, word_boxes: list, allowed_mask, rng: random.Random) -> None:
+    """막대그래프(세로축·가로축, 회색 막대, 눈금 숫자, 막대 이름)를 box 안에 그리고 정답 내용에 넣는다."""
+    x0, y0, x1, y1 = box
+    axis_left = x0 + mm_to_px(14)
+    axis_bottom = y1 - mm_to_px(8)
+    line_width = max(2, int(round(mm_to_px(0.3))))
+    # 축 (정답 내용에도 넣는다)
+    draw.line((axis_left, y0, axis_left, axis_bottom), fill=text_color, width=line_width)
+    draw.line((axis_left, axis_bottom, x1, axis_bottom), fill=text_color, width=line_width)
+    word_boxes.append(box_corners((axis_left - line_width, y0, x1, axis_bottom + line_width)))
+    # 세로축 눈금 숫자
+    for tick in range(5):
+        tick_y = axis_bottom - (axis_bottom - y0) * tick / 4
+        place_word(x0, tick_y - mm_to_px(2), str(tick * 25), font, allowed_mask)
+    # 막대와 막대 이름 (한글: 1월, 2월 … / 영문: Q1, Q2 …)
+    bar_count = rng.randint(4, 8)
+    slot = (x1 - axis_left) / bar_count
+    for index in range(bar_count):
+        bar_left = axis_left + slot * (index + 0.2)
+        bar_right = axis_left + slot * (index + 0.8)
+        bar_top = axis_bottom - (axis_bottom - y0) * rng.uniform(0.2, 0.95)
+        shade = rng.randint(70, 170)
+        draw.rectangle((bar_left, bar_top, bar_right, axis_bottom), fill=(shade, shade, shade), outline=text_color, width=line_width)
+        word_boxes.append(box_corners((bar_left, bar_top, bar_right, axis_bottom)))
+        label = f"{index + 1}월" if korean else f"Q{index + 1}"
+        place_word(bar_left, axis_bottom + mm_to_px(1.5), label, font, allowed_mask)
 
 
 def torn_edge_points(polygon: np.ndarray, width: float, height: float) -> np.ndarray:
@@ -1054,8 +1149,13 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
     else:
         polygon = make_paper_polygon(width, height, options, rng)
     flap = None
-    # CASE: 모서리가 앞으로 접힘 → 종이 모양에서 모서리 삼각형을 빼고, 접힌 뒷면 삼각형 자리를 기억한다
+    intact_polygon = None
+    # CASE: 모서리가 크게·살짝 찢어짐 → 찢어지기 전 직사각형을 기억한다 (채점기는 이 직사각형 전체를 정답 자르기 기준으로 쓴다)
+    if options.shape in ("torn", "torn_small") and body_top == 0:
+        intact_polygon = np.array([[0.0, 0.0], [width, 0.0], [width, height], [0.0, height]], dtype=np.float64)
+    # CASE: 모서리가 앞으로 접힘 → 종이 모양에서 모서리 삼각형을 빼고, 접힌 뒷면 삼각형 자리와 접히기 전 외곽을 기억한다
     if options.dog_ear and options.shape == "rect" and not options.wavy_edges:
+        intact_polygon = polygon
         polygon, flap = fold_corner(polygon, options, rng)
     alpha = polygon_mask(polygon, width, height)
     # CASE: 펀치 구멍 → 구멍 자리는 종이가 없어 덮개가 보인다 (글자도 피해 간다)
@@ -1132,6 +1232,11 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
         pencil_value = rng.randint(105, 135)
         text_color = (pencil_value, pencil_value, pencil_value + 6)
     font_file = rng.choice(BODY_FONT_FILES)
+    words = FAKE_WORDS
+    # CASE: 한글 문서 → 한글 글꼴과 한글 낱말 (영문 글꼴 고르기용 난수는 위에서 그대로 뽑아 난수 흐름을 맞춘다)
+    if options.language == "korean":
+        font_file = CJK_FONT_FILES
+        words = KOREAN_WORDS
     font_px = int(mm_to_px(rng.uniform(2.6, 4.2)))
     font = ImageFont.truetype(font_path(font_file), font_px)
     line_height = int(font_px * rng.uniform(1.5, 1.9))
@@ -1175,14 +1280,40 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
             for left, right in zip(column_edges[:-1], column_edges[1:]):
                 # CASE: 칸의 70%에만 글을 넣는다
                 if rng.random() < 0.7:
-                    word = rng.choice(FAKE_WORDS)
+                    word = rng.choice(words)
                     place_word(left + mm_to_px(1.5), top + (bottom - top) * 0.25, word, cell_font, safe_mask)
+
+    def write_paragraphs(y_start: float, y_end: float) -> None:
+        """y_start ~ y_end 사이를 본문 글줄로 채운다 (문단 사이 빈 줄, 짧게 끝나는 줄 포함)."""
+        y = y_start
+        while y < y_end - line_height:
+            # CASE: 문단 사이 빈 줄
+            if rng.random() < 0.12:
+                y += line_height
+                continue
+            x = margin_left
+            line_end = width - margin_right - (0 if rng.random() < 0.6 else rng.uniform(0, width * 0.4))
+            while x < line_end:
+                word = rng.choice(words)
+                place_word(x, y, word, font, safe_mask)
+                x += draw.textlength(word + " ", font=font)
+            y += line_height
+
+    def write_title(y: float, scale: float) -> float:
+        """가운데 정렬 제목 한 줄을 쓰고, 제목 아래 y 위치를 돌려준다."""
+        title_font = ImageFont.truetype(font_path(font_file), int(font_px * scale))
+        title = rng.choice(KOREAN_TITLES) if options.language == "korean" else " ".join(rng.choice(words) for _ in range(3)).upper()
+        box = draw.textbbox((0, 0), title, font=title_font)
+        place_word((width - (box[2] - box[0])) / 2 - box[0], y, title, title_font, safe_mask)
+        return y + (box[3] - box[1]) + line_height
 
     # 본문
     margin_left = mm_to_px(rng.uniform(12, 25))
     margin_right = mm_to_px(rng.uniform(12, 25))
     margin_top = mm_to_px(rng.uniform(15, 30))
     margin_bottom = mm_to_px(rng.uniform(20, 35))
+    # 넘버링 자리 바로 위까지 (그림·표·그래프가 넘버링을 덮지 않게)
+    content_bottom = min(height - margin_bottom, stamp_reserved[1] - mm_to_px(2))
     # CASE 1: 표만 있는 문서 → 위아래로 표 1~2개 (넘버링 자리는 비운다)
     if options.content_style == "table":
         table_bottom = min(height - margin_bottom, stamp_reserved[1] - mm_to_px(2))
@@ -1193,6 +1324,44 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
             top = margin_top + index * (table_height + gap)
             row_count = max(3, int(table_height / mm_to_px(rng.uniform(7, 10))))
             draw_table(margin_left, top, width - margin_right, top + table_height, row_count, rng.randint(3, 6))
+    # CASE 1-1: 흑백 풍경 그림만 있는 문서 → 종이 대부분을 차지하는 그림 1장
+    elif options.content_style == "scenery":
+        picture_w = int(width - margin_left - margin_right)
+        picture_h = int(min(content_bottom - margin_top, picture_w * rng.uniform(0.6, 1.3)))
+        x0, y0 = int(margin_left), int(margin_top)
+        x1, y1 = x0 + picture_w, y0 + picture_h
+        bleed = int(mm_to_px(3))
+        # CASE: 그림이 종이 끝까지 닿는 변 → 그 변 쪽으로 종이 밖까지 그림을 늘린다 (종이 끝에서 잘린 그림)
+        if "top" in options.picture_bleed_sides:
+            y0 = -bleed
+        if "left" in options.picture_bleed_sides:
+            x0 = -bleed
+        if "right" in options.picture_bleed_sides:
+            x1 = width + bleed
+        pil_paper.paste(Image.fromarray(make_landscape_picture(x1 - x0, y1 - y0, rng)), (x0, y0))
+        add_clipped_box((x0, y0, x1, y1))
+    # CASE 1-2: 막대그래프만 있는 문서 → 제목 + 축 + 막대 + 눈금 글
+    elif options.content_style == "chart":
+        chart_top = write_title(margin_top, 1.4)
+        draw_bar_chart(draw, (margin_left, chart_top, width - margin_right, min(content_bottom, chart_top + mm_to_px(rng.uniform(110, 170)))),
+                       text_color, font, options.language == "korean", place_word, word_boxes, safe_mask, rng)
+    # CASE 1-3: 거의 빈 문서 → 제목 한 줄 + 짧은 글 2~4줄
+    elif options.content_style == "sparse":
+        y = write_title(margin_top, 1.5)
+        for _ in range(rng.randint(2, 4)):
+            x = margin_left
+            line_end = margin_left + (width - margin_left - margin_right) * rng.uniform(0.3, 0.8)
+            while x < line_end:
+                word = rng.choice(words)
+                place_word(x, y, word, font, safe_mask)
+                x += draw.textlength(word + " ", font=font)
+            y += line_height
+    # CASE 1-4: 서식 문서 → 제목 + 칸이 있는 표 + 본문 몇 줄
+    elif options.content_style == "form":
+        table_top = write_title(margin_top, 1.6)
+        table_height = mm_to_px(rng.uniform(50, 90))
+        draw_table(margin_left, table_top, width - margin_right, table_top + table_height, rng.randint(5, 8), rng.randint(2, 4))
+        write_paragraphs(table_top + table_height + mm_to_px(8), content_bottom)
     # CASE 2: 원본 자체가 내용이 종이 끝에서 잘린 문서 → 본문은 아래에서 종이 끝에서 잘린 글줄로 채운다
     elif options.content_bleed:
         pass
@@ -1203,20 +1372,7 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
         draw_envelope_content(draw, body_mask, reserved_boxes, word_boxes, width, body_top, height, options, rng)
     # CASE 4: 보통 본문 글
     else:
-        y = margin_top
-        while y < height - margin_bottom - line_height:
-            # CASE 3-1: 문단 사이 빈 줄
-            if rng.random() < 0.12:
-                y += line_height
-                continue
-            x = margin_left
-            line_end = width - margin_right - (0 if rng.random() < 0.6 else rng.uniform(0, width * 0.4))
-            while x < line_end:
-                word = rng.choice(FAKE_WORDS)
-                box = place_word(x, y, word, font, safe_mask)
-                word_width = draw.textlength(word + " ", font=font)
-                x += word_width
-            y += line_height
+        write_paragraphs(margin_top, height - margin_bottom)
 
     # 원본 자체가 내용이 종이 끝에서 잘린 문서: 위·왼쪽·오른쪽 밖으로 이어지는 표와 좌우 끝에서 잘린 글줄
     if options.content_bleed:
@@ -1226,7 +1382,7 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
         while y < height - margin_bottom - line_height:
             x = -mm_to_px(rng.uniform(3, 15))
             while x < width + mm_to_px(5):
-                word = rng.choice(FAKE_WORDS)
+                word = rng.choice(words)
                 box = draw.textbbox((x, y), word, font=font)
                 # CASE: 넘버링 자리와 겹치지 않을 때만 그린다
                 if not box_overlaps(box, reserved_boxes):
@@ -1237,7 +1393,7 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
 
     # 위쪽 가로줄 (문서 안에 인쇄된 선: 그림자와 헷갈리지 않아야 함). 봉투에는 넣지 않는다
     # (봉투가 아니면 난수를 먼저 뽑아 기존 세트가 그대로 만들어지게 한다)
-    if options.envelope is None and rng.random() < 0.4:
+    if options.envelope is None and (rng.random() < 0.4 or options.top_rule_line):
         rule_y = mm_to_px(rng.uniform(8, 14))
         rule_line = (margin_left, rule_y, width - margin_right, rule_y)
         rule_width = max(2, int(mm_to_px(0.3)))
@@ -1260,7 +1416,7 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
         for _ in range(rng.randint(1, 3)):
             side = rng.choice(["top", "bottom", "left", "right"])
             gap = mm_to_px(rng.uniform(1.0, 3.0))
-            word = rng.choice(FAKE_WORDS)
+            word = rng.choice(words)
             box = draw.textbbox((0, 0), word, font=font)
             word_w, word_h = box[2] - box[0], box[3] - box[1]
             # CASE: 어느 변 가까이에 놓을지에 따라 위치 계산
@@ -1282,7 +1438,7 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
         side = options.shadow_side
         for _ in range(rng.randint(1, 2)):
             gap = mm_to_px(rng.uniform(1.0, options.shadow_inside_mm - 0.3))
-            word = rng.choice(FAKE_WORDS)
+            word = rng.choice(words)
             box = draw.textbbox((0, 0), word, font=font)
             word_w, word_h = box[2] - box[0], box[3] - box[1]
             # CASE: 그림자가 생긴 변에 따라 글자 위치 계산
@@ -1301,7 +1457,7 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
 
     # 사다리꼴 날개 부분(직사각형으로 자르면 잘리는 부분)에 글자 넣기
     if options.wing_text and options.shape in ("trapezoid_tb", "trapezoid_lr"):
-        word = rng.choice(FAKE_WORDS)
+        word = rng.choice(words)
         box = draw.textbbox((0, 0), word, font=font)
         word_w, word_h = box[2] - box[0], box[3] - box[1]
         placed = False
@@ -1362,6 +1518,7 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
         numbering_hard=numbering_hard,
         paper_rgb=paper_rgb,
         numbering_hull=stamp_hull,
+        intact_polygon=intact_polygon,
     )
 
 
@@ -1824,6 +1981,9 @@ def generate_sample(options: SampleOptions, seed: int) -> tuple:
         "paper_background_delta_e": round(paper_background_delta_e(layout.paper_rgb, background_rgb, options.paper_opacity), 1),
         "options": {key: (list(value) if isinstance(value, tuple) else value) for key, value in options.__dict__.items()},
     }
+    # CASE: 모서리가 접히거나 찢어진 종이 → 원래 직사각형 외곽도 남긴다 (채점기는 이 직사각형을 정답 자르기 기준으로 쓴다)
+    if layout.intact_polygon is not None:
+        truth["paper_polygon_intact"] = to_output(transform_points(placement, layout.intact_polygon)).round(2).tolist()
     return scan, truth
 
 
