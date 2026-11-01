@@ -123,7 +123,12 @@ def oracle_sides(truth: dict, loaded, settings: Settings) -> tuple:
     to_work = mapping.full_to_work
     work_px_per_mm = loaded.dpi / 25.4 / mapping.factor
 
-    paper = polygon_to_mask(transform_points(to_work, truth["paper_polygon"]), work_bgr.shape[:2])
+    paper_polygon = truth["paper_polygon"]
+    # CASE: 모서리가 접힌 종이 → 접히기 전 직사각형 전체를 정답 자르기 기준으로 쓴다
+    # (요구사항 2026-11-01: 접힌 귀퉁이 여백을 줄이려고 빈 종이를 잘라 내지 않고, 종이 전체를 남긴 채 완료가 정답)
+    if truth.get("paper_polygon_before_fold") is not None:
+        paper_polygon = truth["paper_polygon_before_fold"]
+    paper = polygon_to_mask(transform_points(to_work, paper_polygon), work_bgr.shape[:2])
     # CASE: 그림자가 있으면 그림자 영역은 종이에서 뺀다
     for polygon in truth_shadow_polygons(truth):
         shadow = polygon_to_mask(transform_points(to_work, polygon), work_bgr.shape[:2])
@@ -406,9 +411,12 @@ def feature_names(options: dict, truth: dict) -> str:
     # CASE: 넘버링 도장이 더 기울어 찍힘
     if options.get("stamp_extra_tilt", 0):
         names.append("stamp_tilt")
-    # CASE: 표만 있는 문서
+    # CASE: 본문 글이 아닌 문서 (표만·흑백 풍경 그림·막대그래프·거의 빈 문서·서식)
     if options.get("content_style", "text") != "text":
         names.append(options["content_style"])
+    # CASE: 한글 문서
+    if options.get("language", "latin") != "latin":
+        names.append(options["language"])
     # CASE: 연필 글씨
     if options.get("ink", "print") != "print":
         names.append(options["ink"])

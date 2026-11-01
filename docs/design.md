@@ -22,7 +22,7 @@ auto_image_editor/
   settings.py               기준값 모음
 tools/
   make_synthetic.py         합성 스캔 이미지 + 정답 생성기
-  make_pretest_set.py       사전 테스트용 상황별 합성 이미지 63장 + 정답표
+  make_pretest_set.py       사전 테스트용 상황별 합성 이미지 83장 + 정답표
   evaluate.py               정확도 측정
 tests/                      자동 테스트 (합성 이미지는 실행할 때 만든다)
 ScanCropper.spec            exe 빌드 설정
