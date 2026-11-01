@@ -76,6 +76,9 @@ LINE_STRUCTURE_MAX_FILL = 0.15
 OUTSIDE_INK_REACH_MM = 20.0
 OUTSIDE_INK_SEGMENT_MM2 = 1.0
 OUTSIDE_INK_MAX_SEGMENT_RATIO = 0.3
+# 바깥 종이 검사: 덮개가 시작된 곳부터 이 거리(mm) 안에서 안쪽 종이 색인 행이 이 비율을 넘으면 종이 끝이 아니다
+OUTSIDE_PAPER_REACH_MM = 20.0
+OUTSIDE_PAPER_MAX_RATIO = 0.15
 # 바깥 검사: 변에서 이 범위(mm) 안에서 덮개 색이 시작되어야 한다 (그 사이는 그림자). 덮개 색 판정 창 폭 (mm)
 OUTSIDE_COVER_START_MM = (1.0, 8.0)
 COVER_WINDOW_MM = 2.0
@@ -729,6 +732,18 @@ def examine_side(profile: AxisProfile, low_side: bool, position: int, extent: sl
             if gap is None or cover is None or not shadow_of(gap, cover) or darkest is None or darkest > cover[0] - SHADOW_MIN_DEPTH_L:
                 return None
 
+    # 바깥 종이: 종이가 덮개와 구별되는 문서에서, 덮개가 시작된 곳부터 20mm 안에 안쪽 종이와 같은 색이 다시 나타나면
+    # 이 위치는 종이 끝이 아니다 (봉투 덮개 위 흰 띠지, 종이 위 그림·표 테두리처럼 바깥에 종이가 더 이어지는 곳)
+    if outside_gap_mm is not None and deep_distance > COVER_MAX_DISTANCE:
+        beyond = outward_rows(position, low_side, outside_gap_mm, outside_gap_mm + OUTSIDE_PAPER_REACH_MM, px_per_mm, length)
+        beyond_lab, beyond_distance, beyond_usable = row_medians(profile, beyond, extent)
+        paper_rows = [paper_color_difference(color, deep) <= INSIDE_NEAR_MAX_DELTA_E
+                      and not cover_like(distance, color, profile.cover_lab, deep, deep_distance)
+                      for color, distance, usable in zip(beyond_lab, beyond_distance, beyond_usable) if usable]
+        # CASE: 바깥에 같은 종이 색 행이 많음 → 종이 끝이 아니다
+        if paper_rows and np.mean(paper_rows) > OUTSIDE_PAPER_MAX_RATIO:
+            return None
+
     # 바깥 글자: 덮개가 시작된 곳부터 20mm까지 잉크가 있는 토막이 많으면 이 위치는 문서 안쪽 경계다
     # CASE: 바깥에 글자·그림이 있음 → 종이 끝이 아니다
     if outside_inked(profile, low_side, position, extent, outside_gap_mm if outside_gap_mm is not None else 0.0, px_per_mm):
@@ -1201,7 +1216,14 @@ def outside_cover_ratio(evidence: Evidence, quad: np.ndarray, sides: dict) -> fl
     papers = [value[1].paper_lab for value in sides.values() if value[1].paper_lab is not None]
     inside_distance = float(np.median(evidence.cover_distance[inside > 0]))
     limit = max(COVER_MAX_DISTANCE, COVER_RELATIVE_DISTANCE * inside_distance) if papers else COVER_MAX_DISTANCE
-    return float((evidence.cover_distance[outside] <= limit).mean())
+    explained = evidence.cover_distance[outside] <= limit
+    # CASE: 종이 색을 앎 → 덮개 모형에서 벗어났어도 종이보다 덮개 평균 색에 훨씬 가까운 픽셀은 덮개로 본다 (변 검사와 같은 기준)
+    if papers:
+        colors = evidence.lab[outside]
+        to_cover = np.linalg.norm(colors - evidence.cover_lab, axis=1)
+        to_paper = np.linalg.norm(colors - np.median(np.array(papers), axis=0), axis=1)
+        explained |= (to_cover <= COVER_RELATIVE_MAX_DELTA_E) & (to_cover <= COVER_RELATIVE_DISTANCE * to_paper)
+    return float(explained.mean())
 
 
 def inside_cover_ratio(evidence: Evidence, quad: np.ndarray) -> float:
