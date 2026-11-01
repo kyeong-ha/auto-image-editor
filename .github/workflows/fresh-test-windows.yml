@@ -7,7 +7,7 @@ name: 새 시험 세트 채점 (Windows 300장)
 on:
   push:
     branches: [claude/fresh-test-set-2000]
-    paths: [".github/workflows/fresh-test-windows.yml"]
+    paths: [".github/workflows/fresh-test-windows.yml", "tools/make_synthetic.py"]
   workflow_dispatch:
 
 jobs:

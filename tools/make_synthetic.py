@@ -452,6 +452,9 @@ def make_landscape_picture(picture_w: int, picture_h: int, rng: random.Random) -
 def draw_bar_chart(draw, box: tuple, text_color: tuple, font, korean: bool, place_word, word_boxes: list, allowed_mask, rng: random.Random) -> None:
     """막대그래프(세로축·가로축, 회색 막대, 눈금 숫자, 막대 이름)를 box 안에 그리고 정답 내용에 넣는다."""
     x0, y0, x1, y1 = box
+    # CASE: 그래프를 그릴 높이가 30mm도 안 됨 (작은 종이에서 제목 아래 넘버링 자리까지가 좁음) → 그래프를 그리지 않는다
+    if y1 - y0 < mm_to_px(30):
+        return
     axis_left = x0 + mm_to_px(14)
     axis_bottom = y1 - mm_to_px(8)
     line_width = max(2, int(round(mm_to_px(0.3))))

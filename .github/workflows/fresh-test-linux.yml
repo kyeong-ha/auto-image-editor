@@ -1,0 +1,58 @@
+# Linux에서 만든 새 합성 시험 세트 2,000장 채점 (2026-11-01 "처음 보는 데이터" 시험)
+# - 세트마다 작업을 나눠 동시에 돌린다. 채점 결과는 실행 기록의 로그와 결과물(보고서·CSV만)에 남긴다 (이미지는 올리지 않음).
+# - 시드는 지금까지 쓴 것(2·37·41·51·61·71·72·73·81·91·92·93·801, 사전 테스트 1001~1089)과 겹치지 않는다.
+name: 새 시험 세트 채점 (Linux 2,000장)
+
+on:
+  push:
+    branches: [claude/fresh-test-set-2000]
+    paths: [".github/workflows/fresh-test-linux.yml", "tools/make_synthetic.py"]
+  workflow_dispatch:
+
+jobs:
+  fresh-test-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: normal, count: 400, seed: 101, mode: "" }
+          - { name: hard, count: 500, seed: 102, mode: "--hard" }
+          - { name: mino, count: 150, seed: 103, mode: "--mino" }
+          - { name: hard_mino, count: 150, seed: 104, mode: "--hard --mino" }
+          - { name: envelope, count: 100, seed: 105, mode: "--envelope" }
+          - { name: white, count: 200, seed: 106, mode: "--white-shadow" }
+          - { name: varied, count: 500, seed: 107, mode: "--varied" }
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      # 합성 이미지 글꼴: DejaVu(영문)와 문천역 정흑체(한글·한자). 로컬 Linux 생성 환경과 같은 글꼴
+      - name: 글꼴과 라이브러리 설치
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q fonts-dejavu-core fonts-dejavu-extra fonts-wqy-zenhei
+          python -m pip install -r requirements-dev.txt
+
+      - name: 시험 이미지 만들기
+        run: python -m tools.make_synthetic --out fresh/${{ matrix.name }} --count ${{ matrix.count }} --seed ${{ matrix.seed }} ${{ matrix.mode }} > /dev/null
+
+      - name: 채점
+        run: |
+          mkdir -p report
+          python -m tools.evaluate --data fresh/${{ matrix.name }} --report report/${{ matrix.name }}.md --workers 4
+
+      - name: 결과물 올리기 (보고서만)
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: fresh-test-linux-${{ matrix.name }}
+          path: report
+          retention-days: 7
