@@ -124,10 +124,10 @@ def oracle_sides(truth: dict, loaded, settings: Settings) -> tuple:
     work_px_per_mm = loaded.dpi / 25.4 / mapping.factor
 
     paper_polygon = truth["paper_polygon"]
-    # CASE: 모서리가 접힌 종이 → 접히기 전 직사각형 전체를 정답 자르기 기준으로 쓴다
-    # (요구사항 2026-11-01: 접힌 귀퉁이 여백을 줄이려고 빈 종이를 잘라 내지 않고, 종이 전체를 남긴 채 완료가 정답)
-    if truth.get("paper_polygon_before_fold") is not None:
-        paper_polygon = truth["paper_polygon_before_fold"]
+    # CASE: 모서리가 접히거나 찢어진 종이 → 원래 직사각형 전체를 정답 자르기 기준으로 쓴다
+    # (요구사항 2026-11-01: 없어진 모서리 여백을 줄이려고 빈 종이를 잘라 내지 않고, 종이 전체를 남긴 채 완료가 정답)
+    if truth.get("paper_polygon_intact") is not None:
+        paper_polygon = truth["paper_polygon_intact"]
     paper = polygon_to_mask(transform_points(to_work, paper_polygon), work_bgr.shape[:2])
     # CASE: 그림자가 있으면 그림자 영역은 종이에서 뺀다
     for polygon in truth_shadow_polygons(truth):

@@ -209,6 +209,9 @@ class SampleOptions:
     dog_ear_corner: str | None = None  # 접힐 모서리를 정함: top_left / top_right / bottom_left (None이면 무작위)
     dog_ear_size_mm: float | None = None  # 접힌 삼각형 변 길이(mm, ±15% 흔듦). None이면 8~25mm 무작위
     top_rule_line: bool = False  # 위쪽 가로줄(문서에 인쇄된 선)을 반드시 넣음 (False면 40% 확률)
+    # 흑백 풍경 그림이 종이 끝까지 닿는 변 (top / left / right 중에서. 아래는 넘버링 자리라 뺀다).
+    # 그 변만 종이 끝 안쪽 띠가 그림 색이 되어, 변마다 띠 색이 다른 문서가 된다
+    picture_bleed_sides: tuple = ()
 
 
 @dataclass
@@ -224,7 +227,7 @@ class PaperLayout:
     numbering_hard: bool
     paper_rgb: tuple = (0, 0, 0)  # 글자를 넣기 전 종이 바탕색
     numbering_hull: np.ndarray | None = None  # 넘버링 잉크의 볼록 껍질 점들 (종이 좌표)
-    unfolded_polygon: np.ndarray | None = None  # 모서리가 접힌 종이의 접히기 전 외곽 (접히지 않았으면 None)
+    intact_polygon: np.ndarray | None = None  # 모서리가 접히거나 찢어진 종이의 원래 직사각형 외곽 (그런 종이가 아니면 None)
 
 
 def make_paper_polygon(width: float, height: float, options: SampleOptions, rng: random.Random) -> np.ndarray:
@@ -1146,10 +1149,13 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
     else:
         polygon = make_paper_polygon(width, height, options, rng)
     flap = None
-    unfolded_polygon = None
+    intact_polygon = None
+    # CASE: 모서리가 크게·살짝 찢어짐 → 찢어지기 전 직사각형을 기억한다 (채점기는 이 직사각형 전체를 정답 자르기 기준으로 쓴다)
+    if options.shape in ("torn", "torn_small") and body_top == 0:
+        intact_polygon = np.array([[0.0, 0.0], [width, 0.0], [width, height], [0.0, height]], dtype=np.float64)
     # CASE: 모서리가 앞으로 접힘 → 종이 모양에서 모서리 삼각형을 빼고, 접힌 뒷면 삼각형 자리와 접히기 전 외곽을 기억한다
     if options.dog_ear and options.shape == "rect" and not options.wavy_edges:
-        unfolded_polygon = polygon
+        intact_polygon = polygon
         polygon, flap = fold_corner(polygon, options, rng)
     alpha = polygon_mask(polygon, width, height)
     # CASE: 펀치 구멍 → 구멍 자리는 종이가 없어 덮개가 보인다 (글자도 피해 간다)
@@ -1323,8 +1329,17 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
         picture_w = int(width - margin_left - margin_right)
         picture_h = int(min(content_bottom - margin_top, picture_w * rng.uniform(0.6, 1.3)))
         x0, y0 = int(margin_left), int(margin_top)
-        pil_paper.paste(Image.fromarray(make_landscape_picture(picture_w, picture_h, rng)), (x0, y0))
-        word_boxes.append(box_corners((x0, y0, x0 + picture_w, y0 + picture_h)))
+        x1, y1 = x0 + picture_w, y0 + picture_h
+        bleed = int(mm_to_px(3))
+        # CASE: 그림이 종이 끝까지 닿는 변 → 그 변 쪽으로 종이 밖까지 그림을 늘린다 (종이 끝에서 잘린 그림)
+        if "top" in options.picture_bleed_sides:
+            y0 = -bleed
+        if "left" in options.picture_bleed_sides:
+            x0 = -bleed
+        if "right" in options.picture_bleed_sides:
+            x1 = width + bleed
+        pil_paper.paste(Image.fromarray(make_landscape_picture(x1 - x0, y1 - y0, rng)), (x0, y0))
+        add_clipped_box((x0, y0, x1, y1))
     # CASE 1-2: 막대그래프만 있는 문서 → 제목 + 축 + 막대 + 눈금 글
     elif options.content_style == "chart":
         chart_top = write_title(margin_top, 1.4)
@@ -1503,7 +1518,7 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
         numbering_hard=numbering_hard,
         paper_rgb=paper_rgb,
         numbering_hull=stamp_hull,
-        unfolded_polygon=unfolded_polygon,
+        intact_polygon=intact_polygon,
     )
 
 
@@ -1966,9 +1981,9 @@ def generate_sample(options: SampleOptions, seed: int) -> tuple:
         "paper_background_delta_e": round(paper_background_delta_e(layout.paper_rgb, background_rgb, options.paper_opacity), 1),
         "options": {key: (list(value) if isinstance(value, tuple) else value) for key, value in options.__dict__.items()},
     }
-    # CASE: 모서리가 접힌 종이 → 접히기 전 외곽도 남긴다 (채점기는 이 직사각형을 정답 자르기 기준으로 쓴다)
-    if layout.unfolded_polygon is not None:
-        truth["paper_polygon_before_fold"] = to_output(transform_points(placement, layout.unfolded_polygon)).round(2).tolist()
+    # CASE: 모서리가 접히거나 찢어진 종이 → 원래 직사각형 외곽도 남긴다 (채점기는 이 직사각형을 정답 자르기 기준으로 쓴다)
+    if layout.intact_polygon is not None:
+        truth["paper_polygon_intact"] = to_output(transform_points(placement, layout.intact_polygon)).round(2).tolist()
     return scan, truth
 
 

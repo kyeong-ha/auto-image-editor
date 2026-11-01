@@ -1,9 +1,10 @@
-"""사전 테스트용 합성 이미지 만들기 (상황별 1장씩, 83장).
+"""사전 테스트용 합성 이미지 만들기 (상황별 1장씩, 89장).
 
 실제 파일로 돌려 보기 전에 다른 Windows PC에서 프로그램을 시험해 볼 수 있도록
 서로 다른 상황을 한 장씩 만든다. 미농지(얇고 반투명한 종이) 상황을 중심으로 넣었고,
 2026-10-31에 어려운 상황(해상도·조명·먼지·접힌 모서리 등), 봉투, 흰 종이 + 흰 덮개 상황을 더했다.
-2026-11-01에 접힌 모서리 변형 8가지와 내용이 다양한 문서(표만·흑백 풍경 그림·그래프·거의 빈 문서·한글) 12가지를 더했다.
+2026-11-01에 접힌 모서리 변형 8가지와 내용이 다양한 문서(표만·흑백 풍경 그림·그래프·거의 빈 문서·한글) 12가지,
+찢어진 모서리 3가지, 그림이 종이 끝까지 닿아 종이 끝 안쪽 색이 변마다 다른 문서 3가지를 더했다.
 
 만들어지는 것:
     출력폴더/01_mino_similar_margin.jpg ...   ← 이 폴더를 프로그램에서 고르면 된다
@@ -530,6 +531,38 @@ PRETEST_CASES = [
         "83_korean_tilt_20", "한글 본문 + 20° 기울어짐 (갈색 종이, B5)",
         "크게 기울어진 한글 문서를 바로잡는지",
         plain(language="korean", paper_size_mm=B5, paper_color_name="brown", background_color_name="black", angle_deg=20.0), 1083,
+    ),
+    # 2026-11-01 추가: 찢어진 모서리 (찢어진 귀퉁이 여백은 남기고, 빈 종이를 잘라 내지 않은 채 완료가 정답)
+    PretestCase(
+        "84_torn_corner_rule_line", "모서리가 크게 찢어짐 + 맨 위 가로줄",
+        "찢어진 귀퉁이 여백을 줄이려고 빈 종이를 잘라 내지 않았는지, 가로줄이 잘리지 않았는지",
+        plain(shape="torn", top_rule_line=True, paper_color_name="white", background_color_name="mid_gray", angle_deg=1.2), 1084,
+    ),
+    PretestCase(
+        "85_torn_corner_black_cover", "모서리가 크게 찢어짐 + 검정 덮개",
+        "찢어진 들쭉날쭉한 끝을 글자로 착각하지 않고 종이 전체를 남겼는지",
+        plain(shape="torn", paper_color_name="white", background_color_name="black", angle_deg=-2.0), 1085,
+    ),
+    PretestCase(
+        "86_torn_small_korean", "모서리가 살짝 찢어짐 + 한글 문서",
+        "살짝 찢어진 모서리 여백은 남기고 한글 본문이 잘리지 않았는지",
+        plain(shape="torn_small", language="korean", paper_color_name="beige", background_color_name="dark_gray", angle_deg=0.7), 1086,
+    ),
+    # 2026-11-01 추가: 종이 끝 안쪽 띠의 색이 변마다 다른 문서 (그림이 일부 변의 종이 끝까지 닿음)
+    PretestCase(
+        "87_scenery_bleed_top", "흑백 풍경 그림이 위 변 종이 끝까지 닿음",
+        "그림이 닿은 변을 종이 끝이나 여백으로 착각하지 않고, 종이 색을 제대로 재는지 (검수필요로 가지 않는지)",
+        plain(content_style="scenery", picture_bleed_sides=("top",), paper_color_name="white", background_color_name="mid_gray", angle_deg=1.0), 1087,
+    ),
+    PretestCase(
+        "88_scenery_bleed_top_left", "흑백 풍경 그림이 위·왼쪽 두 변 종이 끝까지 닿음",
+        "종이 끝 안쪽 색이 두 변은 그림, 두 변은 종이일 때도 종이 색을 제대로 재는지",
+        plain(content_style="scenery", picture_bleed_sides=("top", "left"), paper_color_name="white", background_color_name="dark_gray", angle_deg=-1.5), 1088,
+    ),
+    PretestCase(
+        "89_scenery_bleed_three_sides", "흑백 풍경 그림이 위·왼쪽·오른쪽 세 변 종이 끝까지 닿음 + 짙은 회색 덮개",
+        "종이 끝 안쪽 색이 변마다 다를 때(위는 그림, 왼쪽·오른쪽은 위쪽만 그림, 아래는 종이) 종이 색을 제대로 재고 그림이 잘리지 않는지",
+        plain(content_style="scenery", picture_bleed_sides=("top", "left", "right"), paper_color_name="white", background_color_name="dark_gray", angle_deg=0.8), 1089,
     ),
 ]
 

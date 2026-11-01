@@ -21,6 +21,13 @@ from .shadow_anchor import ShadowAnchor, find_paper_by_shadow
 
 SIDES = ("top", "bottom", "left", "right")
 
+# 종이 색 재기 (2026-11-01): 그림·표 등이 종이 대부분을 차지하면 종이 안쪽 전체의 중앙값이 그림 색이 되므로,
+# 종이 끝 안쪽 띠(보통 비어 있는 여백 자리)의 색과 비교한다
+PAPER_EDGE_BAND_NEAR_MM = 2.0  # 띠 시작: 종이 끝에서 이만큼 안쪽 (종이 끝의 흐린 경계·그림자를 피함)
+PAPER_EDGE_BAND_FAR_MM = 12.0  # 띠 끝: 종이 끝에서 이만큼 안쪽
+PAPER_COLOR_SAME_DELTA_E = 10.0  # 두 색이 이 색 차이(ΔE) 안이면 같은 색으로 본다
+PAPER_EDGE_SIDE_MIN_PIXELS = 50  # 변 하나의 띠에 이만큼 픽셀이 있어야 그 변의 색을 잰다
+
 # 여백 색과의 거리(마할라노비스, 여백 색 흔들림의 몇 배인지)가 이 값보다 크면 여백이 아닌 것으로 본다
 BACKGROUND_DISTANCE_LIMIT = 4.0
 # 종이 색이 여백 색에서 이 값(같은 단위)보다 가까우면 "색 차이가 작은 경우"로 보고 따로 처리한다 (미농지 등)
@@ -112,6 +119,8 @@ class PaperDetection:
     shadow_anchored: bool = False
     # 그림자 기준으로 찾아 봤지만 찾지 못했을 때 그 이유 (확인용 이미지·참고에 적는다)
     shadow_anchor_note: str = ""
+    # 그림·표 등이 종이 대부분을 차지해, 종이 색을 종이 끝 안쪽 띠에서 쟀는지
+    paper_color_from_edge: bool = False
 
     def corrected_lab(self, work_bgr: np.ndarray) -> np.ndarray:
         """작업 이미지(BGR)를 Lab으로 바꾸고, 고르지 않은 조명을 문서 찾기 때와 같게 평평하게 고친다."""
@@ -1243,7 +1252,7 @@ def detection_from_shadow_anchor(
     paper_mask = polygon_to_mask(quad, shape)
     erode_size = max(3, int(round(5 * px_per_mm)) | 1)
     inner = cv2.erode(paper_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_size, erode_size)))
-    paper_lab = np.median(work_lab[(inner if inner.any() else paper_mask) > 0], axis=0)
+    paper_lab, paper_color_from_edge = estimate_paper_lab(work_lab, inner if inner.any() else paper_mask, paper_mask, px_per_mm)
     corner_of = {"top": (0, 1), "right": (1, 2), "bottom": (2, 3), "left": (3, 0)}
     sides = {}
     for side, line in anchor.lines.items():
@@ -1280,7 +1289,76 @@ def detection_from_shadow_anchor(
         shape_reliable=True,
         lab_correction=correction,
         shadow_anchored=True,
+        paper_color_from_edge=paper_color_from_edge,
     )
+
+
+def edge_band_sides(region: np.ndarray, px_per_mm: float) -> dict:
+    """종이 끝 안쪽 띠(끝에서 2~12mm)를 변 4개(종이를 감싸는 기울어진 직사각형 기준 위·아래·왼쪽·오른쪽)로 나눈 픽셀 위치를 돌려준다.
+
+    돌려주는 값: 변 이름 → (행 번호 배열, 열 번호 배열). 띠가 거의 없는 변은 빠진다.
+    """
+    near_size = max(3, int(round(2 * PAPER_EDGE_BAND_NEAR_MM * px_per_mm)) | 1)
+    far_size = max(near_size + 2, int(round(2 * PAPER_EDGE_BAND_FAR_MM * px_per_mm)) | 1)
+    near = cv2.erode(region, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (near_size, near_size)))
+    far = cv2.erode(region, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (far_size, far_size)))
+    rows, columns = np.nonzero((near > 0) & (far == 0))
+    # CASE: 문서가 작아 띠가 거의 없음
+    if len(rows) < PAPER_EDGE_SIDE_MIN_PIXELS:
+        return {}
+    region_points = np.argwhere(region > 0)[:, ::-1].astype(np.float32)
+    (center_x, center_y), (rect_w, rect_h), angle = cv2.minAreaRect(region_points)
+    radians = np.deg2rad(angle)
+    dx, dy = columns - center_x, rows - center_y
+    # 직사각형 축 방향 좌표 (u: 가로축, v: 세로축)를 반 폭·반 높이로 나눠, 어느 변에 더 가까운지 본다
+    u = (dx * np.cos(radians) + dy * np.sin(radians)) / max(rect_w / 2, 1.0)
+    v = (-dx * np.sin(radians) + dy * np.cos(radians)) / max(rect_h / 2, 1.0)
+    groups = {
+        "u_low": (np.abs(u) >= np.abs(v)) & (u < 0),
+        "u_high": (np.abs(u) >= np.abs(v)) & (u >= 0),
+        "v_low": (np.abs(u) < np.abs(v)) & (v < 0),
+        "v_high": (np.abs(u) < np.abs(v)) & (v >= 0),
+    }
+    return {name: (rows[chosen], columns[chosen]) for name, chosen in groups.items() if chosen.sum() >= PAPER_EDGE_SIDE_MIN_PIXELS}
+
+
+def estimate_paper_lab(work_lab: np.ndarray, inner: np.ndarray, region: np.ndarray, px_per_mm: float) -> tuple:
+    """종이 색(Lab)을 잰다.
+
+    보통은 종이 안쪽 전체(inner)의 중앙값을 쓴다. 그림·표 등이 종이 대부분을 차지하면 그 중앙값이 내용 색이 되므로,
+    종이 끝 안쪽 띠(region 끝에서 2~12mm)를 변마다 나눠 색을 재고, 가장 많은 변이 같은 색(ΔE 10 이내)으로 보이는 쪽을 고른다.
+    같은 색 변 수가 같으면 띠 안 색이 더 고른(빈 종이에 가까운) 쪽을 고른다. 이렇게 고른 띠 색이 안쪽 중앙값과 ΔE 10 넘게
+    다를 때만 띠 색을 쓴다 (보통 문서에서는 이전과 똑같이 안쪽 중앙값).
+    돌려주는 값: (종이 색 Lab, 띠 색을 썼는지)
+    """
+    interior_lab = np.median(work_lab[inner > 0], axis=0)
+    sides = edge_band_sides(region, px_per_mm)
+    # CASE: 띠를 잴 수 있는 변이 없음 (작은 문서) → 안쪽 중앙값
+    if not sides:
+        return interior_lab, False
+    side_labs = {}
+    side_spreads = {}
+    for name, (rows, columns) in sides.items():
+        values = work_lab[rows, columns]
+        side_labs[name] = np.median(values, axis=0)
+        side_spreads[name] = float(np.median(np.linalg.norm(values - side_labs[name], axis=1)))
+    best_members = None
+    best_key = None
+    for name in side_labs:
+        members = [other for other in side_labs if np.linalg.norm(side_labs[other] - side_labs[name]) <= PAPER_COLOR_SAME_DELTA_E]
+        # 같은 색으로 보이는 변이 많을수록, 같으면 띠 안 색이 고를수록(빈 종이) 좋다
+        key = (len(members), -float(np.mean([side_spreads[member] for member in members])))
+        # CASE: 지금까지 본 것보다 나은 묶음 → 이것으로 바꾼다
+        if best_key is None or key > best_key:
+            best_members, best_key = members, key
+    rows = np.concatenate([sides[member][0] for member in best_members])
+    columns = np.concatenate([sides[member][1] for member in best_members])
+    edge_lab = np.median(work_lab[rows, columns], axis=0)
+    # CASE: 띠 색과 안쪽 중앙값이 같은 색 → 보통 문서이므로 이전과 같이 안쪽 중앙값
+    if np.linalg.norm(edge_lab - interior_lab) <= PAPER_COLOR_SAME_DELTA_E:
+        return interior_lab, False
+    # CASE: 크게 다름 (그림·표 등이 종이 대부분을 차지) → 종이 끝 안쪽 띠의 색
+    return edge_lab, True
 
 
 def detect_paper(work_bgr: np.ndarray, px_per_mm: float, shadow_min_width_mm: float, shadow_anchor_below_score: float = 0.0) -> PaperDetection:
@@ -1314,7 +1392,7 @@ def detect_paper(work_bgr: np.ndarray, px_per_mm: float, shadow_min_width_mm: fl
     # CASE: 문서가 너무 작아 안쪽이 남지 않음 → 덩어리 전체로 종이 색을 잰다
     if inner.sum() == 0:
         inner = component
-    paper_lab = np.median(work_lab[inner > 0], axis=0)
+    paper_lab, paper_color_from_edge = estimate_paper_lab(work_lab, inner, component, px_per_mm)
 
     sides, coarse_angle, border_ratio = fit_sides(component, px_per_mm, rng)
     paper_center = np.argwhere(component > 0)[:, ::-1].mean(axis=0)
@@ -1413,6 +1491,7 @@ def detect_paper(work_bgr: np.ndarray, px_per_mm: float, shadow_min_width_mm: fl
         transition_band_masks=transition_band_masks,
         shape_reliable=shape_reliable,
         lab_correction=correction,
+        paper_color_from_edge=paper_color_from_edge,
     )
     # CASE: 종이·여백 색이 거의 같음 → 한 변 그림자(경계선)를 기준으로 찾아 보고, 확실히 찾았으면 그 결과를 쓴다
     if background.paper_score < shadow_anchor_below_score:

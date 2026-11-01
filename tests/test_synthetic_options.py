@@ -2,6 +2,7 @@
 
 import random
 
+import cv2
 import numpy as np
 import pytest
 
@@ -137,7 +138,7 @@ def test_dog_ear_corner_and_size_can_be_chosen(corner, corner_index):
     """접힌 모서리 위치·크기를 정하면 그 모서리가 정한 크기(±15%)만큼 접히고, 접히기 전 직사각형도 정답에 남는다."""
     options = SampleOptions(paper_size_mm=(120.0, 170.0), dog_ear=True, dog_ear_corner=corner, dog_ear_size_mm=20)
     _, truth = generate_sample(options, seed=5)
-    unfolded = np.asarray(truth["paper_polygon_before_fold"])
+    unfolded = np.asarray(truth["paper_polygon_intact"])
     paper = [tuple(point) for point in np.asarray(truth["paper_polygon"]).round(2)]
     assert len(unfolded) == 4
     # 접힌 모서리 꼭짓점만 종이 외곽에서 빠진다
@@ -148,10 +149,10 @@ def test_dog_ear_corner_and_size_can_be_chosen(corner, corner_index):
     assert 20 * 0.85 - 0.1 <= distance_mm <= 20 * 1.15 + 0.1
 
 
-def test_flat_paper_has_no_unfolded_outline():
-    """모서리가 접히지 않은 종이는 접히기 전 외곽을 정답에 넣지 않는다 (채점기가 보통 외곽을 쓰도록)."""
+def test_flat_paper_has_no_intact_outline():
+    """모서리가 접히거나 찢어지지 않은 종이는 원래 직사각형 외곽을 정답에 넣지 않는다 (채점기가 보통 외곽을 쓰도록)."""
     _, truth = generate_sample(SampleOptions(paper_size_mm=(120.0, 170.0)), seed=5)
-    assert "paper_polygon_before_fold" not in truth
+    assert "paper_polygon_intact" not in truth
 
 
 def test_scenery_picture_is_one_large_dark_block():
@@ -180,3 +181,13 @@ def test_korean_document_uses_korean_words():
     assert korean["options"]["language"] == "korean"
     assert len(korean["words"]) > 50
     assert korean["words"] != latin["words"]
+
+
+@pytest.mark.parametrize("shape", ["torn", "torn_small"])
+def test_torn_corner_records_intact_rectangle(shape):
+    """찢어진 모서리: 원래 직사각형(꼭짓점 4개)이 정답에 남고, 찢어진 종이 외곽은 모두 그 안에 있다."""
+    _, truth = generate_sample(SampleOptions(paper_size_mm=(120.0, 170.0), shape=shape), seed=5)
+    intact = np.asarray(truth["paper_polygon_intact"], dtype=np.float32)
+    assert len(intact) == 4
+    for point in truth["paper_polygon"]:
+        assert cv2.pointPolygonTest(intact, (float(point[0]), float(point[1])), True) >= -1.0

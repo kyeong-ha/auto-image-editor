@@ -36,6 +36,14 @@ from .settings import STATUS_DONE, STATUS_ERROR, STATUS_REVIEW, Settings
 # (그림자·옅은 그림자는 1.7mm 이상, 보통 종이 끝의 흐린 경계는 0.2~0.6mm. 합성 이미지 측정)
 TRANSITION_BAND_MIN_MM = 0.8
 
+# 접히거나 찢어져 없어진 모서리로 보는 빈 곳의 조건 (요구사항 2026-11-01: 그 자리를 종이로 채워 계산해, 빈 종이를 잘라 내지 않는다)
+# - 찾은 네 변 직사각형의 꼭짓점에서 이 거리(mm) 안까지 닿아 있다
+MISSING_CORNER_REACH_MM = 3.0
+# - 직사각형 변에서 이만큼(mm) 넘게 안쪽까지 비어 있다 (휜 변·종이 끝의 흐린 경계처럼 얇게 빈 곳은 채우지 않는다)
+MISSING_CORNER_MIN_DEPTH_MM = 2.0
+# - 이웃한 두 변 방향으로 각각 변 길이의 이 비율보다 짧다 (한 변 전체를 따라 빈 곳 = 종이 위 그림자·검은 띠는 채우지 않는다)
+MISSING_CORNER_MAX_SIDE_RATIO = 0.45
+
 
 @dataclass
 class ProcessResult:
@@ -202,6 +210,53 @@ def shadow_band_mask(detection: PaperDetection) -> np.ndarray | None:
         if side_line is not None and side_line.has_shadow:
             mask = band.copy() if mask is None else cv2.bitwise_or(mask, band)
     return mask
+
+
+def fill_missing_corners(detection: PaperDetection, paper_angle_deg: float, px_per_mm: float) -> tuple:
+    """찾은 네 변 직사각형 안에서 모서리 쪽이 비어 있으면(접히거나 찢어져 없어진 모서리) 그 자리를 종이로 채운 마스크를 만든다.
+
+    자르기 계산에 이 마스크를 쓰면, 없어진 모서리 여백을 줄이려고 반대쪽 빈 종이를 잘라 들어가지 않고
+    종이 전체를 남긴 채 자른다 (없어진 모서리 자리는 여백으로 남는다).
+    돌려주는 값: (채운 종이 마스크, 채운 모서리 수)
+    """
+    from .paper_detector import polygon_to_mask
+
+    paper = detection.paper_mask
+    quad = np.asarray(detection.quad, dtype=np.float64)
+    missing = cv2.bitwise_and(polygon_to_mask(quad, paper.shape), cv2.bitwise_not(paper))
+    # CASE: 직사각형 안에 빈 곳이 없음
+    if not missing.any():
+        return paper, 0
+    frame = make_rotated_frame(paper.shape, paper_angle_deg)
+    upright_quad = transform_points(frame.matrix, quad)
+    side_width = float(np.ptp(upright_quad[:, 0]))
+    side_height = float(np.ptp(upright_quad[:, 1]))
+    # 직사각형 변에서 얼마나 안쪽까지 비었는지 재려고, 직사각형 안쪽에서 바깥까지의 거리를 구한다
+    inside_quad = polygon_to_mask(quad, paper.shape)
+    depth_map = cv2.distanceTransform(inside_quad, cv2.DIST_L2, 5) / px_per_mm
+    reach_px = MISSING_CORNER_REACH_MM * px_per_mm
+    filled = paper.copy()
+    filled_count = 0
+    count, labels, stats, _ = cv2.connectedComponentsWithStats((missing > 0).astype(np.uint8), connectivity=8)
+    for label in range(1, count):
+        part = labels == label
+        ys, xs = np.nonzero(part)
+        points = np.stack([xs, ys], axis=1).astype(np.float64)
+        # CASE: 꼭짓점 가까이에 닿지 않음 (변 가운데의 홈·구멍 등) → 채우지 않는다
+        near_corner = min(float(np.min(np.linalg.norm(points - corner, axis=1))) for corner in quad)
+        if near_corner > reach_px:
+            continue
+        # CASE: 얇게 빈 곳 (휜 변·흐린 경계) → 채우지 않는다
+        if float(depth_map[part].max()) < MISSING_CORNER_MIN_DEPTH_MM:
+            continue
+        upright = transform_points(frame.matrix, points)
+        # CASE: 한 변을 따라 길게 빈 곳 (종이 위 그림자·이미지 끝 검은 띠 등) → 모서리가 없어진 것이 아니므로 채우지 않는다
+        if np.ptp(upright[:, 0]) > side_width * MISSING_CORNER_MAX_SIDE_RATIO or np.ptp(upright[:, 1]) > side_height * MISSING_CORNER_MAX_SIDE_RATIO:
+            continue
+        # CASE: 접히거나 찢어져 없어진 모서리 → 종이로 채운다
+        filled[part] = 255
+        filled_count += 1
+    return filled, filled_count
 
 
 def margin_depth_mm(
@@ -422,12 +477,24 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
 
     # 6. 글자 영역
     content_points = detect_content_points(
-        work_bgr, detection.paper_mask, detection.edge_band_masks, decision.angle_deg, work_px_per_mm, detection.component_mask
+        work_bgr, detection.paper_mask, detection.edge_band_masks, decision.angle_deg, work_px_per_mm, detection.component_mask,
+        detection.paper_lab, detection.corrected_lab(work_bgr),
     )
 
     # 7. 자를 영역
+    # 문서 변(그림자·평행한 두 변·수직인 두 변)으로 기울기를 정했을 때만 찾은 외곽을 믿고, 문서 모양 때문에 남는 여백을 따로 다룬다
+    outline_trusted = detection.shape_reliable and decision.basis in (
+        angle_selector.BASIS_SHADOW, angle_selector.BASIS_PARALLEL, angle_selector.BASIS_ADJACENT
+    )
+    crop_paper_mask = detection.paper_mask
+    # CASE: 외곽을 믿을 수 있음 → 접히거나 찢어져 없어진 모서리는 종이로 채워 계산한다 (빈 종이를 잘라 내지 않도록)
+    if outline_trusted:
+        crop_paper_mask, filled_corners = fill_missing_corners(detection, decision.angle_deg, work_px_per_mm)
+        # CASE: 채운 모서리가 있음 → 결과 '참고'에 남긴다
+        if filled_corners:
+            result.notes.append(f"접히거나 찢어진 모서리 {filled_corners}곳: 종이 전체를 남기고 그 자리 여백은 그대로 둠")
     plan = plan_crop(
-        detection.paper_mask,
+        crop_paper_mask,
         content_points,
         None if numbering is None else numbering.polygon,
         decision.angle_deg,
@@ -473,10 +540,7 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     if numbering is not None:
         off_paper_ratio = numbering_surroundings_off_paper(work_bgr, numbering.polygon, detection, work_px_per_mm)
         main_corner_hidden_ratio = hidden_area_in_main_corner(work_bgr, detection, plan.frame.paper_angle_deg, work_px_per_mm, settings)
-    # 문서 변(그림자·평행한 두 변·수직인 두 변)으로 기울기를 정했을 때만 찾은 외곽을 믿고 문서 모양 때문에 남는 여백을 빼고 잰다
-    outline_trusted = detection.shape_reliable and decision.basis in (
-        angle_selector.BASIS_SHADOW, angle_selector.BASIS_PARALLEL, angle_selector.BASIS_ADJACENT
-    )
+    # 찾은 외곽을 믿을 수 있을 때만(위 7단계) 문서 모양 때문에 남는 여백을 빼고 잰다
     margin_mm = margin_outside_paper_mm(detection, plan, work_px_per_mm, outline_trusted)
     decide_status(result, detection, decision, numbering, settings, paper_area_ratio, off_paper_ratio, main_corner_hidden_ratio, margin_mm)
     result.elapsed_sec = time.perf_counter() - started
@@ -537,6 +601,9 @@ def add_notes(result: ProcessResult, detection: PaperDetection, plan: CropPlan) 
     # CASE: 그림자 경계선 기준으로 찾아 봤지만 찾지 못한 경우 → 그 이유를 남긴다
     elif detection.shadow_anchor_note:
         result.notes.append(f"그림자 기준 외곽 찾기 실패: {detection.shadow_anchor_note}")
+    # CASE: 그림·표 등이 종이 대부분을 차지해 종이 색을 종이 끝 안쪽에서 잰 경우
+    if detection.paper_color_from_edge:
+        result.notes.append("종이 대부분을 그림·표 등이 차지해 종이 색을 종이 끝 안쪽에서 잼")
     kept_sides = [angle_selector.SIDE_NAMES_KO[side] for side, held in plan.constrained.items() if held]
     # CASE: 글자·넘버링 때문에 여백이 남은 경우
     if kept_sides and plan.background_mm2 > 1.0:

@@ -1,0 +1,131 @@
+"""2026-11-01 변경 검사: 접히거나 찢어진 모서리는 종이 전체를 남기고 자르기, 그림이 많은 문서의 종이 색 재기,
+넓게 칠해진 그림 영역을 내용으로 보기.
+
+이미지는 실행할 때 만들고 저장소에 올리지 않는다.
+"""
+
+import numpy as np
+import pytest
+
+from auto_image_editor.geometry import transform_points
+from auto_image_editor.image_io import read_image
+from auto_image_editor.numbering_reader import NumberingReader
+from auto_image_editor.paper_detector import estimate_paper_lab
+from auto_image_editor.pipeline import process_loaded
+from auto_image_editor.settings import STATUS_DONE, Settings
+from tools.make_synthetic import SampleOptions, generate_sample, save_sample
+
+PX_PER_MM = 150 / 25.4  # 작업 이미지(150dpi) 기준
+PAPER_LAB = np.array([95.0, -1.0, 3.0], dtype=np.float32)
+PICTURE_LAB = np.array([50.0, 0.0, 0.0], dtype=np.float32)
+
+
+@pytest.fixture(scope="module")
+def reader():
+    """OCR 엔진은 한 번만 준비한다."""
+    return NumberingReader()
+
+
+def make_page(picture_box: tuple, textured_picture: bool = True) -> tuple:
+    """종이(600×800px, 둘레 50px 여백) 위에 그림 사각형을 칠한 Lab 이미지와 종이 마스크·안쪽 마스크를 만든다.
+
+    picture_box: 종이 좌표 (x0, y0, x1, y1). 종이 밖으로 나가면 종이 끝에서 잘린 그림이 된다.
+    """
+    rng = np.random.default_rng(3)
+    lab = np.empty((900, 700, 3), dtype=np.float32)
+    lab[:] = [60.0, 0.0, 0.0]  # 덮개
+    region = np.zeros((900, 700), dtype=np.uint8)
+    region[50:850, 50:650] = 255
+    lab[region > 0] = PAPER_LAB + rng.normal(0, 0.8, size=(int((region > 0).sum()), 3)).astype(np.float32)
+    x0, y0, x1, y1 = picture_box
+    x0, y0, x1, y1 = max(x0, 0) + 50, max(y0, 0) + 50, min(x1, 600) + 50, min(y1, 800) + 50
+    noise = rng.normal(0, 12.0 if textured_picture else 0.5, size=(y1 - y0, x1 - x0, 1)).astype(np.float32)
+    lab[y0:y1, x0:x1] = PICTURE_LAB + noise * np.array([1.0, 0.1, 0.1], dtype=np.float32)
+    inner = np.zeros_like(region)
+    inner[80:820, 80:620] = 255
+    return lab, inner, region
+
+
+def test_ordinary_page_keeps_interior_paper_color():
+    """보통 문서(작은 그림): 이전과 똑같이 종이 안쪽 전체의 중앙값을 쓴다."""
+    lab, inner, region = make_page((150, 150, 350, 350))
+    paper_lab, from_edge = estimate_paper_lab(lab, inner, region, PX_PER_MM)
+    assert not from_edge
+    assert np.linalg.norm(paper_lab - PAPER_LAB) < 3
+
+
+def test_large_picture_uses_edge_band_color():
+    """그림이 종이 대부분을 차지함 (네 변 안쪽 띠는 모두 빈 종이): 종이 끝 안쪽 띠의 색을 쓴다."""
+    lab, inner, region = make_page((80, 80, 520, 700))
+    paper_lab, from_edge = estimate_paper_lab(lab, inner, region, PX_PER_MM)
+    assert from_edge
+    assert np.linalg.norm(paper_lab - PAPER_LAB) < 3
+
+
+def test_picture_reaching_one_side_still_finds_paper_color():
+    """그림이 위 변 종이 끝까지 닿음 (위 변 띠만 그림 색): 나머지 세 변이 같은 색이라 종이 색을 고른다."""
+    lab, inner, region = make_page((80, -10, 520, 700))
+    paper_lab, from_edge = estimate_paper_lab(lab, inner, region, PX_PER_MM)
+    assert from_edge
+    assert np.linalg.norm(paper_lab - PAPER_LAB) < 3
+
+
+def test_two_dark_sides_tie_is_broken_by_uniform_color():
+    """그림이 위·왼쪽 두 변 끝까지 닿고 종이 대부분을 차지 (띠 색이 두 변씩 갈림): 색이 고른 쪽(빈 종이)을 고른다."""
+    lab, inner, region = make_page((-10, -10, 520, 720))
+    paper_lab, from_edge = estimate_paper_lab(lab, inner, region, PX_PER_MM)
+    assert from_edge
+    assert np.linalg.norm(paper_lab - PAPER_LAB) < 3
+
+
+def test_picture_in_three_side_bands_falls_back_to_interior_color():
+    """한계 기록: 그림이 세 변 이상의 띠까지 차지하면 띠에서도 그림 색이 많아, 이전처럼 안쪽 중앙값(그림 색)을 쓴다.
+
+    이때 종이 색이 틀려 '넘버링 주변이 종이 색이 아님' 등으로 검수필요가 될 수 있다 (틀린 결과를 완료로 내보내지는 않는 쪽).
+    """
+    lab, inner, region = make_page((-10, -10, 560, 760))
+    paper_lab, from_edge = estimate_paper_lab(lab, inner, region, PX_PER_MM)
+    assert not from_edge
+    assert np.linalg.norm(paper_lab - PICTURE_LAB) < 15
+
+
+def process_sample(options: SampleOptions, seed: int, tmp_path, reader) -> tuple:
+    """합성 이미지를 만들어 저장하고 처리한다. 돌려주는 값: (처리 결과, 정답, 작업 DPI 기준 mm당 픽셀)"""
+    image, truth = generate_sample(options, seed=seed)
+    path = tmp_path / "sample.jpg"
+    save_sample(image, truth, path, 90)
+    loaded = read_image(path, 300)
+    return process_loaded(loaded, Settings(), reader, path), truth, loaded.dpi / 25.4
+
+
+def intact_rectangle_kept(result, truth, px_per_mm: float) -> float:
+    """원래 직사각형 종이 중 결과 밖으로 잘려 나간 가장 깊은 곳(mm, 꼭짓점 기준)을 잰다."""
+    matrix = result.geometry["output_matrix"]
+    width, height = result.geometry["output_size"]
+    corners = transform_points(matrix, truth["paper_polygon_intact"])
+    outside = np.concatenate([-corners[:, 0], -corners[:, 1], corners[:, 0] - width, corners[:, 1] - height])
+    return float(max(0.0, outside.max())) / px_per_mm
+
+
+@pytest.mark.parametrize("options", [
+    SampleOptions(angle_deg=1.6, dog_ear=True, dog_ear_corner="bottom_left", dog_ear_size_mm=25, paper_color_name="beige", background_color_name="mid_gray"),
+    SampleOptions(angle_deg=2.8, dog_ear=True, dog_ear_corner="top_left", dog_ear_size_mm=22, paper_color_name="white", background_color_name="mid_gray"),
+], ids=["왼쪽아래_25mm", "왼쪽위_22mm"])
+def test_large_dog_ear_keeps_whole_paper(options, tmp_path, reader):
+    """크게 접힌 모서리: 귀퉁이 여백을 줄이려고 빈 종이를 잘라 내지 않는다 (원래 직사각형이 1mm 넘게 잘리지 않음)."""
+    result, truth, px_per_mm = process_sample(options, 1065, tmp_path, reader)
+    assert result.status == STATUS_DONE
+    assert intact_rectangle_kept(result, truth, px_per_mm) < 1.0
+    assert any("모서리" in note for note in result.notes)
+
+
+def test_scenery_reaching_paper_edge_is_not_cut(tmp_path, reader):
+    """흑백 풍경 그림이 위 변 종이 끝까지 닿음: 그림(정답 내용)이 결과에서 잘리지 않는다."""
+    options = SampleOptions(angle_deg=1.0, content_style="scenery", picture_bleed_sides=("top",), paper_color_name="white", background_color_name="mid_gray")
+    result, truth, _ = process_sample(options, 1087, tmp_path, reader)
+    assert result.status == STATUS_DONE
+    width, height = result.geometry["output_size"]
+    for box in truth["words"]:
+        corners = transform_points(result.geometry["output_matrix"], box)
+        assert corners[:, 0].min() >= -1 and corners[:, 1].min() >= -1
+        assert corners[:, 0].max() <= width + 1 and corners[:, 1].max() <= height + 1
