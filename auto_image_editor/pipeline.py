@@ -29,7 +29,7 @@ from .crop_planner import CropPlan, RotatedFrame, make_rotated_frame, plan_crop
 from .geometry import compose_affine, invert_affine, rotation_about, transform_points, translation
 from .image_io import LoadedImage, read_image
 from .numbering_reader import NumberingReader, NumberingResult, bottom_right_area, find_numbering
-from .outline_detection import detection_from_outline, outlines_agree
+from .outline_detection import base_outline_sure, compare_with_base, detection_from_outline, outlines_agree
 from .outline_model import fit_outline
 from .paper_detector import PaperDetection, detect_paper
 from .settings import STATUS_DONE, STATUS_ERROR, STATUS_REVIEW, Settings
@@ -472,6 +472,19 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     if settings.use_outline_model:
         outline = fit_outline(work_bgr, work_px_per_mm)
         outline_detection = detection_from_outline(outline, detection, work_bgr, work_px_per_mm) if outline.confident else None
+        base_decision = angle_selector.choose_angle_from_sides(detection.sides, settings)
+        base_angle_reliable = base_decision is not None and base_decision.reliable and base_decision.basis in (
+            angle_selector.BASIS_SHADOW, angle_selector.BASIS_PARALLEL, angle_selector.BASIS_ADJACENT)
+        # CASE: 지금 방식의 외곽도 그 자체로 확실함 → 두 외곽을 변마다 견주어, 같거나 외곽 모형이 틀린 변이 있으면 지금 방식을 쓴다
+        # (외곽 모형은 지금 방식이 확실하지 않을 때와, 지금 방식이 그림자·덮개를 품거나 종이를 잘라 낸 것이 확인될 때만 쓴다)
+        if outline_detection is not None and base_outline_sure(detection, base_angle_reliable, settings.low_contrast_review_score):
+            use_outline, comparison_note = compare_with_base(outline_detection, detection, work_bgr, work_px_per_mm)
+            # CASE: 지금 방식 결과를 씀
+            if not use_outline:
+                outline_detection = None
+                # CASE: 외곽이 달라서 지금 방식을 씀 → 결과 '참고'에 남긴다
+                if comparison_note:
+                    result.notes.append(comparison_note)
         # CASE: 확실한 사각형으로 문서 찾기 결과를 만들었음
         if outline_detection is not None:
             detection = outline_detection

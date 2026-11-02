@@ -82,6 +82,11 @@ COVER_MERGE_DELTA_E = 3.0
 # 조명을 고친 뒤 덮개 색 분산을 다시 잴 때 덮개로 보는 색 차이 (ΔE)
 COVER_NEAR_DELTA_E = 6.0
 COVER_HYPOTHESIS_MIN_SHARE = 0.1
+# 덮개 가설(가장 많이 보이는 것 말고)은 이미지 끝 두 곳 이상에서 각각 이 길이(mm) 넘게 보여야 한다.
+# 한 끝에만 고르게 보이는 색은 스캐너 유리 바깥 띠 같은 것이라 덮개가 아니다 (진짜 덮개는 종이를 둘러싸 여러 끝에 보인다)
+COVER_HYPOTHESIS_SIDE_MIN_MM = 20.0
+# 그 길이를 셀 때 그 색으로 보는 범위 (가장 가까운 가설이면서 이 ΔE 안)
+COVER_HYPOTHESIS_SIDE_DELTA_E = 4.0
 # 잉크(글자) 찾기: 주변보다 이만큼 어두우면 잉크 (회색 0~255), 이보다 작은 점은 먼지로 본다 (mm²)
 INK_THRESHOLD = 18
 INK_MIN_AREA_MM2 = 0.3
@@ -97,6 +102,11 @@ OUTSIDE_INK_MAX_SEGMENT_RATIO = 0.3
 # 바깥 종이 검사: 덮개가 시작된 곳부터 이 거리(mm) 안에서 안쪽 종이 색인 행이 이 비율을 넘으면 종이 끝이 아니다
 OUTSIDE_PAPER_REACH_MM = 20.0
 OUTSIDE_PAPER_MAX_RATIO = 0.15
+# 바깥 덮개가 시작되는 곳의 색이 안쪽 종이 색과 이 ΔE 안이고, 덮개 평균 색까지는 그 이 배 넘게 멀면 바깥도 같은 종이다
+# (종이와 덮개 색이 비슷한 미농지에서 종이 위에 인쇄된 가로줄을 변으로 잡던 문제. 흰 덮개 위 흰 종이는 덮개 평균 색도 종이와
+#  가까워 해당하지 않는다)
+OUTSIDE_SAME_PAPER_DELTA_E = 1.5
+OUTSIDE_SAME_PAPER_RATIO = 3.0
 # 바깥 검사: 변에서 이 범위(mm) 안에서 덮개 색이 시작되어야 한다 (그 사이는 그림자). 덮개 색 판정 창 폭 (mm)
 OUTSIDE_COVER_START_MM = (1.0, 8.0)
 COVER_WINDOW_MM = 2.0
@@ -164,6 +174,15 @@ OUTSIDE_RATIO_MIN_MM2 = 60.0
 CONFIDENT_INSIDE_COVER_MAX = 0.5
 # 확실하다고 보는 지지율
 CONFIDENT_SUPPORT = 0.6
+# 네 변이 모두 경계인 사각형에서 세 변의 기울기가 이 범위(도) 안에서 서로 같은데 한 변만 그 평균과 이만큼(도) 넘게 다르면
+# (종이는 거의 정확한 직사각형이라 한 변만 0.7° 넘게 기울 수 없다. 끝으로 갈수록 넓어지는 그림자의 바깥 끝을 변으로 잡은 경우 등)
+# 확실하지 않다 (종이 끝을 넘어 붙은 포스트잇·테이프의 테두리를 한 변으로 잡은 경우. 사다리꼴은 두 변이 함께 기울어 해당하지 않는다)
+LONE_SIDE_AGREE_DEG = 0.5
+LONE_SIDE_OUTLIER_DEG = 0.7
+# 이미지 끝에 있는 변(이미지 끝 변, 또는 바깥이 이미지 밖이라 덮개를 잴 수 없는 경계 변)이 이만큼 이상이면 확실하지 않다.
+# 문서가 이미지 거의 전체를 덮었다는 뜻이라 덮개를 거의 볼 수 없어 증거가 약하다 (조명으로 갈린 덮개 가설이 이미지 전체를
+# 종이로 보는 경우 등). 처리 흐름도 이런 문서는 '이미지 끝에 너무 많이 닿음'으로 검수 대상이다
+MAX_BORDER_SIDES = 3
 # 문서 최소 크기 (mm)
 MIN_DOCUMENT_MM = 40.0
 # 사각형 후보를 넓이 순으로 볼 때, 대략 넓이 × 이 값이 이미 찾은 사각형 넓이보다 작으면 그만 본다 (변 기울기로 넓이가 조금 늘 수 있어 여유를 둔다)
@@ -326,7 +345,31 @@ def cover_hypotheses(lab: np.ndarray, px_per_mm: float) -> list:
         inliers = inliers if len(inliers) >= 50 else members
         covariance = np.cov(inliers.T) + np.eye(3) * 1.0
         hypotheses.append((inliers.mean(axis=0), np.linalg.inv(covariance)))
+    # CASE: 가설이 여럿 → 이미지 끝 한 곳에만 보이는 가설(스캐너 띠 등)은 뺀다 (가장 많은 것은 항상 쓴다)
+    if len(hypotheses) > 1:
+        seen_sides = sides_showing_colors(lab, [center for center, _ in hypotheses], band, px_per_mm)
+        hypotheses = [hypothesis for index, hypothesis in enumerate(hypotheses) if index == 0 or seen_sides[index] >= 2]
     return hypotheses
+
+
+def sides_showing_colors(lab: np.ndarray, centers: list, band: int, px_per_mm: float) -> list:
+    """색 묶음마다, 이미지 끝(위·아래·왼쪽·오른쪽) 띠에서 그 색인 자리가 COVER_HYPOTHESIS_SIDE_MIN_MM 넘게 있는 끝의 수.
+
+    끝마다 띠 두께 방향 중앙값 색을 위치마다 구해, 가장 가까운 묶음이면서 그 묶음 색과 ΔE 4 안이면 그 묶음에 센다.
+    """
+    centers = np.asarray(centers, dtype=np.float32)
+    strips = [np.median(lab[:band], axis=0), np.median(lab[-band:], axis=0),
+              np.median(lab[:, :band], axis=1), np.median(lab[:, -band:], axis=1)]
+    counts = [0] * len(centers)
+    for strip in strips:
+        distances = np.linalg.norm(strip[:, None, :] - centers[None, :, :], axis=2)
+        nearest = np.argmin(distances, axis=1)
+        close = distances.min(axis=1) <= COVER_HYPOTHESIS_SIDE_DELTA_E
+        for index in range(len(centers)):
+            # CASE: 이 끝에서 이 색이 충분히 길게 보임
+            if ((nearest == index) & close).sum() > COVER_HYPOTHESIS_SIDE_MIN_MM * px_per_mm:
+                counts[index] += 1
+    return counts
 
 
 def cover_statistics(lab: np.ndarray, cover_lab: np.ndarray, px_per_mm: float) -> tuple:
@@ -748,6 +791,16 @@ def cover_like(distance: float, color: np.ndarray, cover_lab: np.ndarray, paper_
     return to_cover <= COVER_RELATIVE_MAX_DELTA_E and to_cover <= COVER_RELATIVE_DISTANCE * to_paper
 
 
+def same_paper_outside(outside_lab: np.ndarray, paper_lab: np.ndarray, cover_lab: np.ndarray | None) -> bool:
+    """변 바깥에서 덮개가 시작된다고 본 곳의 색이 사실은 안쪽 종이 색 그대로인지 (덮개 평균 색보다 종이 색에 훨씬 가까움)."""
+    # CASE: 덮개 평균 색을 모름 (확인용 단면)
+    if cover_lab is None:
+        return False
+    to_paper = float(np.linalg.norm(np.asarray(outside_lab) - paper_lab))
+    to_cover = float(np.linalg.norm(np.asarray(outside_lab) - cover_lab))
+    return to_paper <= OUTSIDE_SAME_PAPER_DELTA_E and to_cover > OUTSIDE_SAME_PAPER_RATIO * to_paper
+
+
 def projected_steps(profile: AxisProfile, rows: np.ndarray, extent: slice, direction: np.ndarray) -> np.ndarray:
     """위치마다 변의 길이 범위 토막 계단을 한 방향으로 모아 더한 세기 (잡음 1 단위)."""
     steps = profile.step_z[rows, extent] @ direction
@@ -796,8 +849,11 @@ def examine_side(profile: AxisProfile, low_side: bool, position: int, extent: sl
     first = max(2, int(round(INSIDE_PAPER_START_MM[0] * px_per_mm)))
     last = min(int(round(INSIDE_PAPER_START_MM[1] * px_per_mm)), len(inside) - window)
     settle = max(2, int(round(SHADOW_SETTLE_MM * px_per_mm)))
-    # 그림자: 종이를 어둡게 한 색의 띠 (빛바랜 종이 끝은 어둡지만 누렇게 변해 그림자로 보지 않는다)
-    dark = np.array([bool(usable) and shadow_of(color, deep) for color, usable in zip(inside_lab, inside_usable)], dtype=bool)
+    # 그림자: 종이를 어둡게 한 색의 띠 (빛바랜 종이 끝은 어둡지만 누렇게 변해 그림자로 보지 않는다).
+    # 변 후보가 종이 밖 그림자의 바깥 끝(그림자 → 덮개 계단)이면 안쪽 띠는 덮개를 어둡게 한 색이므로 그것도 그림자로 본다
+    # (색이 있는 덮개 위 다른 색 종이: 덮개 그림자는 종이 색깔과 방향이 달라 종이 그림자로는 보이지 않는다)
+    dark = np.array([bool(usable) and (shadow_of(color, deep) or (profile.cover_lab is not None and shadow_of(color, profile.cover_lab)))
+                     for color, usable in zip(inside_lab, inside_usable)], dtype=bool)
     # 경계 행 자체(0.6mm 안)는 흐림 때문에 늘 어두우므로 빼고 본다
     band = slice(first, min(len(dark), last + 1))
     near_dark = dark[band]
@@ -877,6 +933,10 @@ def examine_side(profile: AxisProfile, low_side: bool, position: int, extent: sl
         return None
     else:
         outside_gap_mm = cover_start / px_per_mm
+        # CASE: 바깥에서 '덮개'로 본 색이 안쪽 종이 색 그대로이고 덮개 평균 색과는 확실히 다름 → 같은 종이가 바깥으로 이어진다
+        # (덮개와 색이 비슷한 종이 위의 인쇄된 줄·접힌 자국은 덮개 모형 거리로는 바깥도 덮개처럼 보인다)
+        if same_paper_outside(outside_cover_lab, deep, profile.cover_lab):
+            return None
         # CASE: 덮개까지 틈이 넓음 → 그 사이는 덮개보다 어두운 그림자여야 한다
         if cover_start > first + 2:
             gap = window_median(outside_lab, outside_usable, first, cover_start - first)
@@ -1024,13 +1084,17 @@ def examine_image_edge(profile: AxisProfile, low_side: bool, cross_start: int, c
     return position, check
 
 
-def sides_match_paper(sides: dict) -> bool:
-    """사각형의 네 변이 같은 종이를 둘러싸는지 본다.
+def sides_match_paper(sides: dict, cover_lab: np.ndarray | None = None) -> bool:
+    """사각형의 네 변이 같은 종이를 둘러싸는지 본다 (cover_lab: 덮개 가설의 평균 색).
 
     종이가 덮개와 구별되는 변(경계 변)들의 안쪽 종이 색 중앙값을 종이 색으로 삼고,
-    - 이미지 끝 변: 이미지 끝 바로 안쪽 띠가 그 종이 색이어야 한다 (조명으로 어두워진 덮개를 종이로 보지 않도록)
+    - 이미지 끝 변: 이미지 끝 바로 안쪽 띠가 그 종이 색이어야 한다 (조명으로 어두워진 덮개를 종이로 보지 않도록).
+      덮개와 색이 비슷한 종이(미농지)는 띠가 덮개 평균 색보다 종이 색에 확실히(거리 절반 이하) 더 가까워야 한다
+      (조명 차이로 덮개 색이 두 가설로 갈렸을 때, 밝은 쪽 덮개를 종이로 보고 이미지 끝까지 종이라고 한 사각형을 쓰지 않도록)
     - 안쪽이 덮개 색과 구별되지 않는 변: 그 안쪽 색도 그 종이 색이어야 한다 (흰 덮개 위 흰 종이는 모든 변이 그렇다.
       다른 변에서 종이가 덮개와 확실히 다른데 이 변만 덮개 색이면, 덮개 안의 엉뚱한 선을 변으로 잡은 것이다)
+    - 바깥이 이미지 밖이라 덮개를 잴 수 없는 경계 변: 이미지 끝 변처럼 덮개 증거가 없으므로 그 안쪽 색도 그 종이 색이어야 한다
+      (이미지 끝에 걸린 다른 색 종이(겹친 문서)의 접힌 자국·그림자 선을 변으로 잡아 두 종이를 한 사각형에 품었다)
     또, 어느 변의 안쪽 종이 색이 바깥 덮개 색을 잰 다른 변(둘 이상) 모두의 덮개 색이고 그 변들의 종이 색과는 다르면 쓰지 않는다
     (덮개가 두 가지 색으로 보일 때(스캐너 띠 등) 한쪽 덮개를 종이로 본 가설이, 진짜 덮개를 품고 띠 경계를 변으로 잡은 사각형).
     종이 끝 가까이에 그림이 있으면 그 변의 '종이 색'이 그림과 섞여 어느 한 변의 덮개 색과 비슷해질 수 있어 모든 변과 견준다.
@@ -1051,8 +1115,10 @@ def sides_match_paper(sides: dict) -> bool:
                 for outer in outers):
             return False
     visible = [value[1].paper_lab for value in sides.values()
-               if not value[1].image_edge and value[1].paper_visible and value[1].paper_lab is not None]
-    others = [value[1] for value in sides.values() if value[1].image_edge or not value[1].paper_visible]
+               if not value[1].image_edge and value[1].paper_visible and value[1].outside_gap_mm is not None
+               and value[1].paper_lab is not None]
+    others = [value[1] for value in sides.values()
+              if value[1].image_edge or not value[1].paper_visible or value[1].outside_gap_mm is None]
     # CASE: 확인할 변이 없음
     if not others:
         return True
@@ -1060,7 +1126,15 @@ def sides_match_paper(sides: dict) -> bool:
     if not visible:
         return not any(check.image_edge for check in others)
     paper = np.median(np.array(visible), axis=0)
-    return all(check.paper_lab is not None and np.linalg.norm(check.paper_lab - paper) <= INSIDE_NEAR_MAX_DELTA_E for check in others)
+    for check in others:
+        # CASE: 이 변 안쪽 색을 모르거나 종이 색과 다름
+        if check.paper_lab is None or np.linalg.norm(check.paper_lab - paper) > INSIDE_NEAR_MAX_DELTA_E:
+            return False
+        # CASE: 이미지 끝 변의 띠가 덮개 평균 색보다 종이 색에 확실히 가깝지 않음 → 덮개일 수 있다
+        if (check.image_edge and cover_lab is not None
+                and np.linalg.norm(check.paper_lab - paper) > COVER_RELATIVE_DISTANCE * np.linalg.norm(check.paper_lab - cover_lab)):
+            return False
+    return True
 
 
 class ProfileFamily:
@@ -1461,7 +1535,7 @@ def finalize_fit(fit: OutlineFit, small_shape: tuple, work_bgr: np.ndarray, px_p
             line = image_edge_line(valid, name, cross, lines, frame.matrix, inverse, rotated, paper_color, cover_color)
         # CASE: 경계 변 → 줄인 이미지의 계단 선 둘레 띠에서 가장 센 행을 찾아 다시 검사하고 토막마다 맞춘다
         elif side.edge_line is not None:
-            line = remeasure_side(rotated, valid, name, side, to_frame, cross, inverse, inward, px_per_mm)
+            line = remeasure_side(rotated, valid, name, side, to_frame, cross, inverse, inward, px_per_mm, cover_color)
         # CASE: 다시 재지 못함 → 줄인 이미지의 선을 옮긴다
         if line is None:
             points = scale_points([side.line.point, side.line.point + 100.0 * side.line.direction], small_shape, work_bgr.shape)
@@ -1472,8 +1546,13 @@ def finalize_fit(fit: OutlineFit, small_shape: tuple, work_bgr: np.ndarray, px_p
     # CASE: 다시 맞춘 변으로 꼭짓점을 만들 수 없음 → 줄인 이미지에서 찾은 사각형을 옮겨 쓴다
     if quad is None:
         quad = scale_points(fit.quad, small_shape, work_bgr.shape)
-    return OutlineFit(angle_deg=angle_from_sides(sides, fit.angle_deg), quad=quad, sides=sides, confident=fit.confident,
-                      reasons=fit.reasons, candidate_count=fit.candidate_count, outside_cover_ratio=fit.outside_cover_ratio,
+    reasons = list(fit.reasons)
+    lone = lone_tilted_side(sides)
+    # CASE: 작업 해상도에서 다시 재 보니 한 변만 기울기가 다름 (끝으로 갈수록 넓어지는 그림자의 바깥 끝 등) → 확실하지 않다
+    if lone is not None:
+        reasons.append(f"한 변만 기울기가 다름 ({lone})")
+    return OutlineFit(angle_deg=angle_from_sides(sides, fit.angle_deg), quad=quad, sides=sides, confident=fit.confident and lone is None,
+                      reasons=reasons, candidate_count=fit.candidate_count, outside_cover_ratio=fit.outside_cover_ratio,
                       inside_cover_ratio=fit.inside_cover_ratio, side_candidates=fit.side_candidates, frame_angle_deg=fit.frame_angle_deg,
                       evidence=fit.evidence)
 
@@ -1528,10 +1607,11 @@ def image_edge_line(valid: np.ndarray, name: str, cross: tuple, lines: dict, mat
 
 
 def remeasure_side(rotated_bgr: np.ndarray, valid: np.ndarray, name: str, side: SideFit, to_frame, cross: tuple, inverse: np.ndarray,
-                   inward: np.ndarray, px_per_mm: float) -> Line | None:
+                   inward: np.ndarray, px_per_mm: float, cover_color: np.ndarray | None = None) -> Line | None:
     """줄인 이미지에서 찾은 경계 변 하나를 작업 해상도에서 다시 잰다. 돌려주는 값: 자를 선 (작업 이미지 좌표) 또는 None
 
     변 둘레 띠(바깥 3mm, 안쪽 17mm: 안쪽 그림자와 깊은 안쪽 종이 색까지)만 Lab으로 바꿔 단면을 만든다.
+    cover_color: 덮개 색 (안쪽 띠가 덮개에 진 그림자인지 볼 때 쓴다)
     """
     horizontal = name in ("top", "bottom")
     low_side = name in ("top", "left")
@@ -1554,7 +1634,9 @@ def remeasure_side(rotated_bgr: np.ndarray, valid: np.ndarray, name: str, side: 
     band = rotated_bgr[first:last] if horizontal else rotated_bgr[:, first:last]
     band_valid = valid[first:last] if horizontal else valid[:, first:last]
     band_lab = to_lab(cv2.GaussianBlur(band, (0, 0), 0.7)).astype(np.float32)
-    family = ProfileFamily(axis_profile(band_lab, band_valid, px_per_mm, horizontal))
+    profile = axis_profile(band_lab, band_valid, px_per_mm, horizontal)
+    profile.cover_lab = cover_color
+    family = ProfileFamily(profile)
     # 띠 좌표 → 바로 세운 좌표: 가로지른 방향으로 first만큼 밀린다
     offset = np.array([0.0, first]) if horizontal else np.array([first, 0.0])
     inverse = inverse.copy()
@@ -1760,7 +1842,7 @@ def fit_at_angle(evidence: Evidence, angle: float, px_per_mm: float) -> tuple:
                 break
             sides[side] = result
         # CASE: 네 변을 모두 통과하지 못함 / 네 변이 같은 종이를 둘러싸지 않음 (조명으로 어두워진 덮개, 덮개 안의 선 등)
-        if len(sides) < 4 or not sides_match_paper(sides):
+        if len(sides) < 4 or not sides_match_paper(sides, evidence.cover_lab):
             continue
         passing += 1
         key = rectangle_key(sides, chosen_candidates)
@@ -1779,7 +1861,7 @@ def fit_at_angle(evidence: Evidence, angle: float, px_per_mm: float) -> tuple:
                     break
                 exact[side] = result
             # CASE: 정밀 검사도 통과하고 여전히 가장 나음
-            if len(exact) == 4 and sides_match_paper(exact):
+            if len(exact) == 4 and sides_match_paper(exact, evidence.cover_lab):
                 key = rectangle_key(exact, chosen_candidates)
                 # CASE: 정밀 검사 뒤에도 지금까지 중 가장 나음
                 if best is None or key > best[0]:
@@ -1820,6 +1902,14 @@ def fit_at_angle(evidence: Evidence, angle: float, px_per_mm: float) -> tuple:
     # CASE: 지지율이 낮은 변이 있음
     if any(fit.support < CONFIDENT_SUPPORT for fit in side_fits.values()):
         reasons.append("지지율 낮은 변 있음")
+    border_sides = sum(1 for side, (_, result) in chosen.items() if result.image_edge or result.outside_gap_mm is None)
+    # CASE: 세 변 이상이 이미지 끝 → 문서가 이미지 거의 전체를 덮었다고 본 사각형이라 덮개 증거가 약하다
+    if border_sides >= MAX_BORDER_SIDES:
+        reasons.append(f"이미지 끝에 있는 변이 {border_sides}개 (문서가 이미지 거의 전체를 덮음)")
+    lone = lone_tilted_side(side_fits)
+    # CASE: 한 변만 기울기가 다름 → 다른 물체의 테두리를 변으로 잡았을 수 있다
+    if lone is not None:
+        reasons.append(f"한 변만 기울기가 다름 ({lone})")
     # CASE: 꼭짓점을 만들 수 없음
     if quad is None:
         reasons.append("꼭짓점을 만들 수 없음")
@@ -1834,6 +1924,20 @@ def fit_at_angle(evidence: Evidence, angle: float, px_per_mm: float) -> tuple:
                      side_candidates={side: (chosen[side][0], float(families[side in ("top", "bottom")].slopes_deg[chosen_candidates[side][1]]))
                                       for side in SIDE_NAMES}, frame_angle_deg=angle, evidence=evidence)
     return fit, float(best[0][1])
+
+
+def lone_tilted_side(side_fits: dict) -> str | None:
+    """네 변이 모두 경계인데 세 변은 기울기가 같고 한 변만 다르면 그 변 이름. 아니면 None (이미지 끝 변은 이미지 방향이라 보지 않는다)."""
+    # CASE: 경계 변이 넷이 아님
+    if len(side_fits) != 4 or any(fit.kind != "edge" or fit.line is None for fit in side_fits.values()):
+        return None
+    angles = {name: side_angle_deg(fit.line.direction, name) for name, fit in side_fits.items()}
+    for name, angle in angles.items():
+        others = [value for other, value in angles.items() if other != name]
+        # CASE: 나머지 세 변이 같은 기울기이고 이 변만 크게 다름
+        if max(others) - min(others) <= LONE_SIDE_AGREE_DEG and abs(angle - float(np.mean(others))) > LONE_SIDE_OUTLIER_DEG:
+            return name
+    return None
 
 
 def outside_cover_ratio(evidence: Evidence, quad: np.ndarray, sides: dict) -> float:

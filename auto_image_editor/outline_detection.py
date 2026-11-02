@@ -18,8 +18,9 @@ from dataclasses import replace
 import cv2
 import numpy as np
 
-from .geometry import side_angle_deg
-from .outline_model import OUTSIDE_COVER_START_MM, OutlineFit
+from .angle_selector import SIDE_NAMES_KO
+from .geometry import Line, side_angle_deg
+from .outline_model import OUTSIDE_COVER_START_MM, OutlineFit, shadow_of
 from .paper_detector import (
     PAPER_EDGE_BAND_FAR_MM,
     PAPER_EDGE_BAND_NEAR_MM,
@@ -50,6 +51,20 @@ SAME_COVER_DELTA_E = 6.0
 SAME_OUTLINE_IOU = 0.9
 # 떨어진 종이 조각: 새 외곽 바깥에 이 비율 넘게 있는 덩어리만 본다 (새 외곽 안의 덩어리는 같은 종이의 일부)
 SEPARATE_OUTSIDE_RATIO = 0.5
+# 두 외곽 견주기: 변 위치가 이만큼(mm) 넘게 다르면 두 변 사이 띠를 보고 어느 쪽이 맞는지 정한다
+SIDE_AGREE_MM = 1.0
+# 띠를 볼 변 구간 (변 길이의 이 비율 사이. 모서리·접힌 모서리를 피한다)
+SIDE_SAMPLE_RANGE = (0.2, 0.8)
+# 띠 색이 한쪽(종이 또는 덮개) 색과 이 ΔE 안이고, 다른 쪽까지 거리의 이 비율 이하일 때만 그쪽 색으로 본다
+BAND_MATCH_DELTA_E = 4.0
+BAND_MATCH_RATIO = 0.5
+# 띠가 종이보다 이만큼(L) 어둡고 종이나 덮개에 진 그림자 색이면 그림자 띠다 (그림자는 결과에서 빼므로 안쪽 변이 맞다)
+BAND_SHADOW_DARKER_L = 5.0
+# 종이 색은 안쪽 변에서 이 거리(mm) 사이, 덮개 색은 바깥 변에서 이 거리(mm) 사이에서 잰다
+BAND_PAPER_RANGE_MM = (3.0, 10.0)
+BAND_COVER_RANGE_MM = (2.0, 6.0)
+# 색을 재는 영역의 최소 픽셀 수
+BAND_MIN_PIXELS = 30
 
 
 def outlines_agree(first: PaperDetection, second: PaperDetection) -> bool:
@@ -247,3 +262,108 @@ def paper_blobs_outside(blobs: np.ndarray, paper: np.ndarray, lab: np.ndarray, p
             continue
         kept[blob] = 255
     return kept
+
+
+def base_outline_sure(base: PaperDetection, base_angle_reliable: bool, low_contrast_review_score: float) -> bool:
+    """지금 방식이 찾은 외곽을 그 자체로 믿을 수 있는지 (외곽 때문에 검수 대상이 될 사유가 없음).
+
+    종이 모양이 정상이고, 종이와 여백 색 차이 점수가 검수 기준 이상이며, 문서가 이미지 끝에 너무 많이 닿지 않았고,
+    문서 변(그림자·평행한 두 변·수직인 두 변)으로 기울기를 정할 수 있을 때.
+    색 차이 점수는 '색 차이가 작음' 표시와 상관없이 본다 (그림자 경계선으로 찾은 흰 덮개 위 흰 종이는 표시가 꺼져 있어도 점수가 1 안팎이다).
+    """
+    low_contrast = base.background.paper_score < low_contrast_review_score
+    return base.shape_reliable and not low_contrast and base.border_touch_ratio <= 0.6 and base_angle_reliable
+
+
+def side_samples(quad: np.ndarray, name: str) -> np.ndarray:
+    """사각형 한 변 위의 점들 (변 길이의 SIDE_SAMPLE_RANGE 구간에서 고르게 9개)."""
+    first, second = CORNERS_OF_SIDE[name]
+    fractions = np.linspace(SIDE_SAMPLE_RANGE[0], SIDE_SAMPLE_RANGE[1], 9)
+    return quad[first][None, :] + fractions[:, None] * (quad[second] - quad[first])[None, :]
+
+
+def strip_between(points: np.ndarray, outward: np.ndarray, start_px: float, end_px: float, shape: tuple) -> np.ndarray:
+    """변 위 점들에서 바깥 방향(outward)으로 start~end 픽셀 사이의 띠 마스크 (음수면 안쪽)."""
+    polygon = np.array([points[0] + outward * start_px, points[-1] + outward * start_px,
+                        points[-1] + outward * end_px, points[0] + outward * end_px])
+    return polygon_to_mask(polygon, shape) > 0
+
+
+def band_verdict(band: np.ndarray, paper: np.ndarray, cover: np.ndarray | None) -> str:
+    """두 변 사이 띠가 무엇인지: 'shadow'(그림자), 'paper'(종이), 'cover'(덮개), 'unknown'(알 수 없음)."""
+    # CASE: 종이보다 확실히 어둡고 종이나 덮개에 진 그림자 색 → 그림자 띠
+    if band[0] < paper[0] - BAND_SHADOW_DARKER_L and (shadow_of(band, paper) or (cover is not None and shadow_of(band, cover))):
+        return "shadow"
+    to_paper = float(np.linalg.norm(band - paper))
+    to_cover = float(np.linalg.norm(band - cover)) if cover is not None else np.inf
+    # CASE: 종이 색과 같고 덮개 색과는 확실히 다름 → 종이. 단, 덮개에 진 그림자로도 설명되면 알 수 없다
+    # (흰 덮개 위 회색 종이: 덮개 그림자가 종이와 같은 밝기·색이 된다)
+    if to_paper <= BAND_MATCH_DELTA_E and to_paper <= BAND_MATCH_RATIO * to_cover:
+        cover_shadow = cover is not None and band[0] < cover[0] - BAND_SHADOW_DARKER_L and shadow_of(band, cover)
+        return "unknown" if cover_shadow else "paper"
+    # CASE: 덮개 색과 같고 종이 색과는 확실히 다름
+    if to_cover <= BAND_MATCH_DELTA_E and to_cover <= BAND_MATCH_RATIO * to_paper:
+        return "cover"
+    return "unknown"
+
+
+def compare_with_base(outline: PaperDetection, base: PaperDetection, work_bgr: np.ndarray, px_per_mm: float) -> tuple:
+    """외곽 모형의 외곽을 지금 방식의 외곽(그 자체로 믿을 수 있을 때)과 변마다 견준다. 돌려주는 값: (외곽 모형을 쓸지, 설명)
+
+    - 네 변이 모두 1mm 안으로 같으면 지금 방식을 쓴다 (같은 외곽이면 그림자 띠·모양 규칙 등 오래 검증한 지금 방식 결과 그대로)
+    - 변 위치가 1mm 넘게 다른 변은 두 변 사이 띠의 색을 본다.
+      그림자이거나 덮개 색 → 안쪽 변이 맞다 (그림자·덮개는 결과에서 뺀다) / 종이 색 → 바깥 변이 맞다 (종이를 잘라 내지 않는다) /
+      알 수 없음 → 지금 방식이 맞다고 본다 (지금 방식은 확실했으므로)
+      지금 방식이 겹친 문서를 의심했으면, 외곽 모형이 바깥인 변의 종이 색 띠는 다른 종이일 수 있어 알 수 없음으로 본다
+    - 다른 변이 모두 외곽 모형 쪽이 맞을 때만 외곽 모형을 쓴다 (지금 방식이 그림자·덮개를 품었거나 종이를 잘라 낸 경우)
+    설명은 지금 방식을 쓴 이유가 외곽이 달라서일 때만 붙인다.
+    """
+    # CASE: 지금 방식의 네 변 사각형이 없음 → 견줄 수 없어 외곽 모형을 쓴다
+    if base.quad is None:
+        return True, ""
+    shape = work_bgr.shape[:2]
+    lab = base.corrected_lab(cv2.GaussianBlur(work_bgr, (0, 0), 1.0))
+    outline_quad = np.asarray(outline.quad, dtype=np.float64)
+    base_quad = np.asarray(base.quad, dtype=np.float64)
+    center = outline_quad.mean(axis=0)
+    wrong_sides = []
+    different = 0
+    for name in CORNERS_OF_SIDE:
+        points = side_samples(outline_quad, name)
+        first, second = CORNERS_OF_SIDE[name]
+        base_line = Line(base_quad[first], (base_quad[second] - base_quad[first]) / max(np.linalg.norm(base_quad[second] - base_quad[first]), 1e-9))
+        outward = points.mean(axis=0) - center
+        normal = base_line.normal()
+        normal = normal if normal @ outward > 0 else -normal
+        # 외곽 모형 변이 지금 방식 변보다 바깥이면 +
+        offset = float(np.median(((points - base_line.point) @ normal))) / px_per_mm
+        # CASE: 두 변이 거의 같음
+        if abs(offset) <= SIDE_AGREE_MM:
+            continue
+        different += 1
+        outline_outer = offset > 0
+        inner_points = points if not outline_outer else points - normal[None, :] * offset * px_per_mm
+        width_px = abs(offset) * px_per_mm
+        band_mask = strip_between(inner_points, normal, 0.0, width_px, shape)
+        paper_mask = strip_between(inner_points, normal, -BAND_PAPER_RANGE_MM[1] * px_per_mm, -BAND_PAPER_RANGE_MM[0] * px_per_mm, shape)
+        cover_mask = strip_between(inner_points, normal, width_px + BAND_COVER_RANGE_MM[0] * px_per_mm,
+                                   width_px + BAND_COVER_RANGE_MM[1] * px_per_mm, shape)
+        verdict = "unknown"
+        # CASE: 띠와 종이 쪽을 잴 수 있음 → 띠가 무엇인지 본다 (덮개 쪽을 잴 수 없으면(이미지 끝) 덮개 색 없이)
+        if band_mask.sum() >= BAND_MIN_PIXELS and paper_mask.sum() >= BAND_MIN_PIXELS:
+            cover = np.median(lab[cover_mask], axis=0) if cover_mask.sum() >= BAND_MIN_PIXELS else None
+            verdict = band_verdict(np.median(lab[band_mask], axis=0), np.median(lab[paper_mask], axis=0), cover)
+        inner_right = verdict in ("shadow", "cover")
+        # 지금 방식이 겹친 문서를 의심했으면 바깥 띠가 종이 색이어도 다른 종이일 수 있어 바깥 변이 맞다고 보지 않는다
+        outer_right = verdict == "paper" and not base.overlap_suspected
+        # CASE: 외곽 모형 쪽이 맞음 (안쪽이 맞고 외곽 모형이 안쪽, 또는 바깥이 맞고 외곽 모형이 바깥)
+        if (inner_right and not outline_outer) or (outer_right and outline_outer):
+            continue
+        wrong_sides.append(f"{SIDE_NAMES_KO[name]} {offset:+.1f}mm")
+    # CASE: 네 변이 모두 같음 → 지금 방식 그대로
+    if different == 0:
+        return False, ""
+    # CASE: 다른 변이 모두 외곽 모형 쪽이 맞음
+    if not wrong_sides:
+        return True, ""
+    return False, "외곽 모형과 지금 방식의 외곽이 달라 지금 방식으로 찾은 외곽을 씀 (" + ", ".join(wrong_sides) + ")"

@@ -1,21 +1,24 @@
-"""문서 외곽 모형 맞추기(outline_model) 검사 (2026-11-01 1단계, 11-02 빠른 판). 아직 처리 흐름에는 쓰지 않으므로 이 모듈만 따로 본다.
+"""문서 외곽 모형 맞추기(outline_model) 검사 (2026-11-01 1단계, 11-02 빠른 판·전체 세트 그림자 평가에서 찾은 문제).
 
 지금 방식(paper_detector)이 외곽을 잘못 찾던 경우를 새 모형이 찾는지, 평범한 문서도 그대로 맞히는지 본다.
 이미지는 실행할 때 만들고 저장소에 올리지 않는다.
 """
 
 import json
+import random
 
 import numpy as np
 import pytest
 
 from auto_image_editor.crop_planner import make_rotated_frame
+from auto_image_editor.geometry import Line
 from auto_image_editor.image_io import read_image
-from auto_image_editor.outline_model import fit_outline, shadow_of
+from auto_image_editor.outline_detection import band_verdict
+from auto_image_editor.outline_model import SideFit, fit_outline, lone_tilted_side, same_paper_outside, shadow_of
 from auto_image_editor.paper_detector import polygon_to_mask
 from auto_image_editor.pipeline import ScaleMapping, make_work_image
 from tools.evaluate_outline import side_extremes, signed_errors, truth_outline
-from tools.make_synthetic import SampleOptions, generate_sample, save_sample
+from tools.make_synthetic import SampleOptions, generate_sample, make_mino, random_hard_options, random_options, save_sample
 
 
 def outline_errors(options: SampleOptions, seed: int, tmp_path) -> tuple:
@@ -68,3 +71,95 @@ def test_shadow_color_rule():
     assert not shadow_of(np.array([86.0, 1.0, 22.0]), beige_paper)
     assert not shadow_of(np.array([60.0, 8.0, 25.0]), gray_cover)
     assert not shadow_of(np.array([89.5, 1.0, 14.0]), beige_paper)
+
+
+def options_from_set(set_seed: int, index: int, hard: bool = False, mino: bool = False) -> tuple:
+    """합성 세트(tools.make_synthetic --seed set_seed)의 index번째 이미지와 같은 옵션·시드. 돌려주는 값: (옵션, 시드)"""
+    seed = set_seed * 100000 + index
+    rng = random.Random(seed)
+    options = random_hard_options(index, rng) if hard else random_options(index, rng)
+    # CASE: 미농지 세트
+    if mino:
+        options = make_mino(options, rng)
+    return options, seed
+
+
+@pytest.mark.parametrize("set_seed, index, hard, mino", [
+    (101, 163, False, False),
+    (61, 148, True, False),
+    (72, 74, True, True),
+    (93, 149, True, True),
+], ids=["색있는덮개_바깥그림자", "검은덮개_스캐너띠", "미농지_조명으로갈린덮개", "미농지_작은종이_조명"])
+def test_outline_regressions_from_full_sets(set_seed, index, hard, mino, tmp_path):
+    """전체 세트 그림자 평가(2026-11-02)에서 지금 방식은 맞히고 외곽 모형이 틀렸던 문서: 확실하다고 낸다면 네 변 모두 정답과 1mm 안.
+    - 색이 있는 덮개 위 다른 색 종이의 바깥 그림자: 그림자를 종이로 넣지 않는다 (덮개에 진 그림자도 그림자로 본다)
+    - 검은 덮개 + 조금 밝은 스캐너 띠: 띠 색을 덮개로 보고 검은 덮개를 종이로 본 사각형을 쓰지 않는다
+    - 미농지 + 조명으로 두 가지로 갈린 덮개 색: 밝은 쪽 덮개를 종이로 보고 이미지 끝까지 종이라고 한 사각형을 쓰지 않는다
+    - 이미지 전체를 종이로 본 사각형(세 변 이상이 이미지 끝)은 확실하지 않다
+    """
+    options, seed = options_from_set(set_seed, index, hard, mino)
+    errors, fit = outline_errors(options, seed, tmp_path)
+    # CASE: 확실하지 않음 → 처리 흐름은 지금 방식을 쓰므로 괜찮다
+    if not fit.confident:
+        return
+    assert max(abs(value) for value in errors.values()) <= 1.0, errors
+
+
+def test_printed_line_on_similar_paper_is_not_an_edge(tmp_path):
+    """덮개와 색이 비슷한 미농지가 이미지 위쪽 끝에 걸리고 종이 위에 인쇄된 가로줄이 있으면, 그 줄을 위 변으로 잡지 않는다
+    (줄 바깥도 같은 종이 색). 세트 hard_mino 73번의 104번 이미지와 같은 옵션."""
+    options, seed = options_from_set(73, 104, hard=True, mino=True)
+    errors, fit = outline_errors(options, seed, tmp_path)
+    # CASE: 확실하다고 냄 → 위 변이 줄(종이 끝에서 약 13mm 안)이 아니라 이미지 끝이어야 한다
+    if fit.confident:
+        assert errors["top"] >= -1.0, errors
+
+
+def test_same_paper_outside_rule():
+    """바깥에서 덮개로 본 색이 종이 색 그대로이고 덮개 평균과 멀면 같은 종이다. 흰 덮개 위 흰 종이처럼 덮개 평균도 가까우면 아니다."""
+    paper = np.array([91.9, -0.5, 5.8])
+    cover = np.array([87.9, 1.3, 5.5])
+    assert same_paper_outside(np.array([92.1, -0.5, 5.8]), paper, cover)
+    assert not same_paper_outside(np.array([88.2, 1.2, 5.4]), paper, cover)
+    assert not same_paper_outside(np.array([94.5, 0.0, 1.0]), np.array([95.0, 0.0, 1.2]), np.array([94.0, 0.0, 1.0]))
+    assert not same_paper_outside(np.array([92.1, -0.5, 5.8]), paper, None)
+
+
+def make_side(name: str, angle_deg: float, kind: str = "edge") -> SideFit:
+    """기울기(종이 기울기와 같은 부호, 도)만 정한 변 하나 (확인용)."""
+    radians = np.radians(angle_deg)
+    # CASE 1: 위·아래 변 → 오른쪽을 향하는 방향
+    if name in ("top", "bottom"):
+        direction = np.array([np.cos(radians), -np.sin(radians)])
+    # CASE 2: 왼쪽·오른쪽 변 → 아래를 향하는 방향
+    else:
+        direction = np.array([np.sin(radians), np.cos(radians)])
+    return SideFit(name, kind, Line(np.zeros(2), direction))
+
+
+def test_lone_tilted_side():
+    """세 변이 같은 기울기이고 한 변만 크게 다르면 그 변을 알린다. 사다리꼴(두 변이 함께 기움)과 이미지 끝 변이 있는 사각형은 아니다."""
+    sides = {name: make_side(name, 2.0) for name in ("top", "bottom", "left", "right")}
+    assert lone_tilted_side(sides) is None
+    sides["top"] = make_side("top", 5.2)
+    assert lone_tilted_side(sides) == "top"
+    trapezoid = {"top": make_side("top", 2.0), "bottom": make_side("bottom", 2.0), "left": make_side("left", 5.0), "right": make_side("right", -1.0)}
+    assert lone_tilted_side(trapezoid) is None
+    cut = dict(sides)
+    cut["bottom"] = make_side("bottom", 0.0, "image_edge")
+    assert lone_tilted_side(cut) is None
+
+
+def test_band_between_two_outlines():
+    """두 외곽 사이 띠: 종이에 진 그림자·덮개에 진 그림자는 그림자, 종이 색은 종이, 덮개 색은 덮개, 둘 다 아니면 알 수 없음."""
+    paper = np.array([92.0, 0.0, 3.0])
+    cover = np.array([60.0, -1.0, -9.0])
+    assert band_verdict(np.array([75.0, 0.0, 2.4]), paper, cover) == "shadow"
+    assert band_verdict(np.array([45.0, -0.8, -7.0]), paper, cover) == "shadow"
+    assert band_verdict(np.array([91.0, 0.2, 3.2]), paper, cover) == "paper"
+    assert band_verdict(np.array([61.0, -1.0, -8.5]), paper, cover) == "cover"
+    assert band_verdict(np.array([80.0, 20.0, 30.0]), paper, cover) == "unknown"
+    # 흰 덮개 위 회색 종이: 덮개 그림자가 종이와 같은 색이면 종이인지 그림자인지 알 수 없다
+    gray_paper = np.array([77.8, -1.2, 2.4])
+    white_cover = np.array([97.4, -2.2, 3.0])
+    assert band_verdict(np.array([77.7, -1.6, 2.3]), gray_paper, white_cover) == "unknown"
