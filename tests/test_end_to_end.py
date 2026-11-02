@@ -1,5 +1,7 @@
 """합성 스캔 이미지로 전체 처리 흐름을 검사한다 (이미지는 실행할 때 만들고 저장소에 올리지 않음)."""
 
+import random
+
 import pytest
 
 from auto_image_editor.geometry import transform_points
@@ -7,7 +9,7 @@ from auto_image_editor.image_io import read_image
 from auto_image_editor.numbering_reader import NumberingReader
 from auto_image_editor.pipeline import process_loaded
 from auto_image_editor.settings import STATUS_DONE, STATUS_REVIEW, Settings
-from tools.make_synthetic import SampleOptions, generate_sample, save_sample
+from tools.make_synthetic import SampleOptions, generate_sample, random_hard_options, save_sample
 
 CASES = {
     "기본": SampleOptions(angle_deg=3.0, paper_color_name="white", background_color_name="mid_gray", edge_text=True),
@@ -83,6 +85,24 @@ def test_overlapping_documents_go_to_review(tmp_path, reader):
     save_sample(image, truth, path, 92)
     result = process_loaded(read_image(path, 300), Settings(), reader, path)
     assert result.status == STATUS_REVIEW, (seed, result.reasons)
+
+
+def test_overlap_reaching_image_edge_goes_to_review(tmp_path, reader):
+    """같은 색 두 번째 종이가 이미지 끝(스캐너 띠)까지 이어진 겹친 문서는 검수 대상이다 (2026-11-02 전체 세트 평가, hard 61번 세트 267번).
+
+    외곽 모형은 두 종이를 이미지 끝 변 하나로 둘러싼 사각형을 낼 수 있다. 색 차이가 충분한데 지금 방식이 확실하지 않으면
+    (이미지 끝에 많이 닿음) 외곽 모형의 이미지 끝 변은 덮개로 확인할 수 없어 지금 방식을 쓴다.
+    """
+    seed = 61 * 100000 + 267
+    options = random_hard_options(267, random.Random(seed))
+    image, truth = generate_sample(options, seed=seed)
+    # CASE: 운영체제 글꼴에 따라 겹친 종이가 거의 안 보이게 만들어짐 → 이 검사는 건너뛴다
+    if not truth["overlap"] or truth["overlap_visible_mm2"] < 3000:
+        pytest.skip("겹친 종이가 충분히 보이지 않음")
+    path = tmp_path / "겹침_이미지끝.jpg"
+    save_sample(image, truth, path, options.jpeg_quality)
+    result = process_loaded(read_image(path, 300), Settings(), reader, path)
+    assert result.status == STATUS_REVIEW, (result.reasons, result.notes)
 
 
 def white_on_white_sample(shadow_side: str | None, seed: int) -> tuple:

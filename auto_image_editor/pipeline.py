@@ -475,9 +475,16 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
         base_decision = angle_selector.choose_angle_from_sides(detection.sides, settings)
         base_angle_reliable = base_decision is not None and base_decision.reliable and base_decision.basis in (
             angle_selector.BASIS_SHADOW, angle_selector.BASIS_PARALLEL, angle_selector.BASIS_ADJACENT)
+        base_sure = base_outline_sure(detection, base_angle_reliable, settings.low_contrast_review_score)
+        # CASE: 종이·여백 색 차이는 충분한데 지금 방식이 확실하지 않고(이미지 끝에 많이 닿음, 곧은 변으로 기울기를 못 정함 등)
+        # 외곽 모형에 이미지 끝 변이 있음 → 덮개로 확인하지 못한 변이 있어 지금 방식을 쓴다
+        # (이미지 끝에 걸린 같은 색의 다른 종이까지 한 사각형으로 보는 겹친 문서. 지금 방식은 이런 문서를 검수 대상으로 보낸다)
+        if (outline_detection is not None and not base_sure and detection.background.paper_score >= settings.low_contrast_review_score
+                and any(side.kind == "image_edge" for side in outline.sides.values())):
+            outline_detection = None
         # CASE: 지금 방식의 외곽도 그 자체로 확실함 → 두 외곽을 변마다 견주어, 같거나 외곽 모형이 틀린 변이 있으면 지금 방식을 쓴다
         # (외곽 모형은 지금 방식이 확실하지 않을 때와, 지금 방식이 그림자·덮개를 품거나 종이를 잘라 낸 것이 확인될 때만 쓴다)
-        if outline_detection is not None and base_outline_sure(detection, base_angle_reliable, settings.low_contrast_review_score):
+        if outline_detection is not None and base_sure:
             use_outline, comparison_note = compare_with_base(outline_detection, detection, work_bgr, work_px_per_mm)
             # CASE: 지금 방식 결과를 씀
             if not use_outline:
