@@ -19,8 +19,17 @@ import cv2
 import numpy as np
 
 from .geometry import side_angle_deg
-from .outline_model import COVER_MAX_DISTANCE, OUTSIDE_COVER_START_MM, OutlineFit
-from .paper_detector import PaperDetection, SideLine, build_quad, detect_outside_text, estimate_paper_lab, polygon_to_mask
+from .outline_model import OUTSIDE_COVER_START_MM, OutlineFit
+from .paper_detector import (
+    PaperDetection,
+    SideLine,
+    build_quad,
+    detect_outside_text,
+    detect_overlap,
+    detect_separate_paper,
+    estimate_paper_lab,
+    polygon_to_mask,
+)
 
 # 종이 바깥 그림자로 보는 덮개까지의 틈 (mm). 외곽 모형은 변에서 1mm부터 덮개를 찾으므로 그림자가 없어도 틈이 1mm 안팎이다
 OUTER_SHADOW_MIN_GAP_MM = OUTSIDE_COVER_START_MM[0] + 0.5
@@ -32,19 +41,10 @@ SHADOW_BAND_EXTRA_MM = 0.5
 CORNERS_OF_SIDE = {"top": (0, 1), "right": (1, 2), "bottom": (2, 3), "left": (3, 0)}
 # 지금 방식의 외곽이 새 외곽과 이만큼(겹친 넓이 / 합친 넓이) 같으면 지금 방식의 겹친 문서 판정을 그대로 쓴다
 SAME_OUTLINE_IOU = 0.9
-# 새 외곽 바깥에서 덮개 아닌 덩어리를 볼 때: 새 외곽을 넓히는 폭 (mm, 그림자가 있는 변은 그림자 폭만큼 더), 덩어리를 다듬는 크기 (mm)
-OUTSIDE_BLOB_MARGIN_MM = 1.5
-OUTSIDE_BLOB_OPEN_MM = 3.0
-# 겹친 종이로 보는 덩어리 넓이 (mm²): 새 외곽에 닿은 것, 떨어진 것 (지금 방식과 같은 기준)
-TOUCHING_BLOB_MIN_MM2 = 150.0
-SEPARATE_BLOB_MIN_MM2 = 600.0
-# 덩어리의 덮개 색 거리 중앙값이 이보다 작으면 덮개가 조금 다르게 보이는 것 (조명·얼룩)으로 본다 (지금 방식과 같은 기준)
-BLOB_MIN_COVER_DISTANCE = 6.0
-# 포스트잇 같은 부착물: 긴 변이 이 이하(mm)이고 종이와 색 차이가 이 이상 (지금 방식과 같은 기준)
-ATTACHMENT_MAX_LONG_SIDE_MM = 85.0
-ATTACHMENT_MIN_DELTA_E = 12.0
-# 가는 띠 (스캐너 가장자리 등): 짧은 변이 이보다 작으면 (mm)
-STRIP_MAX_SHORT_SIDE_MM = 4.0
+# 지금 방식의 외곽과 상관없이 그대로 쓰는 겹친 문서 판정 (다른 종이의 모양을 직접 본 것)
+SHAPE_OVERLAP_KINDS = ("protrusion", "foreign_edge")
+# 떨어진 종이 조각: 새 외곽 바깥에 이 비율 넘게 있는 덩어리만 본다 (새 외곽 안의 덩어리는 같은 종이의 일부)
+SEPARATE_OUTSIDE_RATIO = 0.5
 
 
 def shadow_widths_mm(side_fit) -> tuple:
@@ -145,78 +145,42 @@ def outline_overlap(fit: OutlineFit, base: PaperDetection, quad: np.ndarray, sid
                     paper_lab: np.ndarray, px_per_mm: float) -> tuple:
     """새 외곽으로 겹친 문서를 판정한다. 돌려주는 값: (겹친 문서 의심, 설명)
 
-    1. 지금 방식의 외곽이 새 외곽과 거의 같으면 지금 방식의 판정 (같은 색 두 장이 한 덩어리로 붙어 생긴 다른 직선 테두리 등)
-    2. 새 외곽 바깥의 덮개가 아닌 큰 덩어리 (포스트잇·가는 띠·조명으로 조금 다르게 보이는 덮개는 뺀다)
-    3. 새 외곽 바깥의 글자 (여백과 색이 비슷한 다른 종이)
+    1. 지금 방식이 다른 종이의 모양을 직접 봤거나(튀어나온 영역, 다른 직선 테두리) 지금 방식의 외곽이 새 외곽과 거의 같으면
+       지금 방식의 판정
+    2. 지금 방식이 찾은 '여백과 다른 색 덩어리'(조명 보정 포함)가 새 외곽 바깥으로 크게 튀어나왔는지 (포스트잇 같은 부착물은 뺀다)
+    3. 지금 방식이 찾은 떨어진 덩어리 중 새 외곽 바깥에 있는 큰 종이 조각
+    4. 새 외곽 바깥의 글자 (여백과 색이 비슷한 다른 종이)
     """
     shape = work_bgr.shape[:2]
     new_mask = polygon_to_mask(quad, shape) > 0
     old_mask = polygon_to_mask(np.asarray(base.quad, dtype=np.float64), shape) > 0
     union = float((new_mask | old_mask).sum())
     same_outline = union > 0 and float((new_mask & old_mask).sum()) / union >= SAME_OUTLINE_IOU
-    # CASE: 지금 방식의 외곽이 새 외곽과 거의 같고 겹친 문서로 판정함 → 그 판정을 쓴다
-    if same_outline and base.overlap_suspected:
+    # CASE: 지금 방식이 겹친 문서로 판정했고, 다른 종이의 모양을 직접 봤거나 지금 방식의 외곽이 새 외곽과 거의 같음 → 그 판정을 쓴다
+    if base.overlap_suspected and (base.overlap_kind in SHAPE_OVERLAP_KINDS or same_outline):
         return True, base.overlap_detail
-    found, detail = outside_blob_overlap(fit, quad, sides, work_bgr, paper_lab, px_per_mm)
-    # CASE: 새 외곽 바깥에 덮개가 아닌 큰 덩어리가 있음
+    lines = {name: side_line.line for name, side_line in sides.items()}
+    lab = base.corrected_lab(cv2.GaussianBlur(work_bgr, (0, 0), 1.0))
+    found, detail = detect_overlap(base.component_mask, sides, lines, lab, base.background, paper_lab, px_per_mm)
+    # CASE: 여백과 다른 색 덩어리가 새 외곽 바깥으로 크게 튀어나옴
     if found:
         return True, detail
+    # CASE: 지금 방식이 떨어진 덩어리를 남겼음 → 새 외곽 바깥에 있는 것만 떨어진 종이 조각으로 본다
+    if base.other_blobs_mask is not None and base.other_blobs_mask.any():
+        found, detail = detect_separate_paper(blobs_outside(base.other_blobs_mask, new_mask), px_per_mm)
+        # CASE: 새 외곽 바깥에 큰 종이 조각이 있음
+        if found:
+            return True, detail
     return detect_outside_text(work_bgr, quad, sides, px_per_mm)
 
 
-def outside_blob_overlap(fit: OutlineFit, quad: np.ndarray, sides: dict, work_bgr: np.ndarray, paper_lab: np.ndarray,
-                         px_per_mm: float) -> tuple:
-    """새 외곽 바깥에서 덮개 색이 아닌 큰 덩어리(겹친 다른 종이)를 찾는다. 돌려주는 값: (찾았는지, 설명)
-
-    덮개 색은 외곽을 찾은 덮개 가설의 색 모형(조명 보정 포함)으로 본다. 새 외곽은 1.5mm(그림자가 있는 변은 그림자 폭만큼 더)
-    넓혀서 종이 끝의 흐림·그림자를 빼고 본다.
-    """
-    evidence = fit.evidence
-    # CASE: 덮개 색 모형이 없음 (외곽 모형 결과에 증거 지도가 없음) → 판단하지 않음
-    if evidence is None:
-        return False, ""
-    shape = work_bgr.shape[:2]
-    distance = cv2.resize(evidence.cover_distance.astype(np.float32), (shape[1], shape[0]), interpolation=cv2.INTER_LINEAR)
-    lab = cv2.resize(evidence.lab.astype(np.float32), (shape[1], shape[0]), interpolation=cv2.INTER_LINEAR)
-    center = quad.mean(axis=0)
-    widened = {}
-    for name, side_line in sides.items():
-        margin_mm = OUTSIDE_BLOB_MARGIN_MM + side_line.shadow_width_mm
-        widened[name] = side_line.line.offset(-margin_mm * px_per_mm, toward=center)
-    widened_quad = build_quad(widened)
-    # CASE: 넓힌 모양을 만들 수 없음 → 판단하지 않음
-    if widened_quad is None:
-        return False, ""
-    zone = polygon_to_mask(widened_quad, shape)
-    outside = ((distance > COVER_MAX_DISTANCE) & (zone == 0)).astype(np.uint8) * 255
-    open_size = max(3, int(round(OUTSIDE_BLOB_OPEN_MM * px_per_mm)) | 1)
-    outside = cv2.morphologyEx(outside, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (open_size, open_size)))
-    # 새 외곽에 닿은 덩어리인지 보려고 넓힌 외곽을 한 번 더 조금 넓힌다
-    touch_size = max(3, int(round(1.0 * px_per_mm)) * 2 + 1)
-    near_zone = cv2.dilate(zone, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (touch_size, touch_size))) > 0
-    count, labels, stats, _ = cv2.connectedComponentsWithStats(outside, connectivity=8)
-    area_scale = px_per_mm * px_per_mm
+def blobs_outside(blobs: np.ndarray, paper: np.ndarray) -> np.ndarray:
+    """덩어리들 중 종이(paper) 바깥에 절반 넘게 있는 것만 남긴다."""
+    count, labels = cv2.connectedComponents((blobs > 0).astype(np.uint8), connectivity=8)
+    kept = np.zeros(blobs.shape, dtype=np.uint8)
     for label in range(1, count):
-        area_mm2 = stats[label, cv2.CC_STAT_AREA] / area_scale
         blob = labels == label
-        touching = bool((blob & near_zone).any())
-        # CASE: 작은 덩어리 → 무시 (새 외곽에 닿은 것은 150mm², 떨어진 것은 600mm² 미만)
-        if area_mm2 < (TOUCHING_BLOB_MIN_MM2 if touching else SEPARATE_BLOB_MIN_MM2):
-            continue
-        points = np.argwhere(blob)[:, ::-1].astype(np.float32)
-        short_side_mm, long_side_mm = sorted(cv2.minAreaRect(points)[1])
-        short_side_mm /= px_per_mm
-        long_side_mm /= px_per_mm
-        # CASE: 가는 띠 (스캐너 가장자리 등) → 무시
-        if short_side_mm < STRIP_MAX_SHORT_SIDE_MM:
-            continue
-        # CASE: 덮개 색 거리가 작음 → 조명·얼룩으로 덮개가 조금 다르게 보이는 것
-        if float(np.median(distance[blob])) < BLOB_MIN_COVER_DISTANCE:
-            continue
-        # CASE: 작고 종이와 색이 확실히 다름 → 포스트잇 같은 부착물
-        if long_side_mm <= ATTACHMENT_MAX_LONG_SIDE_MM and float(np.linalg.norm(np.median(lab[blob], axis=0) - paper_lab)) >= ATTACHMENT_MIN_DELTA_E:
-            continue
-        # CASE: 크거나 종이와 색이 비슷함 → 겹친 문서로 의심
-        place = "문서 바깥" if touching else "문서 옆"
-        return True, f"{place}에 다른 종이로 보이는 영역 (외곽 모형, 약 {area_mm2:.0f}mm², 길이 {long_side_mm:.0f}mm)"
-    return False, ""
+        # CASE: 덩어리가 절반 넘게 종이 바깥 → 남긴다 (종이 안의 덩어리는 같은 종이의 일부)
+        if float((blob & ~paper).sum()) > SEPARATE_OUTSIDE_RATIO * float(blob.sum()):
+            kept[blob] = 255
+    return kept

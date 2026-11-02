@@ -108,6 +108,11 @@ class PaperDetection:
     background: BackgroundModel
     overlap_suspected: bool = False
     overlap_detail: str = ""
+    # 겹친 문서로 본 검사 (protrusion: 바깥으로 튀어나온 영역, foreign_edge: 네 변과 다른 긴 직선 테두리,
+    # continuation: 변이 끝난 뒤 이어짐, separate: 떨어진 종이 조각, outside_text: 문서 밖 글자). 겹치지 않았으면 ""
+    overlap_kind: str = ""
+    # 주 덩어리와 떨어져 보이는 다른 덩어리들 (떨어진 종이 조각 판정에 쓴다). 그림자 기준으로 찾았으면 None
+    other_blobs_mask: np.ndarray | None = None
     border_touch_ratio: float = 0.0  # 문서 외곽선 중 이미지 끝에 닿은 비율
     shape_reliable: bool = True  # 네 변으로 만든 종이 모양이 정상인지
     edge_band_masks: dict = field(default_factory=dict)  # 변 이름 → 종이 바로 바깥 가장자리 띠 마스크
@@ -1466,18 +1471,23 @@ def detect_paper(work_bgr: np.ndarray, px_per_mm: float, shadow_min_width_mm: fl
             transition_band_masks[side] = cv2.bitwise_and(band, near_paper)
 
     overlap, overlap_detail = detect_overlap(component, sides, lines, work_lab, background, paper_lab, px_per_mm)
+    overlap_kind = "protrusion" if overlap else ""
     # CASE: 바깥으로 튀어나온 영역이 없으면, 색이 비슷해 한 덩어리로 붙은 종이의 가장자리를 확인
     if not overlap:
         overlap, overlap_detail = detect_foreign_edges(component, sides, px_per_mm)
+        overlap_kind = "foreign_edge" if overlap else ""
     # CASE: 그래도 없으면, 곧은 변이 끝난 뒤에도 덩어리가 이어지는지 확인
     if not overlap:
         overlap, overlap_detail = detect_side_continuation(component, sides, px_per_mm)
+        overlap_kind = "continuation" if overlap else ""
     # CASE: 그래도 없으면 떨어져 보이는 종이 조각도 확인
     if not overlap:
         overlap, overlap_detail = detect_separate_paper(other_blobs, px_per_mm)
+        overlap_kind = "separate" if overlap else ""
     # CASE: 그래도 없으면 문서 밖에 글자가 보이는지 확인 (여백과 색이 비슷한 종이)
     if not overlap:
         overlap, overlap_detail = detect_outside_text(work_bgr, quad, sides, px_per_mm)
+        overlap_kind = "outside_text" if overlap else ""
     detection = PaperDetection(
         paper_mask=paper_mask,
         component_mask=component,
@@ -1488,6 +1498,8 @@ def detect_paper(work_bgr: np.ndarray, px_per_mm: float, shadow_min_width_mm: fl
         background=background,
         overlap_suspected=overlap,
         overlap_detail=overlap_detail,
+        overlap_kind=overlap_kind,
+        other_blobs_mask=other_blobs,
         border_touch_ratio=border_ratio,
         edge_band_masks=edge_band_masks,
         transition_band_masks=transition_band_masks,

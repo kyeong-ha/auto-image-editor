@@ -1815,7 +1815,7 @@ def fit_at_angle(evidence: Evidence, angle: float, px_per_mm: float) -> tuple:
     quad = corners_from_lines(lines)
     reasons = []
     outside_ratio = outside_cover_ratio(evidence, quad, chosen) if quad is not None else 0.0
-    inside_ratio = inside_cover_ratio(evidence, quad) if quad is not None else 1.0
+    inside_ratio = inside_cover_ratio(evidence, quad, chosen) if quad is not None else 1.0
     paper_visible_somewhere = any(fit.paper_visible for fit in side_fits.values() if fit.kind == "edge")
     # CASE: 지지율이 낮은 변이 있음
     if any(fit.support < CONFIDENT_SUPPORT for fit in side_fits.values()):
@@ -1870,8 +1870,12 @@ def outside_cover_ratio(evidence: Evidence, quad: np.ndarray, sides: dict) -> fl
     return float(explained.mean())
 
 
-def inside_cover_ratio(evidence: Evidence, quad: np.ndarray) -> float:
-    """사각형 안(이미지 안, 변에서 3mm 안쪽)에서 덮개 색(덮개 모형 거리 3 이하)인 픽셀 비율."""
+def inside_cover_ratio(evidence: Evidence, quad: np.ndarray, sides: dict | None = None) -> float:
+    """사각형 안(이미지 안, 변에서 3mm 안쪽)에서 덮개 색인 픽셀 비율.
+
+    덮개 색: 덮개 모형 거리 3 이하이면서, 변에서 잰 종이 색을 알면 그 종이 색보다 덮개 평균 색에 더 가까운 픽셀
+    (미농지처럼 덮개가 비쳐 덮개와 색이 가까운 종이는 거리로는 덮개 같아도 종이 색에 더 가깝다).
+    """
     shape = evidence.cover_distance.shape
     inside = np.zeros(shape, dtype=np.uint8)
     cv2.fillPoly(inside, [np.round(quad).astype(np.int32)], 255)
@@ -1880,7 +1884,14 @@ def inside_cover_ratio(evidence: Evidence, quad: np.ndarray) -> float:
     # CASE: 안쪽이 거의 없음
     if inside.sum() < OUTSIDE_RATIO_MIN_MM2 * evidence.px_per_mm ** 2:
         return 1.0
-    return float((evidence.cover_distance[inside] <= COVER_MAX_DISTANCE).mean())
+    cover = evidence.cover_distance[inside] <= COVER_MAX_DISTANCE
+    papers = [value[1].paper_lab for value in (sides or {}).values() if value[1].paper_lab is not None]
+    # CASE: 변에서 잰 종이 색이 있음 → 종이 색보다 덮개 평균 색에 더 가까운 픽셀만 덮개로 센다
+    if papers:
+        colors = evidence.lab[inside]
+        paper = np.median(np.array(papers), axis=0)
+        cover &= np.linalg.norm(colors - evidence.cover_lab, axis=1) < np.linalg.norm(colors - paper, axis=1)
+    return float(cover.mean())
 
 
 def angle_from_sides(side_fits: dict, frame_angle: float) -> float:

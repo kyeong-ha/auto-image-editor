@@ -40,7 +40,8 @@ from auto_image_editor.settings import STATUS_DONE, STATUS_REVIEW, Settings
 ANGLE_TOLERANCE_DEG = 1.0
 TIGHTNESS_TOLERANCE_MM = 1.5
 PAPER_CUT_LIMIT_MM = 3.0  # 내용이 잘리지 않는다면 종이는 이만큼까지만 잘라도 된다 (참고 지표)
-# 종이와 여백 색 차이가 이보다 작고 그림자·경계선도 없으면 사람 눈으로도 문서 외곽을 알 수 없다 (검수필요가 정답)
+# 종이와 여백 색 차이가 이보다 작고 그림자·경계선도 없으면 사람 눈으로도 문서 외곽을 알 수 없다
+# (검수필요가 정답. 완료로 냈다면 자르기·넘버링 등 모든 검사가 맞아야 정답: 2026-11-02 외곽 모형이 이런 문서도 정확히 찾는다)
 INVISIBLE_OUTLINE_DELTA_E = 2.0
 
 _reader = None
@@ -312,10 +313,11 @@ def evaluate_one(image_path: str, failure_dir: str | None, use_outline_model: bo
 
     invisible = outline_invisible(truth)
     # 결과 분류
-    # CASE: 문서 외곽을 알 수 없음 (색이 거의 같고 그림자·경계선 없음) → 검수필요가 정답
+    # CASE: 문서 외곽을 알 수 없음 (색이 거의 같고 그림자·경계선 없음) → 검수필요가 정답.
+    # 완료로 냈다면 넘버링을 정확히 읽고 아래 다른 검사(자르기 위치 등)도 모두 맞아야 정답
     if invisible:
-        record["status_ok"] = result.status == STATUS_REVIEW
-        numbering_requirement = True
+        record["status_ok"] = result.status in (STATUS_REVIEW, STATUS_DONE)
+        numbering_requirement = numbering_correct or result.status == STATUS_REVIEW
     # CASE: 넘버링이 거의 안 보임 → 검수 폴더로 가도 정답으로 본다
     elif truth["numbering"]["hard"]:
         record["status_ok"] = (result.status == STATUS_DONE and numbering_correct) or result.status == STATUS_REVIEW

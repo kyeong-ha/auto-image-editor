@@ -53,10 +53,11 @@ def summarize(records: list) -> dict:
     }
 
 
-def compare(before_path: Path, after_path: Path, name: str, totals: dict | None = None) -> int:
+def compare(before_path: Path, after_path: Path, name: str, totals: dict | None = None, show_better: bool = False) -> int:
     """두 결과표를 견주어 찍고, 나빠진 파일 수 + 완료 중 문제가 새로 생긴 파일 수를 돌려준다.
 
-    totals: 받으면 세트들의 합계를 더해 둔다 (키: 장수, 통과·완료·완료 중 문제의 기준/바꿈, 나빠짐, 좋아짐, 문제 새로 생김)
+    totals: 받으면 세트들의 합계를 더해 두고, 나빠진 파일 이름도 모아 둔다 (키 "worse_files")
+    show_better: 좋아진 파일도 하나씩 찍는다 (아니면 장수만)
     """
     before = {record["file"]: record for record in load_records(before_path)}
     after = {record["file"]: record for record in load_records(after_path)}
@@ -84,8 +85,12 @@ def compare(before_path: Path, after_path: Path, name: str, totals: dict | None 
                            ("problem_before", before_summary["done_problem"]), ("problem_after", after_summary["done_problem"]),
                            ("worse", len(worse)), ("better", len(better)), ("new_problems", len(new_problems))):
             totals[key] = totals.get(key, 0) + value
+        totals.setdefault("worse_files", []).extend(f"{name}/{file}" for file in dict.fromkeys(new_problems + worse))
     for title, items in (("완료 중 문제 새로 생김", new_problems), ("나빠짐", worse), ("좋아짐", better)):
         print(f"  {title}: {len(items)}장")
+        # CASE: 좋아진 파일은 따로 달라고 했을 때만 하나씩 찍는다
+        if items is better and not show_better:
+            continue
         for file in items:
             print(f"    {file} [{after[file].get('features', '')}]")
             print(f"      기준: {describe(before[file])}")
@@ -93,7 +98,7 @@ def compare(before_path: Path, after_path: Path, name: str, totals: dict | None 
     return len(worse) + len(new_problems)
 
 
-def compare_folder(folder: Path) -> int:
+def compare_folder(folder: Path, show_better: bool = False) -> int:
     """폴더 안(하위 폴더 포함)의 "세트_base.csv"와 "세트_outline.csv"를 세트마다 견주고 합계를 찍는다. 나빠진 수 합을 돌려준다."""
     totals = {}
     regressions = 0
@@ -103,12 +108,13 @@ def compare_folder(folder: Path) -> int:
         if not after_path.exists():
             print(f"[{before_path.stem}] 외곽 모형 결과표 없음")
             continue
-        regressions += compare(before_path, after_path, before_path.name.replace("_base.csv", ""), totals)
+        regressions += compare(before_path, after_path, before_path.name.replace("_base.csv", ""), totals, show_better)
     # CASE: 견준 세트가 있음 → 합계
     if totals:
         print(f"[합계] {totals['files']}장 | 통과 {totals['passed_before']} → {totals['passed_after']} | "
               f"완료 {totals['done_before']} → {totals['done_after']} | 완료 중 문제 {totals['problem_before']} → {totals['problem_after']} | "
               f"나빠짐 {totals['worse']} / 완료 중 문제 새로 생김 {totals['new_problems']} / 좋아짐 {totals['better']}")
+        print("[나빠진 파일 모음] " + (", ".join(totals.get("worse_files", [])) or "없음"))
     return regressions
 
 
@@ -119,13 +125,14 @@ def main() -> None:
     parser.add_argument("after", nargs="?", help="바꾼 설정의 결과표 (CSV)")
     parser.add_argument("--name", default="", help="세트 이름 (찍을 때 앞에 붙임)")
     parser.add_argument("--folder", default=None, help="세트_base.csv / 세트_outline.csv 짝이 든 폴더")
+    parser.add_argument("--show-better", action="store_true", help="좋아진 파일도 하나씩 찍는다")
     args = parser.parse_args()
     # CASE: 폴더를 받음 → 세트마다 견주고 합계
     if args.folder:
-        regressions = compare_folder(Path(args.folder))
+        regressions = compare_folder(Path(args.folder), args.show_better)
     # CASE: 결과표 두 개를 받음
     elif args.before and args.after:
-        regressions = compare(Path(args.before), Path(args.after), args.name or Path(args.after).stem)
+        regressions = compare(Path(args.before), Path(args.after), args.name or Path(args.after).stem, show_better=args.show_better)
     else:
         parser.error("결과표 두 개 또는 --folder가 필요합니다")
     sys.exit(1 if regressions else 0)
