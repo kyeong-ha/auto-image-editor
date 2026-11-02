@@ -121,6 +121,8 @@ class PaperDetection:
     shadow_anchor_note: str = ""
     # 그림·표 등이 종이 대부분을 차지해, 종이 색을 종이 끝 안쪽 띠에서 쟀는지
     paper_color_from_edge: bool = False
+    # 종이 모양·네 변을 외곽 모형(outline_model)으로 찾았는지 (확실하다고 나온 사각형을 썼음)
+    outline_fitted: bool = False
 
     def corrected_lab(self, work_bgr: np.ndarray) -> np.ndarray:
         """작업 이미지(BGR)를 Lab으로 바꾸고, 고르지 않은 조명을 문서 찾기 때와 같게 평평하게 고친다."""

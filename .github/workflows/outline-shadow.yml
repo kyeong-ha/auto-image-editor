@@ -1,0 +1,162 @@
+# 외곽 모형 2단계 그림자 평가 (2026-11-02)
+# - 지금까지 쓴 모든 합성 세트를 만들어, 같은 이미지를 지금 방식(기준)과 외곽 모형 켬(--outline-model)으로 각각 채점하고
+#   파일마다 견준다. 통과 기준: 기준에서 통과한(완료로 맞게 처리한) 파일이 하나도 나빠지지 않고, 완료 중 문제가 새로 생기지 않음.
+# - 세트마다 작업을 나눠 동시에 돌리고, 마지막 작업이 모든 결과표를 모아 합계를 찍는다.
+#   결과는 실행 기록의 로그와 결과물(보고서·CSV만)에 남긴다. 이미지는 올리지 않는다 (합성 이미지라도 저장 용량 절약).
+# - 다시 돌릴 때는 아래 RUN 번호를 바꿔 이 파일을 올린다.
+name: 외곽 모형 그림자 평가 (전체 세트)
+
+on:
+  push:
+    branches: [claude/rect-outline-model]
+    paths: [".github/workflows/outline-shadow.yml"]
+  workflow_dispatch:
+
+env:
+  RUN: "1"
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 새 시험 세트 2,000장 (2026-11-01)
+          - { name: fresh_normal_101, count: 400, seed: 101, mode: "" }
+          - { name: fresh_hard_102, count: 500, seed: 102, mode: "--hard" }
+          - { name: fresh_mino_103, count: 150, seed: 103, mode: "--mino" }
+          - { name: fresh_hard_mino_104, count: 150, seed: 104, mode: "--hard --mino" }
+          - { name: fresh_envelope_105, count: 100, seed: 105, mode: "--envelope" }
+          - { name: fresh_white_106, count: 200, seed: 106, mode: "--white-shadow" }
+          - { name: fresh_varied_107, count: 500, seed: 107, mode: "--varied" }
+          # 이전 세트 (튜닝·검증·회귀 확인에 쓴 세트)
+          - { name: hard_91, count: 400, seed: 91, mode: "--hard" }
+          - { name: normal_92, count: 200, seed: 92, mode: "" }
+          - { name: hard_mino_93, count: 200, seed: 93, mode: "--hard --mino" }
+          - { name: hard_61, count: 400, seed: 61, mode: "--hard" }
+          - { name: hard_mino_73, count: 200, seed: 73, mode: "--hard --mino" }
+          - { name: hard_71, count: 400, seed: 71, mode: "--hard" }
+          - { name: hard_mino_72, count: 200, seed: 72, mode: "--hard --mino" }
+          - { name: normal_81, count: 200, seed: 81, mode: "" }
+          - { name: normal_41, count: 200, seed: 41, mode: "" }
+          - { name: normal_37, count: 200, seed: 37, mode: "" }
+          - { name: normal_2, count: 100, seed: 2, mode: "" }
+          - { name: mino_51, count: 100, seed: 51, mode: "--mino" }
+          - { name: envelope_502, count: 60, seed: 502, mode: "--envelope" }
+          - { name: white_801, count: 140, seed: 801, mode: "--white-shadow" }
+          # 사전 테스트 89장
+          - { name: pretest, count: 0, seed: 0, mode: "pretest" }
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      # 합성 이미지 글꼴: DejaVu(영문)와 문천역 정흑체(한글·한자). 로컬 Linux 생성 환경과 같은 글꼴
+      - name: 글꼴과 라이브러리 설치
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q fonts-dejavu-core fonts-dejavu-extra fonts-wqy-zenhei
+          python -m pip install -r requirements-dev.txt
+
+      - name: 시험 이미지 만들기
+        run: |
+          if [ "${{ matrix.mode }}" = "pretest" ]; then
+            python -m tools.make_pretest_set --out data/${{ matrix.name }} > /dev/null
+          else
+            python -m tools.make_synthetic --out data/${{ matrix.name }} --count ${{ matrix.count }} --seed ${{ matrix.seed }} ${{ matrix.mode }} > /dev/null
+          fi
+          ls data/${{ matrix.name }}/*.jpg | wc -l
+
+      - name: 채점 (지금 방식)
+        run: |
+          mkdir -p report
+          python -m tools.evaluate --data data/${{ matrix.name }} --report report/${{ matrix.name }}_base.md --workers 4 > /dev/null
+          sed -n 1,25p report/${{ matrix.name }}_base.md
+
+      - name: 채점 (외곽 모형 켬)
+        run: |
+          python -m tools.evaluate --data data/${{ matrix.name }} --report report/${{ matrix.name }}_outline.md --workers 4 --outline-model > /dev/null
+          sed -n 1,25p report/${{ matrix.name }}_outline.md
+
+      - name: 파일마다 견주기
+        run: python -m tools.compare_evaluations report/${{ matrix.name }}_base.csv report/${{ matrix.name }}_outline.csv --name ${{ matrix.name }} || true
+
+      - name: 결과물 올리기 (보고서·CSV만)
+        uses: actions/upload-artifact@v4
+        with:
+          name: shadow-${{ matrix.name }}
+          path: report
+          retention-days: 7
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 300
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: 라이브러리 설치
+        run: python -m pip install -r requirements-dev.txt
+
+      # Windows 글꼴로 만든 새 시험 세트 300장 (2026-11-01, Linux 세트와 다른 시드)
+      - name: 시험 이미지 만들기 (300장)
+        run: |
+          python -m tools.make_synthetic --out data\win_varied_108 --count 150 --seed 108 --varied
+          python -m tools.make_synthetic --out data\win_hard_109 --count 100 --seed 109 --hard
+          python -m tools.make_synthetic --out data\win_mino_110 --count 50 --seed 110 --mino
+
+      - name: 채점 (지금 방식, 외곽 모형 켬)
+        run: |
+          New-Item -ItemType Directory -Force -Path report | Out-Null
+          foreach ($set in "win_varied_108", "win_hard_109", "win_mino_110") {
+            python -m tools.evaluate --data "data\$set" --report "report\${set}_base.md" --workers 2 > $null
+            python -m tools.evaluate --data "data\$set" --report "report\${set}_outline.md" --workers 2 --outline-model > $null
+            python -m tools.compare_evaluations "report\${set}_base.csv" "report\${set}_outline.csv" --name $set
+          }
+          exit 0
+
+      - name: 결과물 올리기 (보고서·CSV만)
+        uses: actions/upload-artifact@v4
+        with:
+          name: shadow-windows
+          path: report
+          retention-days: 7
+
+  summary:
+    needs: [linux, windows]
+    if: always()
+    runs-on: ubuntu-latest
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: 라이브러리 설치
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: 결과표 모으기
+        uses: actions/download-artifact@v4
+        with:
+          pattern: shadow-*
+          path: all
+
+      - name: 전체 세트 견주기 (합계)
+        run: python -m tools.compare_evaluations --folder all || true

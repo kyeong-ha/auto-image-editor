@@ -1474,7 +1474,8 @@ def finalize_fit(fit: OutlineFit, small_shape: tuple, work_bgr: np.ndarray, px_p
         quad = scale_points(fit.quad, small_shape, work_bgr.shape)
     return OutlineFit(angle_deg=angle_from_sides(sides, fit.angle_deg), quad=quad, sides=sides, confident=fit.confident,
                       reasons=fit.reasons, candidate_count=fit.candidate_count, outside_cover_ratio=fit.outside_cover_ratio,
-                      inside_cover_ratio=fit.inside_cover_ratio, side_candidates=fit.side_candidates, frame_angle_deg=fit.frame_angle_deg)
+                      inside_cover_ratio=fit.inside_cover_ratio, side_candidates=fit.side_candidates, frame_angle_deg=fit.frame_angle_deg,
+                      evidence=fit.evidence)
 
 
 def image_edge_line(valid: np.ndarray, name: str, cross: tuple, lines: dict, matrix: np.ndarray, inverse: np.ndarray,

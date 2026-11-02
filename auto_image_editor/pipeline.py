@@ -2,6 +2,7 @@
 
 0. 불러오기 (DPI 확인, 문서 찾기용 축소 이미지 만들기)
 1~3. 문서 찾기: 여백 색 → 문서 영역 → 네 변과 경계선(그림자)
+   (설정 use_outline_model: 외곽 모형으로도 찾아 확실하면 그 외곽·기울기를 쓴다)
 4. 기울기 기준 정하기: 경계선 → 평행한 두 변 → 수직인 두 변 → 넘버링 → 가장 긴 변
 5. 넘버링 찾고 읽기
 6. 글자 영역 찾기
@@ -28,6 +29,8 @@ from .crop_planner import CropPlan, RotatedFrame, make_rotated_frame, plan_crop
 from .geometry import compose_affine, invert_affine, rotation_about, transform_points, translation
 from .image_io import LoadedImage, read_image
 from .numbering_reader import NumberingReader, NumberingResult, bottom_right_area, find_numbering
+from .outline_detection import detection_from_outline
+from .outline_model import fit_outline
 from .paper_detector import PaperDetection, detect_paper
 from .settings import STATUS_DONE, STATUS_ERROR, STATUS_REVIEW, Settings
 
@@ -421,8 +424,9 @@ def decide_status(
     if deviating and not detection.overlap_suspected:
         reasons.append(f"문서 변 각도가 서로 크게 다름 ({', '.join(deviating)} 변) - 겹친 문서 또는 심한 사다리꼴 의심")
     # CASE: 종이와 여백 색이 거의 같음 (미농지 등) → 문서 외곽을 믿기 어려움
-    # (그림자 경계선을 기준으로 네 변을 확실히 찾았으면 외곽을 믿을 수 있어 사유로 보지 않는다)
-    if detection.background.low_contrast and detection.background.paper_score < settings.low_contrast_review_score and not detection.shadow_anchored:
+    # (그림자 경계선을 기준으로, 또는 외곽 모형으로 네 변을 확실히 찾았으면 외곽을 믿을 수 있어 사유로 보지 않는다)
+    if (detection.background.low_contrast and detection.background.paper_score < settings.low_contrast_review_score
+            and not detection.shadow_anchored and not detection.outline_fitted):
         reasons.append(f"종이와 여백 색이 거의 같아 문서 외곽이 불확실함 (색 차이 점수 {detection.background.paper_score:.1f})")
     # CASE: 네 변으로 만든 문서 모양이 비정상
     if not detection.shape_reliable:
@@ -462,9 +466,23 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     # 1~3. 문서 찾기
     # 종이·여백 색 차이가 검수 기준보다 작으면(흰 덮개 위 흰 종이 등) 한 변 그림자(경계선)를 기준으로도 찾아 본다
     detection = detect_paper(work_bgr, work_px_per_mm, settings.shadow_min_width_mm, settings.low_contrast_review_score)
+    outline_decision = None
+    # CASE: 외곽 모형도 쓰도록 설정함 → 확실한 사각형이 나오면 그 외곽(종이 모양·네 변)과 기울기를 쓴다
+    if settings.use_outline_model:
+        outline = fit_outline(work_bgr, work_px_per_mm)
+        outline_detection = detection_from_outline(outline, detection, work_bgr, work_px_per_mm) if outline.confident else None
+        # CASE: 확실한 사각형으로 문서 찾기 결과를 만들었음
+        if outline_detection is not None:
+            detection = outline_detection
+            weakest = min(side.support for side in outline.sides.values())
+            outline_decision = AngleDecision(outline.angle_deg, angle_selector.BASIS_OUTLINE, f"네 변 지지율 최소 {weakest:.2f}", True)
 
     # 4. 기울기 기준 정하기
-    decision = angle_selector.choose_angle_from_sides(detection.sides, settings)
+    # CASE: 외곽 모형으로 외곽을 찾음 → 그 기울기 (더 나란한 두 변의 평균)
+    if outline_decision is not None:
+        decision = outline_decision
+    else:
+        decision = angle_selector.choose_angle_from_sides(detection.sides, settings)
     numbering = None
     # CASE: 변으로 기울기를 정할 수 없음
     if decision is None:
@@ -491,7 +509,7 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     # 7. 자를 영역
     # 문서 변(그림자·평행한 두 변·수직인 두 변)으로 기울기를 정했을 때만 찾은 외곽을 믿고, 문서 모양 때문에 남는 여백을 따로 다룬다
     outline_trusted = detection.shape_reliable and decision.basis in (
-        angle_selector.BASIS_SHADOW, angle_selector.BASIS_PARALLEL, angle_selector.BASIS_ADJACENT
+        angle_selector.BASIS_SHADOW, angle_selector.BASIS_PARALLEL, angle_selector.BASIS_ADJACENT, angle_selector.BASIS_OUTLINE
     )
     crop_paper_mask = detection.paper_mask
     # CASE: 외곽을 믿을 수 있음 → 접히거나 찢어져 없어진 모서리는 종이로 채워 계산한다 (빈 종이를 잘라 내지 않도록)
@@ -602,6 +620,9 @@ def add_notes(result: ProcessResult, detection: PaperDetection, plan: CropPlan) 
     # CASE: 그림자를 찾은 경우
     if shadow_sides:
         result.notes.append(f"경계선(그림자) 발견: {', '.join(shadow_sides)} 변")
+    # CASE: 외곽 모형으로 문서 외곽을 찾은 경우
+    if detection.outline_fitted:
+        result.notes.append("외곽 모형(곧은 변 네 개로 둘러싸인 사각형)으로 문서 외곽을 찾음")
     # CASE: 종이·여백 색이 거의 같아 그림자 경계선을 기준으로 네 변을 찾은 경우
     if detection.shadow_anchored:
         result.notes.append("종이와 여백 색이 거의 같아 그림자(경계선)를 기준으로 문서 외곽을 찾음")

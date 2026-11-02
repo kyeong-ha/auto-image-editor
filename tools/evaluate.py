@@ -228,9 +228,10 @@ def truth_path_for(image_path: Path) -> Path:
     return image_path.parent / "truth_json" / f"{image_path.stem}.json"
 
 
-def evaluate_one(image_path: str, failure_dir: str | None) -> dict:
-    """합성 이미지 1장을 처리하고 정답과 비교한다."""
+def evaluate_one(image_path: str, failure_dir: str | None, use_outline_model: bool = False) -> dict:
+    """합성 이미지 1장을 처리하고 정답과 비교한다. use_outline_model: 외곽 모형도 써서 처리한다 (설정 use_outline_model)."""
     settings = Settings()
+    settings.use_outline_model = use_outline_model
     path = Path(image_path)
     truth = json.loads(truth_path_for(path).read_text(encoding="utf-8"))
     loaded = read_image(path, settings.default_dpi)
@@ -553,6 +554,7 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     parser.add_argument("--only", nargs="*", default=None, help="특정 파일만 (예: sample_003.jpg)")
     parser.add_argument("--from-csv", default=None, help="이미 측정한 결과(CSV)로 보고서만 다시 쓴다")
+    parser.add_argument("--outline-model", action="store_true", help="외곽 모형도 써서 처리한다 (설정 use_outline_model 켜기)")
     args = parser.parse_args()
 
     # CASE: 측정은 다시 하지 않고 기존 결과표로 보고서만 다시 쓴다
@@ -570,7 +572,8 @@ def main() -> None:
         Path(args.failures).mkdir(parents=True, exist_ok=True)
 
     with ProcessPoolExecutor(max_workers=args.workers) as executor:
-        records = list(executor.map(evaluate_one, [str(path) for path in images], [args.failures] * len(images)))
+        records = list(executor.map(evaluate_one, [str(path) for path in images], [args.failures] * len(images),
+                                    [args.outline_model] * len(images)))
 
     write_report(records, Path(args.report))
     csv_path = Path(args.report).with_suffix(".csv")
