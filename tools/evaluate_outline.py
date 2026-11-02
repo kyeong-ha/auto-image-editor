@@ -18,6 +18,7 @@ import csv
 import json
 import time
 from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 from pathlib import Path
 
 import cv2
@@ -86,8 +87,11 @@ def truth_outline(truth: dict, mapping: ScaleMapping, work_shape: tuple) -> tupl
     return paper, polygon_work
 
 
-def evaluate_one(image_path: str) -> dict:
-    """이미지 1장에서 두 방법의 외곽을 찾아 정답과 비교한다."""
+def evaluate_one(image_path: str, use_hint: bool = False) -> dict:
+    """이미지 1장에서 두 방법의 외곽을 찾아 정답과 비교한다.
+
+    use_hint: 지금 방식이 찾은 기울기를 새 모형의 기울기 후보로 준다 (두 방법을 늘 함께 돌릴 때).
+    """
     path = Path(image_path)
     truth = json.loads(truth_path_for(path).read_text(encoding="utf-8"))
     record = {"set": path.parent.name, "file": path.name, "features": feature_names(truth["options"], truth)}
@@ -125,8 +129,7 @@ def evaluate_one(image_path: str) -> dict:
 
     # 새 외곽 모형 맞추기
     started = time.perf_counter()
-    # 처리 흐름에 넣을 때처럼, 지금 방식이 찾은 기울기도 후보로 준다
-    fit = fit_outline(work_bgr, px_per_mm, hint_angles=(old_angle,))
+    fit = fit_outline(work_bgr, px_per_mm, hint_angles=(old_angle,) if use_hint else ())
     record["new_seconds"] = round(time.perf_counter() - started, 2)
     new_found = None
     # CASE: 사각형을 찾음 → 이미지 안쪽만 남겨 잰다 (정답도 이미지 안에 보이는 종이 기준)
@@ -157,7 +160,7 @@ def angle_difference(found: float, truth: float) -> float:
 def write_report(records: list, report_path: Path) -> None:
     """요약 보고서(마크다운)를 쓴다."""
     scored = [record for record in records if "skipped" not in record]
-    lines = ["# 외곽 찾기 비교 (지금 방식 old / 새 모형 new)", "", "새 모형에는 지금 방식이 찾은 기울기도 후보로 준다 (처리 흐름에 넣을 때와 같게).", "", f"채점한 이미지: {len(scored)}장 (겹친 문서 {len(records) - len(scored)}장 제외)", ""]
+    lines = ["# 외곽 찾기 비교 (지금 방식 old / 새 모형 new)", "", f"채점한 이미지: {len(scored)}장 (겹친 문서 {len(records) - len(scored)}장 제외)", ""]
     lines += ["| 기준 | old | new |", "|---|---|---|"]
     for limit in (GOOD_ERROR_MM, 2.0, 5.0):
         counts = []
@@ -187,6 +190,7 @@ def main() -> None:
     parser.add_argument("--csv", help="결과 표 (csv)")
     parser.add_argument("--report", help="요약 보고서 (md)")
     parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--hint", action="store_true", help="지금 방식이 찾은 기울기를 새 모형의 기울기 후보로 준다")
     arguments = parser.parse_args()
     paths = [str(Path(item)) for item in arguments.images]
     for folder in arguments.data:
@@ -195,12 +199,12 @@ def main() -> None:
     # CASE: 여러 작업자로 나눠 돌림 → 끝나는 대로 한 줄씩 찍는다 (작업자마다 OpenCV 스레드는 하나만 써서 CPU를 겹쳐 쓰지 않게)
     if arguments.workers > 1:
         with ProcessPoolExecutor(arguments.workers, initializer=cv2.setNumThreads, initargs=(1,)) as pool:
-            for record in pool.map(evaluate_one, paths):
+            for record in pool.map(partial(evaluate_one, use_hint=arguments.hint), paths):
                 records.append(record)
                 print_record(record)
     else:
         for path in paths:
-            records.append(evaluate_one(path))
+            records.append(evaluate_one(path, use_hint=arguments.hint))
             print_record(records[-1])
     # CASE: 표 파일을 달라고 함
     if arguments.csv:

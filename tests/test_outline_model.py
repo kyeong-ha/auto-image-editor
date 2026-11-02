@@ -1,4 +1,4 @@
-"""문서 외곽 모형 맞추기(outline_model) 검사 (2026-11-01 1단계). 아직 처리 흐름에는 쓰지 않으므로 이 모듈만 따로 본다.
+"""문서 외곽 모형 맞추기(outline_model) 검사 (2026-11-01 1단계, 11-02 빠른 판). 아직 처리 흐름에는 쓰지 않으므로 이 모듈만 따로 본다.
 
 지금 방식(paper_detector)이 외곽을 잘못 찾던 경우를 새 모형이 찾는지, 평범한 문서도 그대로 맞히는지 본다.
 이미지는 실행할 때 만들고 저장소에 올리지 않는다.
@@ -45,9 +45,12 @@ def outline_errors(options: SampleOptions, seed: int, tmp_path) -> tuple:
     (SampleOptions(angle_deg=1.0, shape="trapezoid_lr", paper_color_name="beige", background_color_name="dark_gray"), 3003),
     (SampleOptions(angle_deg=0.8, content_style="scenery", cut_sides=["bottom"], paper_color_name="gray",
                    background_color_name="light_gray", low_contrast=True, cover_gradient=1.0), 3004),
-], ids=["보통", "흰종이_흰덮개_그림자", "사다리꼴", "그림_이미지끝_비슷한색"])
+    (SampleOptions(angle_deg=-2.2, paper_color_name="mino", background_color_name="mino_similar", postit=True,
+                   low_contrast=True, fibers=True, cover_gradient=1.0), 3008),
+], ids=["보통", "흰종이_흰덮개_그림자", "사다리꼴", "그림_이미지끝_비슷한색", "미농지_포스트잇"])
 def test_outline_is_found_within_one_millimeter(options, seed, tmp_path):
-    """평범한 문서, 흰 덮개 위 흰 종이(한 변 그림자), 사다리꼴, 그림이 크고 종이가 이미지 끝에 걸린 비슷한 색 문서:
+    """평범한 문서, 흰 덮개 위 흰 종이(한 변 그림자), 사다리꼴, 그림이 크고 종이가 이미지 끝에 걸린 비슷한 색 문서,
+    덮개와 색이 비슷한 미농지에 다른 각도의 포스트잇(기울기를 포스트잇에 빼앗기지 않아야 함):
     네 변 모두 정답과 1mm 안이고 '확실'로 낸다."""
     errors, fit = outline_errors(options, seed, tmp_path)
     assert errors is not None, fit.reasons
