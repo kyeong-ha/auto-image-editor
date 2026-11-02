@@ -21,13 +21,16 @@ import numpy as np
 from .geometry import side_angle_deg
 from .outline_model import OUTSIDE_COVER_START_MM, OutlineFit
 from .paper_detector import (
+    PAPER_EDGE_BAND_FAR_MM,
+    PAPER_EDGE_BAND_NEAR_MM,
+    PAPER_EDGE_SIDE_MIN_PIXELS,
     PaperDetection,
     SideLine,
     build_quad,
     detect_outside_text,
     detect_overlap,
     detect_separate_paper,
-    estimate_paper_lab,
+    paper_lab_from_bands,
     polygon_to_mask,
 )
 
@@ -39,12 +42,23 @@ INNER_SHADOW_MIN_MM = 0.5
 SHADOW_BAND_EXTRA_MM = 0.5
 # 꼭짓점 순서(위왼쪽, 위오른쪽, 아래오른쪽, 아래왼쪽)에서 변마다 양 끝 꼭짓점 번호
 CORNERS_OF_SIDE = {"top": (0, 1), "right": (1, 2), "bottom": (2, 3), "left": (3, 0)}
-# 지금 방식의 외곽이 새 외곽과 이만큼(겹친 넓이 / 합친 넓이) 같으면 지금 방식의 겹친 문서 판정을 그대로 쓴다
-SAME_OUTLINE_IOU = 0.9
 # 지금 방식의 외곽과 상관없이 그대로 쓰는 겹친 문서 판정 (다른 종이의 모양을 직접 본 것)
 SHAPE_OVERLAP_KINDS = ("protrusion", "foreign_edge")
+# 지금 방식의 덮개 색이 외곽 모형의 덮개 색과 이 ΔE 안이면 지금 방식이 가려낸 '여백과 다른 색 덩어리'를 믿는다
+SAME_COVER_DELTA_E = 6.0
+# 두 외곽이 이만큼(겹친 넓이 / 합친 넓이) 같으면 같은 외곽으로 본다
+SAME_OUTLINE_IOU = 0.9
 # 떨어진 종이 조각: 새 외곽 바깥에 이 비율 넘게 있는 덩어리만 본다 (새 외곽 안의 덩어리는 같은 종이의 일부)
 SEPARATE_OUTSIDE_RATIO = 0.5
+
+
+def outlines_agree(first: PaperDetection, second: PaperDetection) -> bool:
+    """두 문서 찾기 결과의 종이 모양(네 변으로 만든 사각형)이 거의 같은지 (겹친 넓이 / 합친 넓이 0.9 이상)."""
+    shape = first.paper_mask.shape[:2]
+    first_mask = polygon_to_mask(np.asarray(first.quad, dtype=np.float64), shape) > 0
+    second_mask = polygon_to_mask(np.asarray(second.quad, dtype=np.float64), shape) > 0
+    union = float((first_mask | second_mask).sum())
+    return union > 0 and float((first_mask & second_mask).sum()) / union >= SAME_OUTLINE_IOU
 
 
 def shadow_widths_mm(side_fit) -> tuple:
@@ -55,6 +69,49 @@ def shadow_widths_mm(side_fit) -> tuple:
         outer = float(side_fit.outside_gap_mm)
     inner = float(side_fit.inner_shadow_mm) if side_fit.inner_shadow_mm >= INNER_SHADOW_MIN_MM else 0.0
     return outer, inner
+
+
+def inset_quad(lines: dict, center: np.ndarray, distance_px: float) -> np.ndarray | None:
+    """네 변을 모두 안쪽으로 distance_px만큼 옮긴 사각형 꼭짓점. 만들 수 없으면 None."""
+    return build_quad({name: line.offset(distance_px, toward=center) for name, line in lines.items()})
+
+
+def paper_lab_in_quad(lab: np.ndarray, quad: np.ndarray, lines: dict, px_per_mm: float) -> tuple:
+    """사각형 종이의 색을 지금 방식(estimate_paper_lab)과 같은 규칙으로 잰다. 돌려주는 값: (종이 색 Lab, 종이 끝 안쪽 띠 색을 썼는지)
+
+    종이 모양이 사각형이므로 안쪽(5mm 안)과 종이 끝 안쪽 띠(2~12mm)를 큰 침식 연산 대신 안으로 줄인 사각형으로 바로 만든다.
+    띠 픽셀은 가장 가까운 변으로 나눈다.
+    """
+    shape = lab.shape[:2]
+    center = quad.mean(axis=0)
+    paper_mask = polygon_to_mask(quad, shape)
+    inner_quad = inset_quad(lines, center, 5.0 * px_per_mm)
+    inner = polygon_to_mask(inner_quad, shape) if inner_quad is not None else paper_mask
+    # CASE: 안쪽이 남지 않음 (작은 문서) → 종이 전체
+    if not inner.any():
+        inner = paper_mask
+    interior_lab = np.median(lab[inner > 0], axis=0)
+    near_quad = inset_quad(lines, center, PAPER_EDGE_BAND_NEAR_MM * px_per_mm)
+    far_quad = inset_quad(lines, center, PAPER_EDGE_BAND_FAR_MM * px_per_mm)
+    # CASE: 띠를 만들 수 없음 (작은 문서) → 안쪽 중앙값
+    if near_quad is None:
+        return interior_lab, False
+    band = polygon_to_mask(near_quad, shape) > 0
+    # CASE: 띠 안쪽 끝 사각형을 만들 수 있음 → 그 안은 띠에서 뺀다
+    if far_quad is not None:
+        band &= polygon_to_mask(far_quad, shape) == 0
+    rows, columns = np.nonzero(band)
+    points = np.stack([columns, rows], axis=1).astype(np.float64)
+    names = list(lines)
+    distances = np.stack([np.abs(lines[name].signed_distance(points)) for name in names], axis=1)
+    nearest = np.argmin(distances, axis=1)
+    sides = {}
+    for index, name in enumerate(names):
+        chosen = nearest == index
+        # CASE: 이 변의 띠 픽셀이 충분함
+        if chosen.sum() >= PAPER_EDGE_SIDE_MIN_PIXELS:
+            sides[name] = (rows[chosen], columns[chosen])
+    return paper_lab_from_bands(lab, interior_lab, sides)
 
 
 def detection_from_outline(fit: OutlineFit, base: PaperDetection, work_bgr: np.ndarray, px_per_mm: float) -> PaperDetection | None:
@@ -69,11 +126,9 @@ def detection_from_outline(fit: OutlineFit, base: PaperDetection, work_bgr: np.n
         return None
     shape = work_bgr.shape[:2]
     paper_mask = polygon_to_mask(quad, shape)
-    # 종이 색: 지금 방식과 같게 살짝 흐린 이미지를 조명 보정해 종이 안쪽(5mm 줄인 곳)에서 잰다
+    # 종이 색: 지금 방식과 같게 살짝 흐린 이미지를 조명 보정해 잰다
     lab = base.corrected_lab(cv2.GaussianBlur(work_bgr, (0, 0), 1.0))
-    erode_size = max(3, int(round(5 * px_per_mm)) | 1)
-    inner = cv2.erode(paper_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_size, erode_size)))
-    paper_lab, paper_color_from_edge = estimate_paper_lab(lab, inner if inner.any() else paper_mask, paper_mask, px_per_mm)
+    paper_lab, paper_color_from_edge = paper_lab_in_quad(lab, quad, lines, px_per_mm)
 
     center = quad.mean(axis=0)
     perimeter = 0.0
@@ -145,42 +200,50 @@ def outline_overlap(fit: OutlineFit, base: PaperDetection, quad: np.ndarray, sid
                     paper_lab: np.ndarray, px_per_mm: float) -> tuple:
     """새 외곽으로 겹친 문서를 판정한다. 돌려주는 값: (겹친 문서 의심, 설명)
 
-    1. 지금 방식이 다른 종이의 모양을 직접 봤거나(튀어나온 영역, 다른 직선 테두리) 지금 방식의 외곽이 새 외곽과 거의 같으면
-       지금 방식의 판정
-    2. 지금 방식이 찾은 '여백과 다른 색 덩어리'(조명 보정 포함)가 새 외곽 바깥으로 크게 튀어나왔는지 (포스트잇 같은 부착물은 뺀다)
-    3. 지금 방식이 찾은 떨어진 덩어리 중 새 외곽 바깥에 있는 큰 종이 조각
-    4. 새 외곽 바깥의 글자 (여백과 색이 비슷한 다른 종이)
+    1. 지금 방식이 다른 종이의 모양을 직접 본 판정 (튀어나온 영역, 네 변과 다른 직선 테두리), 또는 지금 방식의 외곽이
+       새 외곽과 거의 같을 때의 판정 (같은 외곽으로 한 판정이므로)
+    2. 지금 방식이 가려낸 '여백과 다른 색 덩어리'(조명 보정 포함)를 믿을 수 있으면 (지금 방식의 덮개 색이 외곽 모형의 덮개 색과
+       같음), 그 덩어리로 새 외곽에 대해 다시 본다: 새 외곽 바깥으로 크게 튀어나왔는지(포스트잇 같은 부착물은 뺀다),
+       새 외곽 바깥의 떨어진 큰 종이 조각(외곽 모형의 덮개 색에 더 가까운 덩어리는 뺀다).
+       지금 방식이 종이 색을 덮개 색으로 잘못 골랐으면 그 덩어리는 진짜 덮개라 쓰지 않는다.
+       (변이 끝난 뒤에도 이어지는지는 덩어리 윤곽이 변과 맞아야 하는 검사라, 그림자를 뺀 새 외곽의 변으로는 다시 보지 않는다)
+    3. 새 외곽 바깥의 글자 (여백과 색이 비슷한 다른 종이)
     """
-    shape = work_bgr.shape[:2]
-    new_mask = polygon_to_mask(quad, shape) > 0
-    old_mask = polygon_to_mask(np.asarray(base.quad, dtype=np.float64), shape) > 0
-    union = float((new_mask | old_mask).sum())
-    same_outline = union > 0 and float((new_mask & old_mask).sum()) / union >= SAME_OUTLINE_IOU
     # CASE: 지금 방식이 겹친 문서로 판정했고, 다른 종이의 모양을 직접 봤거나 지금 방식의 외곽이 새 외곽과 거의 같음 → 그 판정을 쓴다
-    if base.overlap_suspected and (base.overlap_kind in SHAPE_OVERLAP_KINDS or same_outline):
+    if base.overlap_suspected and (base.overlap_kind in SHAPE_OVERLAP_KINDS or outlines_agree(base, replace(base, quad=quad))):
         return True, base.overlap_detail
-    lines = {name: side_line.line for name, side_line in sides.items()}
     lab = base.corrected_lab(cv2.GaussianBlur(work_bgr, (0, 0), 1.0))
-    found, detail = detect_overlap(base.component_mask, sides, lines, lab, base.background, paper_lab, px_per_mm)
-    # CASE: 여백과 다른 색 덩어리가 새 외곽 바깥으로 크게 튀어나옴
-    if found:
-        return True, detail
-    # CASE: 지금 방식이 떨어진 덩어리를 남겼음 → 새 외곽 바깥에 있는 것만 떨어진 종이 조각으로 본다
-    if base.other_blobs_mask is not None and base.other_blobs_mask.any():
-        found, detail = detect_separate_paper(blobs_outside(base.other_blobs_mask, new_mask), px_per_mm)
-        # CASE: 새 외곽 바깥에 큰 종이 조각이 있음
+    cover_lab = fit.evidence.cover_lab if fit.evidence is not None else None
+    # CASE: 지금 방식의 덮개 색이 외곽 모형의 덮개 색과 같음 → 지금 방식이 가려낸 덩어리로 새 외곽에 대해 다시 본다
+    if cover_lab is None or np.linalg.norm(np.asarray(base.background.mean_lab) - cover_lab) <= SAME_COVER_DELTA_E:
+        lines = {name: side_line.line for name, side_line in sides.items()}
+        found, detail = detect_overlap(base.component_mask, sides, lines, lab, base.background, paper_lab, px_per_mm)
+        # CASE: 여백과 다른 색 덩어리가 새 외곽 바깥으로 크게 튀어나옴
         if found:
             return True, detail
+        # CASE: 지금 방식이 떨어진 덩어리를 남겼음 → 새 외곽 바깥의 종이 같은 것만 떨어진 종이 조각으로 본다
+        if base.other_blobs_mask is not None and base.other_blobs_mask.any():
+            new_mask = polygon_to_mask(quad, work_bgr.shape[:2]) > 0
+            found, detail = detect_separate_paper(paper_blobs_outside(base.other_blobs_mask, new_mask, lab, paper_lab, cover_lab), px_per_mm)
+            # CASE: 새 외곽 바깥에 큰 종이 조각이 있음
+            if found:
+                return True, detail
     return detect_outside_text(work_bgr, quad, sides, px_per_mm)
 
 
-def blobs_outside(blobs: np.ndarray, paper: np.ndarray) -> np.ndarray:
-    """덩어리들 중 종이(paper) 바깥에 절반 넘게 있는 것만 남긴다."""
+def paper_blobs_outside(blobs: np.ndarray, paper: np.ndarray, lab: np.ndarray, paper_lab: np.ndarray,
+                        cover_lab: np.ndarray | None) -> np.ndarray:
+    """덩어리들 중 종이(paper) 바깥에 절반 넘게 있고, 덮개 색(cover_lab)보다 종이 색에 더 가까운 것만 남긴다."""
     count, labels = cv2.connectedComponents((blobs > 0).astype(np.uint8), connectivity=8)
     kept = np.zeros(blobs.shape, dtype=np.uint8)
     for label in range(1, count):
         blob = labels == label
-        # CASE: 덩어리가 절반 넘게 종이 바깥 → 남긴다 (종이 안의 덩어리는 같은 종이의 일부)
-        if float((blob & ~paper).sum()) > SEPARATE_OUTSIDE_RATIO * float(blob.sum()):
-            kept[blob] = 255
+        # CASE: 덩어리가 절반 넘게 종이 안 → 같은 종이의 일부
+        if float((blob & ~paper).sum()) <= SEPARATE_OUTSIDE_RATIO * float(blob.sum()):
+            continue
+        color = np.median(lab[blob], axis=0)
+        # CASE: 외곽 모형의 덮개 색에 더 가까움 → 덮개 (조명·얼룩으로 조금 다르게 보이는 곳)
+        if cover_lab is not None and np.linalg.norm(color - cover_lab) < np.linalg.norm(color - paper_lab):
+            continue
+        kept[blob] = 255
     return kept

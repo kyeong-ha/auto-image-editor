@@ -104,13 +104,13 @@ def white_on_white_sample(shadow_side: str | None, seed: int) -> tuple:
 
 
 def test_white_paper_on_white_cover_found_by_one_side_shadow(tmp_path, reader):
-    """흰 덮개 위 흰 종이(그림자 없는 세 변은 눈으로 안 보임)도 한 변 그림자(경계선)를 기준으로 찾아 완료로 처리한다."""
+    """흰 덮개 위 흰 종이(그림자 없는 세 변은 눈으로 안 보임)도 외곽 모형 또는 한 변 그림자(경계선)를 기준으로 찾아 완료로 처리한다."""
     image, truth, seed = white_on_white_sample("left", 4100)
     path = tmp_path / "흰종이_흰덮개.jpg"
     save_sample(image, truth, path, 92)
     result = process_loaded(read_image(path, 300), Settings(), reader, path)
     assert result.status == STATUS_DONE, (seed, result.reasons, result.notes)
-    assert any("그림자(경계선)를 기준으로" in note for note in result.notes), result.notes
+    assert any("그림자(경계선)를 기준으로" in note or "외곽 모형" in note for note in result.notes), result.notes
     assert abs(result.paper_angle_deg - truth["paper_angle_deg"]) <= 1.0
     assert result.numbering == truth["numbering"]["text"]
     width, height = result.geometry["output_size"]
@@ -124,13 +124,21 @@ def test_white_paper_on_white_cover_found_by_one_side_shadow(tmp_path, reader):
     assert abs(width / px_per_mm - 210) <= 1.5 and abs(height / px_per_mm - 297) <= 1.5, (width / px_per_mm, height / px_per_mm)
 
 
-def test_white_paper_on_white_cover_without_shadow_goes_to_review(tmp_path, reader):
-    """그림자도 없고 색도 거의 같으면 문서 외곽을 알 수 없어 검수 대상이다."""
+def test_white_paper_on_white_cover_without_shadow_never_done_wrong(tmp_path, reader):
+    """그림자도 없고 색도 거의 같으면 사람 눈으로는 문서 외곽을 알 수 없다: 검수 대상이거나,
+    외곽 모형이 외곽을 찾아 완료로 냈다면 결과가 실제 종이 크기와 1.5mm 안으로 같고 넘버링이 맞아야 한다."""
     image, truth, seed = white_on_white_sample(None, 4200)
     path = tmp_path / "흰종이_흰덮개_그림자없음.jpg"
     save_sample(image, truth, path, 92)
     result = process_loaded(read_image(path, 300), Settings(), reader, path)
-    assert result.status == STATUS_REVIEW, (seed, result.reasons)
+    # CASE: 검수 대상으로 보냄 → 정답
+    if result.status == STATUS_REVIEW:
+        return
+    assert result.status == STATUS_DONE, (seed, result.reasons)
+    assert result.numbering == truth["numbering"]["text"]
+    width, height = result.geometry["output_size"]
+    px_per_mm = 300 / 25.4
+    assert abs(width / px_per_mm - 210) <= 1.5 and abs(height / px_per_mm - 297) <= 1.5, (width / px_per_mm, height / px_per_mm)
 
 
 def test_numbering_outside_bottom_right_is_not_found(tmp_path, reader):

@@ -1339,7 +1339,14 @@ def estimate_paper_lab(work_lab: np.ndarray, inner: np.ndarray, region: np.ndarr
     돌려주는 값: (종이 색 Lab, 띠 색을 썼는지)
     """
     interior_lab = np.median(work_lab[inner > 0], axis=0)
-    sides = edge_band_sides(region, px_per_mm)
+    return paper_lab_from_bands(work_lab, interior_lab, edge_band_sides(region, px_per_mm))
+
+
+def paper_lab_from_bands(work_lab: np.ndarray, interior_lab: np.ndarray, sides: dict) -> tuple:
+    """종이 안쪽 중앙값(interior_lab)과 종이 끝 안쪽 띠(변 이름 → (행 번호, 열 번호))로 종이 색을 고른다 (estimate_paper_lab 참고).
+
+    돌려주는 값: (종이 색 Lab, 띠 색을 썼는지)
+    """
     # CASE: 띠를 잴 수 있는 변이 없음 (작은 문서) → 안쪽 중앙값
     if not sides:
         return interior_lab, False

@@ -83,7 +83,7 @@ class Settings:
 
     # 문서 외곽을 외곽 모형(곧은 변 네 개로 둘러싸인 사각형을 직접 맞춤)으로도 찾아, 확실하다고 나오면 그 외곽을 쓴다
     # (확실하지 않으면 지금 방식으로 찾은 외곽을 쓴다)
-    use_outline_model: bool = False
+    use_outline_model: bool = True
 
     # 확인용 이미지의 긴 변 크기 (픽셀)
     review_image_size: int = 1600

@@ -29,7 +29,7 @@ from .crop_planner import CropPlan, RotatedFrame, make_rotated_frame, plan_crop
 from .geometry import compose_affine, invert_affine, rotation_about, transform_points, translation
 from .image_io import LoadedImage, read_image
 from .numbering_reader import NumberingReader, NumberingResult, bottom_right_area, find_numbering
-from .outline_detection import detection_from_outline
+from .outline_detection import detection_from_outline, outlines_agree
 from .outline_model import fit_outline
 from .paper_detector import PaperDetection, detect_paper
 from .settings import STATUS_DONE, STATUS_ERROR, STATUS_REVIEW, Settings
@@ -467,6 +467,7 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     # 종이·여백 색 차이가 검수 기준보다 작으면(흰 덮개 위 흰 종이 등) 한 변 그림자(경계선)를 기준으로도 찾아 본다
     detection = detect_paper(work_bgr, work_px_per_mm, settings.shadow_min_width_mm, settings.low_contrast_review_score)
     outline_decision = None
+    previous_detection = detection  # 지금 방식으로 찾은 결과 (외곽 모형 결과로 바꿔도 접히거나 찢어진 모서리 수를 알리는 데 쓴다)
     # CASE: 외곽 모형도 쓰도록 설정함 → 확실한 사각형이 나오면 그 외곽(종이 모양·네 변)과 기울기를 쓴다
     if settings.use_outline_model:
         outline = fit_outline(work_bgr, work_px_per_mm)
@@ -515,6 +516,10 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     # CASE: 외곽을 믿을 수 있음 → 접히거나 찢어져 없어진 모서리는 종이로 채워 계산한다 (빈 종이를 잘라 내지 않도록)
     if outline_trusted:
         crop_paper_mask, filled_corners = fill_missing_corners(detection, decision.angle_deg, work_px_per_mm)
+        # CASE: 외곽 모형으로 찾았고 지금 방식도 같은 외곽을 찾음 → 외곽 모형의 종이 모양은 이미 사각형 전체라 채울 곳이 없으므로,
+        # 지금 방식이 찾은 빈 모서리 수로 알린다 (자르기에는 외곽 모형의 사각형을 쓴다)
+        if detection.outline_fitted and outlines_agree(previous_detection, detection):
+            _, filled_corners = fill_missing_corners(previous_detection, decision.angle_deg, work_px_per_mm)
         # CASE: 채운 모서리가 있음 → 결과 '참고'에 남긴다
         if filled_corners:
             result.notes.append(f"접히거나 찢어진 모서리 {filled_corners}곳: 종이 전체를 남기고 그 자리 여백은 그대로 둠")
