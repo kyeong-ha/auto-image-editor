@@ -29,7 +29,9 @@ from .crop_planner import CropPlan, RotatedFrame, make_rotated_frame, plan_crop
 from .geometry import compose_affine, invert_affine, rotation_about, transform_points, translation
 from .image_io import LoadedImage, read_image
 from .numbering_reader import NumberingReader, NumberingResult, bottom_right_area, find_numbering
-from .outline_detection import base_outline_sure, compare_with_base, detection_from_outline, outlines_agree
+from .outline_detection import (
+    base_outline_sure, compare_with_base, detection_from_outline, invisible_sides_with_text_beyond, outlines_agree,
+)
 from .outline_model import fit_outline
 from .paper_detector import PaperDetection, detect_paper
 from .settings import STATUS_DONE, STATUS_ERROR, STATUS_REVIEW, Settings
@@ -453,6 +455,45 @@ def decide_status(
     result.status = STATUS_REVIEW if reasons else STATUS_DONE
 
 
+def choose_outline_detection(detection: PaperDetection, work_bgr: np.ndarray, work_px_per_mm: float, settings: Settings) -> tuple:
+    """외곽 모형으로 외곽을 맞추고, 지금 방식 결과(detection) 대신 쓸지 정한다. 돌려주는 값: (외곽 모형 결과, 쓸 문서 찾기 결과 또는 None, 참고 문구)
+
+    쓰지 않는 경우 (None):
+    - 외곽 모형이 확실하지 않음
+    - 종이가 덮개와 구별되지 않는 외곽 모형 변 너머에 글자가 있음 (같은 종이가 이어짐)
+    - 종이·여백 색 차이는 충분한데 지금 방식이 확실하지 않고 외곽 모형에 이미지 끝 변이 있음 (덮개로 확인하지 못한 변)
+    - 지금 방식도 확실하고, 두 외곽이 같거나 외곽 모형이 틀린 변이 있음 (compare_with_base)
+    참고 문구는 외곽이 달라서 지금 방식을 썼을 때만 붙는다.
+    """
+    outline = fit_outline(work_bgr, work_px_per_mm)
+    outline_detection = detection_from_outline(outline, detection, work_bgr, work_px_per_mm) if outline.confident else None
+    # CASE: 확실한 사각형이 없음
+    if outline_detection is None:
+        return outline, None, ""
+    base_decision = angle_selector.choose_angle_from_sides(detection.sides, settings)
+    base_angle_reliable = base_decision is not None and base_decision.reliable and base_decision.basis in (
+        angle_selector.BASIS_SHADOW, angle_selector.BASIS_PARALLEL, angle_selector.BASIS_ADJACENT)
+    base_sure = base_outline_sure(detection, base_angle_reliable, settings.low_contrast_review_score)
+    # CASE: 종이가 덮개와 구별되지 않는 외곽 모형 변 너머에 글자가 있음 → 같은 종이가 이어지는 것이라 지금 방식을 쓴다
+    if invisible_sides_with_text_beyond(outline, work_bgr, work_px_per_mm):
+        return outline, None, ""
+    # CASE: 종이·여백 색 차이는 충분한데 지금 방식이 확실하지 않고(이미지 끝에 많이 닿음, 곧은 변으로 기울기를 못 정함 등)
+    # 외곽 모형에 이미지 끝 변이 있음 → 덮개로 확인하지 못한 변이 있어 지금 방식을 쓴다
+    # (이미지 끝에 걸린 같은 색의 다른 종이까지 한 사각형으로 보는 겹친 문서. 지금 방식은 이런 문서를 검수 대상으로 보낸다)
+    if (not base_sure and detection.background.paper_score >= settings.low_contrast_review_score
+            and any(side.kind == "image_edge" for side in outline.sides.values())):
+        return outline, None, ""
+    # CASE: 지금 방식의 외곽도 그 자체로 확실함 → 두 외곽을 변마다 견주어, 같거나 외곽 모형이 틀린 변이 있으면 지금 방식을 쓴다
+    # (외곽 모형은 지금 방식이 확실하지 않을 때와, 지금 방식이 그림자·덮개를 품거나 종이를 잘라 냈거나 종이 안의 그림을 문서로 찾은
+    #  것이 확인될 때만 쓴다)
+    if base_sure:
+        use_outline, comparison_note = compare_with_base(outline_detection, detection, work_bgr, work_px_per_mm)
+        # CASE: 지금 방식 결과를 씀
+        if not use_outline:
+            return outline, None, comparison_note
+    return outline, outline_detection, ""
+
+
 def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingReader, source_path: Path) -> ProcessResult:
     """불러온 이미지 1장을 처리한다."""
     started = time.perf_counter()
@@ -468,31 +509,13 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     detection = detect_paper(work_bgr, work_px_per_mm, settings.shadow_min_width_mm, settings.low_contrast_review_score)
     outline_decision = None
     previous_detection = detection  # 지금 방식으로 찾은 결과 (외곽 모형 결과로 바꿔도 접히거나 찢어진 모서리 수를 알리는 데 쓴다)
-    # CASE: 외곽 모형도 쓰도록 설정함 → 확실한 사각형이 나오면 그 외곽(종이 모양·네 변)과 기울기를 쓴다
+    # CASE: 외곽 모형도 쓰도록 설정함 → 쓸 수 있는 확실한 사각형이 나오면 그 외곽(종이 모양·네 변)과 기울기를 쓴다
     if settings.use_outline_model:
-        outline = fit_outline(work_bgr, work_px_per_mm)
-        outline_detection = detection_from_outline(outline, detection, work_bgr, work_px_per_mm) if outline.confident else None
-        base_decision = angle_selector.choose_angle_from_sides(detection.sides, settings)
-        base_angle_reliable = base_decision is not None and base_decision.reliable and base_decision.basis in (
-            angle_selector.BASIS_SHADOW, angle_selector.BASIS_PARALLEL, angle_selector.BASIS_ADJACENT)
-        base_sure = base_outline_sure(detection, base_angle_reliable, settings.low_contrast_review_score)
-        # CASE: 종이·여백 색 차이는 충분한데 지금 방식이 확실하지 않고(이미지 끝에 많이 닿음, 곧은 변으로 기울기를 못 정함 등)
-        # 외곽 모형에 이미지 끝 변이 있음 → 덮개로 확인하지 못한 변이 있어 지금 방식을 쓴다
-        # (이미지 끝에 걸린 같은 색의 다른 종이까지 한 사각형으로 보는 겹친 문서. 지금 방식은 이런 문서를 검수 대상으로 보낸다)
-        if (outline_detection is not None and not base_sure and detection.background.paper_score >= settings.low_contrast_review_score
-                and any(side.kind == "image_edge" for side in outline.sides.values())):
-            outline_detection = None
-        # CASE: 지금 방식의 외곽도 그 자체로 확실함 → 두 외곽을 변마다 견주어, 같거나 외곽 모형이 틀린 변이 있으면 지금 방식을 쓴다
-        # (외곽 모형은 지금 방식이 확실하지 않을 때와, 지금 방식이 그림자·덮개를 품거나 종이를 잘라 낸 것이 확인될 때만 쓴다)
-        if outline_detection is not None and base_sure:
-            use_outline, comparison_note = compare_with_base(outline_detection, detection, work_bgr, work_px_per_mm)
-            # CASE: 지금 방식 결과를 씀
-            if not use_outline:
-                outline_detection = None
-                # CASE: 외곽이 달라서 지금 방식을 씀 → 결과 '참고'에 남긴다
-                if comparison_note:
-                    result.notes.append(comparison_note)
-        # CASE: 확실한 사각형으로 문서 찾기 결과를 만들었음
+        outline, outline_detection, comparison_note = choose_outline_detection(detection, work_bgr, work_px_per_mm, settings)
+        # CASE: 외곽이 달라서 지금 방식을 씀 → 결과 '참고'에 남긴다
+        if comparison_note:
+            result.notes.append(comparison_note)
+        # CASE: 외곽 모형으로 문서 찾기 결과를 만들었음
         if outline_detection is not None:
             detection = outline_detection
             weakest = min(side.support for side in outline.sides.values())

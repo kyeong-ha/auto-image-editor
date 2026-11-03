@@ -9,7 +9,7 @@ from auto_image_editor.image_io import read_image
 from auto_image_editor.numbering_reader import NumberingReader
 from auto_image_editor.pipeline import process_loaded
 from auto_image_editor.settings import STATUS_DONE, STATUS_REVIEW, Settings
-from tools.make_synthetic import SampleOptions, generate_sample, random_hard_options, save_sample
+from tools.make_synthetic import SampleOptions, generate_sample, make_mino, random_hard_options, random_varied_options, save_sample
 
 CASES = {
     "기본": SampleOptions(angle_deg=3.0, paper_color_name="white", background_color_name="mid_gray", edge_text=True),
@@ -103,6 +103,48 @@ def test_overlap_reaching_image_edge_goes_to_review(tmp_path, reader):
     save_sample(image, truth, path, options.jpeg_quality)
     result = process_loaded(read_image(path, 300), Settings(), reader, path)
     assert result.status == STATUS_REVIEW, (result.reasons, result.notes)
+
+
+def words_inside_output(result, truth) -> bool:
+    """정답 글자 상자가 모두 결과 이미지 안에 있는지 (1픽셀 여유)."""
+    width, height = result.geometry["output_size"]
+    matrix = result.geometry["output_matrix"]
+    for box in truth["words"]:
+        corners = transform_points(matrix, box)
+        # CASE: 글자 상자가 결과 밖으로 나감
+        if corners[:, 0].min() < -1 or corners[:, 1].min() < -1 or corners[:, 0].max() > width + 1 or corners[:, 1].max() > height + 1:
+            return False
+    return True
+
+
+def test_large_picture_document_is_cropped_to_paper(tmp_path, reader):
+    """그림이 종이 대부분을 차지하고 위·왼쪽이 이미지 끝에 걸린 문서(새 세트 varied 107번 세트 274번): 지금 방식은 그림 테두리를
+    문서로 찾지만, 외곽 모형이 종이 외곽을 찾고 '지금 방식 변 너머로 같은 종이가 이어짐'을 확인해 종이 전체로 자른다 (2026-11-02)."""
+    seed = 107 * 100000 + 274
+    options = random_varied_options(274, random.Random(seed))
+    image, truth = generate_sample(options, seed=seed)
+    path = tmp_path / "큰그림.jpg"
+    save_sample(image, truth, path, options.jpeg_quality)
+    result = process_loaded(read_image(path, 300), Settings(), reader, path)
+    assert result.status == STATUS_DONE, (result.reasons, result.notes)
+    assert result.numbering == truth["numbering"]["text"]
+    assert words_inside_output(result, truth)
+
+
+def test_similar_mino_with_text_beyond_side_is_not_cut(tmp_path, reader):
+    """덮개와 색이 거의 같은 미농지가 위·왼쪽 이미지 끝에 걸리고 맨 위 글자 줄 아래가 비어 있는 문서(hard_mino 72번 세트 144번):
+    완료로 낸다면 글자가 잘리지 않아야 한다 (덮개와 구별되지 않는 변 너머에 글자가 있으면 외곽 모형을 쓰지 않는다)."""
+    seed = 72 * 100000 + 144
+    rng = random.Random(seed)
+    options = make_mino(random_hard_options(144, rng), rng)
+    image, truth = generate_sample(options, seed=seed)
+    path = tmp_path / "미농지_빈곳.jpg"
+    save_sample(image, truth, path, options.jpeg_quality)
+    result = process_loaded(read_image(path, 300), Settings(), reader, path)
+    # CASE: 검수 대상 → 정답
+    if result.status == STATUS_REVIEW:
+        return
+    assert words_inside_output(result, truth), result.notes
 
 
 def white_on_white_sample(shadow_side: str | None, seed: int) -> tuple:

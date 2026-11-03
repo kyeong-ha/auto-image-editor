@@ -20,7 +20,7 @@ import numpy as np
 
 from .angle_selector import SIDE_NAMES_KO
 from .geometry import Line, side_angle_deg
-from .outline_model import OUTSIDE_COVER_START_MM, OutlineFit, shadow_of
+from .outline_model import OUTSIDE_COVER_START_MM, OutlineFit, find_ink, shadow_of
 from .paper_detector import (
     PAPER_EDGE_BAND_FAR_MM,
     PAPER_EDGE_BAND_NEAR_MM,
@@ -65,6 +65,22 @@ BAND_PAPER_RANGE_MM = (3.0, 10.0)
 BAND_COVER_RANGE_MM = (2.0, 6.0)
 # 색을 재는 영역의 최소 픽셀 수
 BAND_MIN_PIXELS = 30
+# 안쪽 사각형 판정 (지금 방식이 종이 안의 큰 그림·표를 문서로 찾음): 외곽 모형이 세 변 이상에서 지금 방식보다 1mm 넘게 바깥이고
+# (나머지 변은 1mm 안으로 같음. 그림이 그 변의 종이 끝까지 닿은 경우), 다른 변마다 지금 방식 변 바로 바깥 띠(0.5~3mm)의 픽셀 중
+# 이 비율 넘게 '외곽 모형 변 바로 안쪽(1~4mm)의 종이 색'이고 덮개 색인 픽셀은 이 비율 이하면, 지금 방식 변 너머로 같은 종이가
+# 이어지는 것이라 외곽 모형을 쓴다. 겹친 다른 종이는 보통 한두 변 쪽으로만 튀어나와 해당하지 않는다
+INNER_RECT_MIN_SIDES = 3
+INNER_RECT_OUTSIDE_MM = (0.5, 3.0)
+INNER_RECT_PAPER_MM = (1.0, 4.0)
+INNER_RECT_MIN_PAPER_SHARE = 0.8
+INNER_RECT_MAX_COVER_SHARE = 0.05
+# 픽셀을 종이 색으로 보는 기준: 종이 색과 이 ΔE 안이고 덮개 색까지 거리의 BAND_MATCH_RATIO 이하
+INNER_RECT_PAPER_DELTA_E = 6.0
+# 종이가 덮개와 구별되지 않는 변(미농지·흰 종이)은 변 너머(2mm 바깥부터, 사각형 밖) 잉크(글자)가 이 넓이(mm²)를 넘으면 믿지 않는다.
+# 그런 변은 경계선 하나가 유일한 증거라, 너머에 글자가 있으면 같은 종이가 이어지는 것이다 (미농지에서 글자 없는 빈 곳의 경계를
+# 위 변으로 잡아 맨 위 글자 줄을 잘랐다). 흰 덮개 위 흰 종이는 변 너머가 덮개라 글자가 없다
+INVISIBLE_SIDE_TEXT_BEYOND_MM = 2.0
+INVISIBLE_SIDE_MAX_TEXT_MM2 = 30.0
 
 
 def outlines_agree(first: PaperDetection, second: PaperDetection) -> bool:
@@ -307,6 +323,78 @@ def band_verdict(band: np.ndarray, paper: np.ndarray, cover: np.ndarray | None) 
     return "unknown"
 
 
+def invisible_sides_with_text_beyond(fit: OutlineFit, work_bgr: np.ndarray, px_per_mm: float) -> list:
+    """종이가 덮개와 구별되지 않는 경계 변 중, 변 너머(2mm 바깥부터, 사각형 밖)에 잉크(글자)가 30mm² 넘게 있는 변 이름들."""
+    invisible = {name: side for name, side in fit.sides.items() if side.kind == "edge" and not side.paper_visible and side.line is not None}
+    # CASE: 그런 변이 없음
+    if not invisible or fit.quad is None:
+        return []
+    shape = work_bgr.shape[:2]
+    ink = find_ink(work_bgr, px_per_mm) > 0
+    outside_quad = polygon_to_mask(np.asarray(fit.quad, dtype=np.float64), shape) == 0
+    rows, columns = np.nonzero(ink & outside_quad)
+    points = np.stack([columns, rows], axis=1).astype(np.float64)
+    center = np.asarray(fit.quad, dtype=np.float64).mean(axis=0)
+    names = []
+    for name, side in invisible.items():
+        normal = side.line.normal()
+        normal = normal if normal @ (side.line.point - center) > 0 else -normal
+        beyond = (points - side.line.point) @ normal > INVISIBLE_SIDE_TEXT_BEYOND_MM * px_per_mm
+        # CASE: 변 너머에 글자가 많음 → 같은 종이가 이어진다
+        if beyond.sum() > INVISIBLE_SIDE_MAX_TEXT_MM2 * px_per_mm * px_per_mm:
+            names.append(name)
+    return names
+
+
+def base_inside_same_paper(outline_quad: np.ndarray, base_quad: np.ndarray, lab: np.ndarray, px_per_mm: float) -> bool:
+    """지금 방식의 사각형이 외곽 모형 사각형 안에 있고(세 변 이상이 1mm 넘게 안쪽, 나머지는 같음), 그 변들 바로 바깥이 같은 종이인지.
+
+    변마다 '같은 종이'는 지금 방식 변 바로 바깥 띠(0.5~3mm) 픽셀의 80% 넘게가 외곽 모형 변 바로 안쪽(1~4mm)의 종이 색이고
+    덮개 색(외곽 모형 변 바깥 2~6mm, 이미지 끝 변은 다른 변들의 덮개 색)인 픽셀이 5% 이하일 때다.
+    진짜 종이 끝이면 바로 바깥은 덮개나 그림자다. 그림이 큰 문서에서 지금 방식이 그림 테두리를 변으로 잡으면 바로 바깥은 종이 여백이다.
+    """
+    shape = lab.shape[:2]
+    center = outline_quad.mean(axis=0)
+    sides = []
+    for name in CORNERS_OF_SIDE:
+        first, second = CORNERS_OF_SIDE[name]
+        direction = base_quad[second] - base_quad[first]
+        base_line = Line(base_quad[first], direction / max(np.linalg.norm(direction), 1e-9))
+        outline_points = side_samples(outline_quad, name)
+        normal = base_line.normal()
+        normal = normal if normal @ (outline_points.mean(axis=0) - center) > 0 else -normal
+        offset = float(np.median((outline_points - base_line.point) @ normal)) / px_per_mm
+        # CASE: 두 변이 같음 → 이 변은 보지 않는다
+        if abs(offset) <= SIDE_AGREE_MM:
+            continue
+        # CASE: 외곽 모형 변이 지금 방식보다 안쪽 → 안쪽 사각형이 아니다
+        if offset < 0:
+            return False
+        base_points = side_samples(base_quad, name)
+        outside = strip_between(base_points, normal, INNER_RECT_OUTSIDE_MM[0] * px_per_mm, INNER_RECT_OUTSIDE_MM[1] * px_per_mm, shape)
+        paper = strip_between(outline_points, normal, -INNER_RECT_PAPER_MM[1] * px_per_mm, -INNER_RECT_PAPER_MM[0] * px_per_mm, shape)
+        cover = strip_between(outline_points, normal, BAND_COVER_RANGE_MM[0] * px_per_mm, BAND_COVER_RANGE_MM[1] * px_per_mm, shape)
+        # CASE: 띠를 잴 수 없음
+        if outside.sum() < BAND_MIN_PIXELS or paper.sum() < BAND_MIN_PIXELS:
+            return False
+        cover_color = np.median(lab[cover], axis=0) if cover.sum() >= BAND_MIN_PIXELS else None
+        sides.append((lab[outside], np.median(lab[paper], axis=0), cover_color))
+    covers = [cover for _, _, cover in sides if cover is not None]
+    # CASE: 지금 방식보다 바깥인 변이 적음(겹친 다른 종이일 수 있음) 또는 덮개 색을 잰 변이 없음
+    if len(sides) < INNER_RECT_MIN_SIDES or not covers:
+        return False
+    for colors, paper_color, cover_color in sides:
+        cover_color = cover_color if cover_color is not None else np.median(np.array(covers), axis=0)
+        to_paper = np.linalg.norm(colors - paper_color, axis=1)
+        to_cover = np.linalg.norm(colors - cover_color, axis=1)
+        paper_share = float(((to_paper <= INNER_RECT_PAPER_DELTA_E) & (to_paper <= BAND_MATCH_RATIO * to_cover)).mean())
+        cover_share = float(((to_cover <= INNER_RECT_PAPER_DELTA_E) & (to_cover <= BAND_MATCH_RATIO * to_paper)).mean())
+        # CASE: 이 변 바로 바깥이 같은 종이가 아님 (덮개·그림자·다른 색)
+        if paper_share <= INNER_RECT_MIN_PAPER_SHARE or cover_share > INNER_RECT_MAX_COVER_SHARE:
+            return False
+    return True
+
+
 def compare_with_base(outline: PaperDetection, base: PaperDetection, work_bgr: np.ndarray, px_per_mm: float) -> tuple:
     """외곽 모형의 외곽을 지금 방식의 외곽(그 자체로 믿을 수 있을 때)과 변마다 견준다. 돌려주는 값: (외곽 모형을 쓸지, 설명)
 
@@ -326,6 +414,10 @@ def compare_with_base(outline: PaperDetection, base: PaperDetection, work_bgr: n
     outline_quad = np.asarray(outline.quad, dtype=np.float64)
     base_quad = np.asarray(base.quad, dtype=np.float64)
     center = outline_quad.mean(axis=0)
+    # CASE: 지금 방식이 종이 안의 큰 그림·표를 문서로 찾음 (네 변 너머로 같은 종이가 이어짐) → 외곽 모형
+    # (외곽 모형을 처음 만든 이유인 '그림이 큰 문서'. 다른 종이의 모양을 직접 본 겹친 문서 판정이 있으면 하지 않는다)
+    if base.overlap_kind not in SHAPE_OVERLAP_KINDS and base_inside_same_paper(outline_quad, base_quad, lab, px_per_mm):
+        return True, ""
     wrong_sides = []
     different = 0
     for name in CORNERS_OF_SIDE:
