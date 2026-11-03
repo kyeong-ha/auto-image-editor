@@ -8,7 +8,7 @@ name: 외곽 모형 그림자 평가 (전체 세트)
 
 on:
   push:
-    branches: [claude/rect-outline-model]
+    branches: [wip/model-v2]
     paths: [".github/workflows/outline-shadow.yml"]
   workflow_dispatch:
 

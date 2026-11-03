@@ -5,7 +5,7 @@ name: 새 시험 세트 채점 (Linux 2,000장)
 
 on:
   push:
-    branches: [claude/fresh-test-set-2000]
+    branches: [test-set-2000]
     paths: [".github/workflows/fresh-test-linux.yml", "tools/make_synthetic.py"]
   workflow_dispatch:
 
