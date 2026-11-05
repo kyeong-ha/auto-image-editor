@@ -51,6 +51,12 @@ OPTION_CASES = {
     "흰 테두리 어두운 사진 + 라벨": dict(content_style="photo", photo_tone="dark", photo_border_mm=5.0, stamp_label=True),
     "인쇄된 테두리 선": dict(printed_frame=True),
     "머리글 띠": dict(header_bar=True),
+    # 넓은 세트 (2026-11-05)
+    "옅은 색 종이": dict(paper_color_name="pale_blue"),
+    "복사본 어두운 띠": dict(copy_edges=("top", "left")),
+    "좁은 여백": dict(tight_margins=True),
+    "두 단 본문": dict(content_style="columns"),
+    "덮개를 연 스캔": dict(lid_open=True),
 }
 
 
@@ -252,3 +258,49 @@ def test_hidden_side_is_recorded_when_picture_matches_cover():
     assert hidden_paper_sides(scan, corners) == ["top"]
     scan[85:100, 100:300] = 60  # 위 변 바깥 그림자 → 보인다
     assert hidden_paper_sides(scan, corners) == []
+
+
+def test_partial_content_at_image_edge_is_recorded():
+    """이미지 끝에 걸려 일부만 보이는 글자는 보이는 부분만 words_partial에 남고, 모두 이미지 안에 있다.
+
+    잘린 깊이(0~8mm)는 무작위라 시드 몇 개를 본다 (글꼴에 따라 난수 흐름이 달라져 운영체제마다 이미지가 다르다).
+    """
+    found = 0
+    for seed in range(5, 11):
+        options = SampleOptions(paper_size_mm=(120.0, 170.0), cut_sides=["left", "top"], content_bleed=True, angle_deg=4.0)
+        image, truth = generate_sample(options, seed=seed)
+        height, width = image.shape[:2]
+        found += len(truth["words_partial"])
+        for box in truth["words_partial"]:
+            points = np.asarray(box)
+            assert points.min() >= -0.5 and points[:, 0].max() <= width - 0.5 and points[:, 1].max() <= height - 0.5
+    assert found > 0
+
+
+def test_broad_options_cover_new_situations_reproducibly():
+    """--broad 세트: 같은 시드면 같은 설정이고, 12장마다 새 상황이 돌아가며 들어간다."""
+    from tools.make_synthetic import random_broad_options
+
+    def options_for(index: int):
+        """번호에 맞는 시드로 --broad 설정을 만든다 (make_synthetic main과 같은 방식)."""
+        return random_broad_options(index, random.Random(901 * 100000 + index))
+
+    assert options_for(5).__dict__ == options_for(5).__dict__
+    found = set()
+    for index in range(96):
+        options = options_for(index)
+        found.add(options.content_style)
+        found.update(name for name in ("tight_margins", "lid_open", "printed_frame", "header_bar") if getattr(options, name))
+        found.add("copy_edges" if options.copy_edges else "")
+        found.add("pale" if options.paper_color_name.startswith("pale_") else "")
+        found.add("dpi150" if options.scan_dpi == 150 else "")
+    assert {"columns", "photo", "scenery", "tight_margins", "lid_open", "printed_frame", "header_bar", "copy_edges", "pale", "dpi150"} <= found
+
+
+def test_grader_content_includes_partial_boxes():
+    """채점기 정답 내용: 이미지 안에 다 있는 상자 + 이미지 끝에 걸린 내용의 보이는 부분 (예전 정답은 앞의 것만)."""
+    from tools.evaluate import truth_content_boxes
+
+    whole, partial = [[0, 0], [1, 0], [1, 1], [0, 1]], [[5, 5], [6, 5], [6, 6]]
+    assert truth_content_boxes({"words": [whole], "words_partial": [partial]}) == [whole, partial]
+    assert truth_content_boxes({"words": [whole]}) == [whole]

@@ -60,6 +60,15 @@ def get_reader() -> NumberingReader:
     return _reader
 
 
+def truth_content_boxes(truth: dict) -> list:
+    """정답 내용 상자 목록: 이미지 안에 다 있는 글자·그림 상자와, 이미지 끝에 걸려 일부만 보이는 내용의 보이는 부분(2026-11-05부터).
+
+    이미지 끝까지 보이는 내용은 지키고 원본 밖은 채운 쐐기 여백으로 남기는 것이 정답이라, 정답 자르기와 글자 잘림 검사에 함께 쓴다.
+    예전 정답(words_partial 없음)은 이미지 안에 다 있는 상자만 쓴다.
+    """
+    return list(truth["words"]) + list(truth.get("words_partial", []))
+
+
 def truth_numbering_points(truth: dict) -> list:
     """정답 넘버링 잉크를 감싸는 점들: 잉크 볼록 껍질이 있으면 그것, 없으면(예전 정답) 잉크 영역 네 꼭짓점.
 
@@ -144,7 +153,8 @@ def oracle_sides(truth: dict, loaded, settings: Settings) -> tuple:
     for polygon in truth_shadow_polygons(truth):
         shadow = polygon_to_mask(transform_points(to_work, polygon), work_bgr.shape[:2])
         paper = cv2.bitwise_and(paper, cv2.bitwise_not(shadow))
-    words = np.array(truth["words"], dtype=np.float64).reshape(-1, 2) if truth["words"] else np.zeros((0, 2))
+    content_boxes = truth_content_boxes(truth)
+    words = np.concatenate([np.asarray(box, dtype=np.float64).reshape(-1, 2) for box in content_boxes]) if content_boxes else np.zeros((0, 2))
     content = transform_points(to_work, words) if len(words) else None
     numbering = transform_points(to_work, truth_numbering_points(truth))
     plan = plan_crop_at_angle(paper, content, numbering, truth["paper_angle_deg"], work_px_per_mm, settings.numbering_margin_mm)
@@ -288,7 +298,7 @@ def evaluate_one(image_path: str, failure_dir: str | None, use_outline_model: bo
     edge_cut_mm = 0.0
     full_px_per_mm = loaded.dpi / 25.4
     paper_outline = np.asarray(truth["paper_polygon"], dtype=np.float32)
-    for box in truth["words"]:
+    for box in truth_content_boxes(truth):
         corners = transform_points(matrix, box)
         # CASE: 글자 상자가 결과 이미지 밖으로 나감 = 잘림
         if corners[:, 0].min() < -1 or corners[:, 1].min() < -1 or corners[:, 0].max() > output_w + 1 or corners[:, 1].max() > output_h + 1:
