@@ -91,6 +91,7 @@ python -m tools.make_synthetic --out 흰종이폴더 --count 140 --seed 801 --wh
 python -m tools.make_synthetic --out 새상황폴더 --count 500 --seed 107 --varied       # 한글·표·그림·그래프·서식·접히거나 찢어진 모서리 섞음
 python -m tools.evaluate --data 합성폴더 --report 보고서.md --failures 실패폴더
 python -m tools.make_pretest_set --out 사전테스트                           # 상황별 89장 + 정답표
+python -m tools.make_picture_set --out 그림진단                           # 그림·사진 문서 진단 세트 262장 (묶음 폴더별로 채점)
 
 pyinstaller ScanCropper.spec --noconfirm   # exe 빌드 (Windows에서 실행해야 Windows용이 나옴)
 ```

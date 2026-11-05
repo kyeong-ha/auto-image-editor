@@ -73,6 +73,7 @@
 | `settings.txt` | | 사용자가 기준값을 바꾸는 파일 (exe 옆에 둠) |
 | `tools/make_synthetic.py` | 1270 | 합성(가짜) 스캔 이미지 + 정답 만들기 |
 | `tools/make_pretest_set.py` | 530 | 사전 테스트용 상황별 89장 + 정답표 |
+| `tools/make_picture_set.py` | 330 | 그림·사진 문서 진단 세트 262장 (묶음 폴더별) |
 | `tools/evaluate.py` | 360 | 합성 이미지로 정확도 자동 측정 |
 | `tests/` | | 자동 테스트 (`python -m pytest -q tests`) |
 | `ScanCropper.spec` | | exe 만들기 설정 (PyInstaller) |

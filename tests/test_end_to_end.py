@@ -131,6 +131,35 @@ def test_large_picture_document_is_cropped_to_paper(tmp_path, reader):
     assert words_inside_output(result, truth)
 
 
+def test_picture_with_sky_like_cover_is_cropped_to_paper(tmp_path, reader):
+    """그림 위쪽 하늘이 덮개와 같은 회색인 그림 문서(varied 107번 세트 114번, 2026-11-03 진단 세트 A): 지금 방식은 하늘 아래 산 부분만
+    문서로 찾지만, 하늘이 종이 여백에 둘러싸여 덮개일 수 없음을 확인해 외곽 모형의 종이 전체로 자른다."""
+    seed = 107 * 100000 + 114
+    options = random_varied_options(114, random.Random(seed))
+    image, truth = generate_sample(options, seed=seed)
+    path = tmp_path / "하늘그림.jpg"
+    save_sample(image, truth, path, options.jpeg_quality)
+    result = process_loaded(read_image(path, 300), Settings(), reader, path)
+    assert result.status == STATUS_DONE, (result.reasons, result.notes)
+    assert result.numbering == truth["numbering"]["text"]
+    assert words_inside_output(result, truth)
+
+
+def test_printed_frame_on_white_cover_goes_to_review(tmp_path, reader):
+    """흰 덮개 위 흰 종이 + 종이 끝 안쪽의 인쇄된 테두리 선(진단 세트 F 28번): 테두리 선을 종이 끝으로 잡아 종이를 잘라 낸 채
+    완료로 내지 않고, 인쇄된 선일 수 있다는 사유로 검수 대상으로 보낸다."""
+    from tools.make_picture_set import diverse_options
+
+    seed = 305 * 100000 + 28
+    options = diverse_options(28, random.Random(seed))
+    image, truth = generate_sample(options, seed=seed)
+    path = tmp_path / "테두리.jpg"
+    save_sample(image, truth, path, options.jpeg_quality)
+    result = process_loaded(read_image(path, 300), Settings(), reader, path)
+    assert result.status == STATUS_REVIEW
+    assert any("인쇄된 테두리 선" in reason for reason in result.reasons), result.reasons
+
+
 def test_similar_mino_with_text_beyond_side_is_not_cut(tmp_path, reader):
     """덮개와 색이 거의 같은 미농지가 위·왼쪽 이미지 끝에 걸리고 맨 위 글자 줄 아래가 비어 있는 문서(hard_mino 72번 세트 144번):
     완료로 낸다면 글자가 잘리지 않아야 한다 (덮개와 구별되지 않는 변 너머에 글자가 있으면 외곽 모형을 쓰지 않는다)."""

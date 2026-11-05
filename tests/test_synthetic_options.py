@@ -46,6 +46,11 @@ OPTION_CASES = {
     "한글 표": dict(language="korean", content_style="table"),
     "한글 서식": dict(language="korean", content_style="form"),
     "한글 막대그래프": dict(language="korean", content_style="chart"),
+    # 그림·사진 진단 세트 (2026-11-03)
+    "종이 전체 사진": dict(content_style="photo"),
+    "흰 테두리 어두운 사진 + 라벨": dict(content_style="photo", photo_tone="dark", photo_border_mm=5.0, stamp_label=True),
+    "인쇄된 테두리 선": dict(printed_frame=True),
+    "머리글 띠": dict(header_bar=True),
 }
 
 
@@ -213,3 +218,37 @@ def test_varied_options_cover_new_situations_reproducibly():
             assert options.shape == "rect" and not options.dog_ear and not options.wavy_edges
     assert {"korean", "table", "scenery", "chart", "sparse", "form", "dog_ear"} <= found
     assert found & {"torn", "torn_small"}
+
+
+def test_full_page_photo_covers_paper_to_edges():
+    """종이 전체가 사진: 정답 내용 상자 하나가 종이 전체를 덮고, 종이 끝 안쪽까지 사진(회색조, 흰 종이보다 어두움)이다."""
+    image, truth = generate_sample(SampleOptions(paper_size_mm=(120.0, 170.0), content_style="photo"), seed=5)
+    paper = np.asarray(truth["paper_polygon"])
+    box = max((np.asarray(box) for box in truth["words"]), key=lambda points: np.ptp(points[:, 0]) * np.ptp(points[:, 1]))
+    assert np.ptp(box[:, 0]) > np.ptp(paper[:, 0]) - 3 and np.ptp(box[:, 1]) > np.ptp(paper[:, 1]) - 3
+    # 종이 위쪽 끝 2mm 안쪽 띠(하늘)는 흰 종이(244)보다 어둡다
+    x0, y0 = paper.min(axis=0).astype(int)
+    x1 = int(paper[:, 0].max())
+    assert image[y0 + 10:y0 + 24, x0 + 40:x1 - 40].mean() < 230
+    assert "edge_hidden_sides" in truth
+
+
+def test_photo_stamp_on_dark_picture_is_marked_hard():
+    """사진 위에 바로 찍은 넘버링: 어두운 사진이면 넘버링이 거의 안 보이는 것으로(hard) 기록되고, 흰 라벨 위에 찍으면 그렇지 않다."""
+    _, dark = generate_sample(SampleOptions(paper_size_mm=(120.0, 170.0), content_style="photo", photo_tone="dark"), seed=5)
+    _, label = generate_sample(SampleOptions(paper_size_mm=(120.0, 170.0), content_style="photo", photo_tone="dark", stamp_label=True), seed=5)
+    assert dark["numbering"]["hard"]
+    assert not label["numbering"]["hard"]
+
+
+def test_hidden_side_is_recorded_when_picture_matches_cover():
+    """종이 끝 안쪽 사진 색과 덮개 색이 같은 변은 '안 보이는 변'으로 기록된다 (그림자가 있는 변은 보인다)."""
+    from tools.make_synthetic import hidden_paper_sides
+
+    scan = np.full((400, 400, 3), 120, dtype=np.uint8)
+    scan[100:300, 100:300] = 200
+    scan[100:200, 100:300] = 120  # 위쪽 절반이 덮개와 같은 색 → 위 변은 안 보이고, 왼쪽·오른쪽 변은 아래 절반만 보인다
+    corners = np.array([[100.0, 100.0], [300.0, 100.0], [300.0, 300.0], [100.0, 300.0]])
+    assert hidden_paper_sides(scan, corners) == ["top"]
+    scan[85:100, 100:300] = 60  # 위 변 바깥 그림자 → 보인다
+    assert hidden_paper_sides(scan, corners) == []

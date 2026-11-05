@@ -163,3 +163,20 @@ def test_band_between_two_outlines():
     gray_paper = np.array([77.8, -1.2, 2.4])
     white_cover = np.array([97.4, -2.2, 3.0])
     assert band_verdict(np.array([77.7, -1.6, 2.3]), gray_paper, white_cover) == "unknown"
+
+
+def test_enclosed_by_paper_rule():
+    """종이 여백에 둘러싸인 '종이 색이 아닌 영역'(그림)은 둘러싸였다고 보고, 외곽 끝까지 이어진 영역(덮개·틈)은 아니라고 본다."""
+    from auto_image_editor.outline_detection import enclosed_by_paper
+
+    px_per_mm = 6.0
+    lab = np.zeros((300, 300, 3), dtype=np.float32)
+    lab[..., 0] = 90.0  # 종이
+    lab[100:200, 100:200, 0] = 60.0  # 종이 안의 그림 (덮개와 같은 밝기)
+    outline_quad = np.array([[20.0, 20.0], [280.0, 20.0], [280.0, 280.0], [20.0, 280.0]])
+    paper_color = np.array([90.0, 0.0, 0.0])
+    seed = np.zeros((300, 300), dtype=bool)
+    seed[100:110, 120:180] = True
+    assert enclosed_by_paper(seed, outline_quad, lab, paper_color, px_per_mm)
+    lab[100:110, 20:100, 0] = 60.0  # 그림이 왼쪽 외곽 끝까지 이어짐 (덮개와 이어진 틈)
+    assert not enclosed_by_paper(seed, outline_quad, lab, paper_color, px_per_mm)

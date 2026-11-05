@@ -30,7 +30,8 @@ from .geometry import compose_affine, invert_affine, rotation_about, transform_p
 from .image_io import LoadedImage, read_image
 from .numbering_reader import NumberingReader, NumberingResult, bottom_right_area, find_numbering
 from .outline_detection import (
-    base_outline_sure, compare_with_base, detection_from_outline, invisible_sides_with_text_beyond, outlines_agree,
+    PRINTED_LINE_MIN_SIDES, base_outline_sure, compare_with_base, detection_from_outline, invisible_sides_with_text_beyond,
+    outlines_agree, printed_line_boundary_sides, sides_with_paper_beyond_corner,
 )
 from .outline_model import fit_outline
 from .paper_detector import PaperDetection, detect_paper
@@ -388,11 +389,13 @@ def decide_status(
     numbering_off_paper_ratio: float = 0.0,
     main_corner_hidden_ratio: float = 0.0,
     margin_mm: float = 0.0,
+    printed_line_sides: list | None = None,
 ) -> None:
     """검수가 필요한 사유를 모아 결과 분류를 정한다.
 
     margin_mm: 결과에 남은 여백 중 찾은 문서 바깥까지 잘라 생긴 여백의 깊이 (margin_outside_paper_mm).
         문서 변으로 기울기를 정하지 못했으면 결과의 모든 여백 깊이
+    printed_line_sides: 종이와 여백 색이 거의 같은 문서에서, 찾은 변 바로 바깥 선이 인쇄된 선(글자만큼 진함)인 변 이름들
     """
     reasons = []
     # CASE: 2장이 겹쳐 스캔된 것으로 보임
@@ -430,6 +433,10 @@ def decide_status(
     if (detection.background.low_contrast and detection.background.paper_score < settings.low_contrast_review_score
             and not detection.shadow_anchored and not detection.outline_fitted):
         reasons.append(f"종이와 여백 색이 거의 같아 문서 외곽이 불확실함 (색 차이 점수 {detection.background.paper_score:.1f})")
+    # CASE: 종이 끝이 거의 안 보이는 문서에서 세 변 이상의 경계선이 인쇄된 테두리 선으로 보임 → 진짜 종이 끝은 더 바깥일 수 있다
+    if printed_line_sides and len(printed_line_sides) >= PRINTED_LINE_MIN_SIDES:
+        names = ", ".join(angle_selector.SIDE_NAMES_KO[side] for side in printed_line_sides)
+        reasons.append(f"종이 끝으로 찾은 선이 인쇄된 테두리 선일 수 있음 ({names} 변) - 종이와 여백 색이 거의 같아 진짜 종이 끝은 더 바깥일 수 있음")
     # CASE: 네 변으로 만든 문서 모양이 비정상
     if not detection.shape_reliable:
         reasons.append("문서 모양 인식 불확실 (변을 제대로 찾지 못함)")
@@ -461,6 +468,7 @@ def choose_outline_detection(detection: PaperDetection, work_bgr: np.ndarray, wo
     쓰지 않는 경우 (None):
     - 외곽 모형이 확실하지 않음
     - 종이가 덮개와 구별되지 않는 외곽 모형 변 너머에 글자가 있음 (같은 종이가 이어짐)
+    - 이웃 변의 종이 끝이 모서리 너머까지 이어지는 외곽 모형 변이 있음 (종이가 그 변 너머까지 있음)
     - 종이·여백 색 차이는 충분한데 지금 방식이 확실하지 않고 외곽 모형에 이미지 끝 변이 있음 (덮개로 확인하지 못한 변)
     - 지금 방식도 확실하고, 두 외곽이 같거나 외곽 모형이 틀린 변이 있음 (compare_with_base)
     참고 문구는 외곽이 달라서 지금 방식을 썼을 때만 붙는다.
@@ -476,6 +484,10 @@ def choose_outline_detection(detection: PaperDetection, work_bgr: np.ndarray, wo
     base_sure = base_outline_sure(detection, base_angle_reliable, settings.low_contrast_review_score)
     # CASE: 종이가 덮개와 구별되지 않는 외곽 모형 변 너머에 글자가 있음 → 같은 종이가 이어지는 것이라 지금 방식을 쓴다
     if invisible_sides_with_text_beyond(outline, work_bgr, work_px_per_mm):
+        return outline, None, ""
+    # CASE: 이웃 변의 종이 끝이 모서리 너머까지 이어지는 변이 있음 → 종이가 그 변 너머까지 있어(조명으로 어두워진 여백을 덮개로 봄 등)
+    # 외곽 모형이 종이를 잘라 낸 것이라 지금 방식을 쓴다
+    if sides_with_paper_beyond_corner(outline, detection, work_bgr, work_px_per_mm):
         return outline, None, ""
     # CASE: 종이·여백 색 차이는 충분한데 지금 방식이 확실하지 않고(이미지 끝에 많이 닿음, 곧은 변으로 기울기를 못 정함 등)
     # 외곽 모형에 이미지 끝 변이 있음 → 덮개로 확인하지 못한 변이 있어 지금 방식을 쓴다
@@ -615,7 +627,12 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
         main_corner_hidden_ratio = hidden_area_in_main_corner(work_bgr, detection, plan.frame.paper_angle_deg, work_px_per_mm, settings)
     # 찾은 외곽을 믿을 수 있을 때만(위 7단계) 문서 모양 때문에 남는 여백을 빼고 잰다
     margin_mm = margin_outside_paper_mm(detection, plan, work_px_per_mm, outline_trusted)
-    decide_status(result, detection, decision, numbering, settings, paper_area_ratio, off_paper_ratio, main_corner_hidden_ratio, margin_mm)
+    printed_sides = []
+    # CASE: 종이와 여백 색 차이 점수가 검수 기준보다 작음(흰 덮개 위 흰 종이 등) → 경계선으로 찾은 변이 인쇄된 테두리 선인지 본다
+    if detection.background.paper_score < settings.low_contrast_review_score:
+        printed_sides = printed_line_boundary_sides(detection, work_bgr, work_px_per_mm)
+    decide_status(result, detection, decision, numbering, settings, paper_area_ratio, off_paper_ratio, main_corner_hidden_ratio, margin_mm,
+                  printed_sides)
     result.elapsed_sec = time.perf_counter() - started
     return result
 

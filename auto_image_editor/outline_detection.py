@@ -76,6 +76,34 @@ INNER_RECT_MIN_PAPER_SHARE = 0.8
 INNER_RECT_MAX_COVER_SHARE = 0.05
 # 픽셀을 종이 색으로 보는 기준: 종이 색과 이 ΔE 안이고 덮개 색까지 거리의 BAND_MATCH_RATIO 이하
 INNER_RECT_PAPER_DELTA_E = 6.0
+# 안쪽 사각형 판정의 '종이 여백에 둘러싸인 그림' (2026-11-03): 같은 종이 띠가 확인된 변이 INNER_RECT_MIN_SIDES 이상이면, 나머지 다른 변은
+# 바로 바깥이 종이 색이 아니어도(그림 위쪽 하늘이 덮개와 같은 회색 등), 그 변 바로 바깥의 '종이 색이 아닌 영역'이 외곽 모형 사각형 끝
+# (안쪽 1mm)까지 이어지지 않으면 같은 종이 안의 그림으로 본다. 덮개는 종이 뒤에 있어 종이 바깥과 이어지고, 그림자·겹친 다른 종이·
+# 두 문서 사이 빈틈도 외곽 끝까지 이어진다. 종이와 덮개 색이 이만큼(ΔE) 넘게 다를 때만 본다 (미농지 등은 종이 색 구분이 불안정)
+ENCLOSED_MIN_PAPER_COVER_DELTA_E = 8.0
+ENCLOSED_BORDER_MM = 1.0
+# 인쇄된 테두리 선을 종이 끝으로 잡았는지 (2026-11-03, 흰 덮개 위 흰 종이 + 상장·증서 테두리): 찾은 변 바로 바깥 0~3mm의 가장 어두운 곳이
+# 안쪽 글자 잉크 밝기(L)보다 이만큼 이하로 밝고(글자만큼 진함), 종이보다 이만큼 넘게 어둡고, 그 너머(3.5~5mm)가 종이 밝기와 이만큼 안이면
+# 인쇄된 선이다. 진짜 그림자는 글자보다 훨씬 옅다. 글자 진하기는 변에서 5mm 안쪽의 잉크로 잰다 (픽셀이 이만큼 이상 있을 때만)
+PRINTED_LINE_INK_MARGIN_L = 15.0
+PRINTED_LINE_MIN_DEPTH_L = 30.0
+PRINTED_LINE_BEYOND_SAME_L = 5.0
+PRINTED_LINE_INSIDE_MM = 5.0
+PRINTED_LINE_MIN_INK_PIXELS = 200
+PRINTED_LINE_MIN_SIDES = 3
+# 종이 끝이 모서리 너머로 이어지는 변 (2026-11-03, 미농지 + 덮개와 비슷한 색 + 고르지 않은 조명 + 이미지 끝에 걸린 변): 외곽 모형 변 S 옆의
+# 이웃 변 A를 모서리 너머(S 바깥)로 늘였을 때도 A의 안팎 색 차이가 이어지면, 종이가 S 너머까지 있는 것이라 S는 종이 끝이 아니다
+# (조명으로 어두워진 종이 여백을 덮개로 보고 글자 덩어리 끝을 변으로 잡은 경우. 진짜 모서리 너머는 덮개라 색 차이가 거의 없다).
+# A 위의 색 차이는 모서리에서 안쪽으로 이 구간(mm), 늘인 곳은 모서리 너머 이 구간(mm)에서 재고(늘인 곳은 이만큼(mm) 넘게 잴 수 있어야 함),
+# 변 안팎 이 거리들(mm)의 평균 색을 견준다. A 위 색 차이가 이만큼(ΔE) 이상이고, 늘인 곳 색 차이가 이 값(ΔE) 이상이면서 A 위의 이 비율 이상이면 이어진다
+CONTINUE_INSIDE_RANGE_MM = (5.0, 45.0)
+CONTINUE_BEYOND_RANGE_MM = (2.5, 17.5)
+CONTINUE_MIN_BEYOND_MM = 5.0
+CONTINUE_PROBE_MM = (0.6, 1.0, 1.5, 2.0)
+CONTINUE_MIN_SIDE_STEP = 2.0
+CONTINUE_MIN_STEP = 1.5
+CONTINUE_RATIO = 0.5
+CONTINUE_STEP_MM = 0.5
 # 종이가 덮개와 구별되지 않는 변(미농지·흰 종이)은 변 너머(2mm 바깥부터, 사각형 밖) 잉크(글자)가 이 넓이(mm²)를 넘으면 믿지 않는다.
 # 그런 변은 경계선 하나가 유일한 증거라, 너머에 글자가 있으면 같은 종이가 이어지는 것이다 (미농지에서 글자 없는 빈 곳의 경계를
 # 위 변으로 잡아 맨 위 글자 줄을 잘랐다). 흰 덮개 위 흰 종이는 변 너머가 덮개라 글자가 없다
@@ -378,21 +406,190 @@ def base_inside_same_paper(outline_quad: np.ndarray, base_quad: np.ndarray, lab:
         if outside.sum() < BAND_MIN_PIXELS or paper.sum() < BAND_MIN_PIXELS:
             return False
         cover_color = np.median(lab[cover], axis=0) if cover.sum() >= BAND_MIN_PIXELS else None
-        sides.append((lab[outside], np.median(lab[paper], axis=0), cover_color))
+        sides.append((outside, np.median(lab[paper], axis=0), cover_color))
     covers = [cover for _, _, cover in sides if cover is not None]
     # CASE: 지금 방식보다 바깥인 변이 적음(겹친 다른 종이일 수 있음) 또는 덮개 색을 잰 변이 없음
     if len(sides) < INNER_RECT_MIN_SIDES or not covers:
         return False
-    for colors, paper_color, cover_color in sides:
+    same_paper_sides = 0
+    other_sides = []
+    for outside, paper_color, cover_color in sides:
         cover_color = cover_color if cover_color is not None else np.median(np.array(covers), axis=0)
+        colors = lab[outside]
         to_paper = np.linalg.norm(colors - paper_color, axis=1)
         to_cover = np.linalg.norm(colors - cover_color, axis=1)
         paper_share = float(((to_paper <= INNER_RECT_PAPER_DELTA_E) & (to_paper <= BAND_MATCH_RATIO * to_cover)).mean())
         cover_share = float(((to_cover <= INNER_RECT_PAPER_DELTA_E) & (to_cover <= BAND_MATCH_RATIO * to_paper)).mean())
-        # CASE: 이 변 바로 바깥이 같은 종이가 아님 (덮개·그림자·다른 색)
-        if paper_share <= INNER_RECT_MIN_PAPER_SHARE or cover_share > INNER_RECT_MAX_COVER_SHARE:
+        # CASE 1: 이 변 바로 바깥이 같은 종이
+        if paper_share > INNER_RECT_MIN_PAPER_SHARE and cover_share <= INNER_RECT_MAX_COVER_SHARE:
+            same_paper_sides += 1
+        # CASE 2: 같은 종이가 아님 (덮개·그림자·다른 색, 또는 덮개와 같은 색의 그림) → 아래에서 종이 여백에 둘러싸였는지 본다
+        else:
+            other_sides.append((outside, paper_color, cover_color))
+    # CASE: 모든 변 바로 바깥이 같은 종이
+    if not other_sides:
+        return True
+    # CASE: 같은 종이 띠가 확인된 변이 적음 → 나머지 변은 보지 않는다
+    if same_paper_sides < INNER_RECT_MIN_SIDES:
+        return False
+    for outside, paper_color, cover_color in other_sides:
+        # CASE: 종이와 덮개 색이 충분히 다르지 않음 → 종이 색이 아닌 영역을 믿고 가려낼 수 없다
+        if np.linalg.norm(paper_color - cover_color) < ENCLOSED_MIN_PAPER_COVER_DELTA_E:
+            return False
+        # CASE: 변 바로 바깥의 종이 색이 아닌 영역이 외곽 모형 끝까지 이어짐 (덮개·그림자·다른 종이)
+        if not enclosed_by_paper(outside, outline_quad, lab, paper_color, px_per_mm):
             return False
     return True
+
+
+def enclosed_by_paper(seed: np.ndarray, outline_quad: np.ndarray, lab: np.ndarray, paper_color: np.ndarray, px_per_mm: float) -> bool:
+    """seed(지금 방식 변 바로 바깥 띠)에서 시작한 '종이 색이 아닌 영역'이 외곽 모형 사각형 끝까지 이어지지 않는지 (종이 여백에 둘러싸였는지).
+
+    종이 색이 아닌 픽셀(종이 색과 ΔE 6 넘게 다름)을 외곽 모형 사각형 안쪽(끝에서 1mm 들어온 곳까지)에서만 이어 보고,
+    seed와 닿은 덩어리가 그 경계에 닿으면 덮개·그림자·다른 종이처럼 종이 바깥과 이어진 것이다.
+    """
+    shape = lab.shape[:2]
+    # 사각형 끝에서 약 1mm 들어온 영역 안에서만 이어 본다
+    domain = polygon_to_mask(inset_quad_by(outline_quad, ENCLOSED_BORDER_MM * px_per_mm), shape) > 0
+    not_paper = (np.linalg.norm(lab - paper_color, axis=2) > INNER_RECT_PAPER_DELTA_E) & domain
+    seeds = seed & not_paper
+    # CASE: 변 바로 바깥에 종이 색이 아닌 픽셀이 없음 → 둘러싸였는지 볼 것이 없다 (같은 종이 판정에서 이미 걸렀어야 함)
+    if not seeds.any():
+        return False
+    count, labels = cv2.connectedComponents(not_paper.astype(np.uint8), connectivity=8)
+    seeded = np.unique(labels[seeds])
+    seeded = seeded[seeded > 0]
+    ring = domain & ~(cv2.erode(domain.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0)
+    touching = np.unique(labels[ring & not_paper])
+    return not np.isin(seeded, touching).any()
+
+
+def printed_line_boundary_sides(detection: PaperDetection, work_bgr: np.ndarray, px_per_mm: float) -> list:
+    """찾은 문서 변 바로 바깥(0~3mm)의 어두운 선이 그림자가 아니라 인쇄된 선(글자만큼 진함)이고, 그 너머가 다시 종이와 같은 색인 변 이름들.
+
+    흰 덮개 위 흰 종이처럼 종이 끝이 거의 안 보이는 문서에서, 종이 끝 안쪽에 인쇄된 테두리 선(상장·증서)을 그림자 경계선으로 보고
+    그 선을 종이 끝으로 잡으면 이렇게 된다 (진짜 종이 끝은 더 바깥). 진짜 그림자는 글자보다 훨씬 옅다.
+    """
+    # CASE: 네 변 사각형이 없음
+    if detection.quad is None:
+        return []
+    quad = np.asarray(detection.quad, dtype=np.float64)
+    shape = work_bgr.shape[:2]
+    lightness = detection.corrected_lab(cv2.GaussianBlur(work_bgr, (0, 0), 1.0))[..., 0]
+    inside = polygon_to_mask(inset_quad_by(quad, PRINTED_LINE_INSIDE_MM * px_per_mm), shape) > 0
+    ink = (find_ink(work_bgr, px_per_mm) > 0) & inside
+    # CASE: 안쪽 글자가 너무 적음 → 글자 진하기를 알 수 없다
+    if ink.sum() < PRINTED_LINE_MIN_INK_PIXELS:
+        return []
+    ink_lightness = float(np.median(lightness[ink]))
+    paper_lightness = float(np.median(lightness[inside & ~ink]))
+    center = quad.mean(axis=0)
+    height, width = shape
+    names = []
+    for name, (first, second) in CORNERS_OF_SIDE.items():
+        start, end = quad[first], quad[second]
+        direction = (end - start) / max(np.linalg.norm(end - start), 1e-9)
+        normal = np.array([direction[1], -direction[0]])
+        # CASE: 법선이 안쪽을 향함 → 바깥쪽으로 뒤집는다
+        if normal @ ((start + end) / 2 - center) < 0:
+            normal = -normal
+        line_values, beyond_values = [], []
+        for fraction in np.linspace(SIDE_SAMPLE_RANGE[0], SIDE_SAMPLE_RANGE[1], 15):
+            point = start + (end - start) * fraction
+            line_steps = point[None, :] + normal[None, :] * np.arange(-0.5, 3.01, 0.25)[:, None] * px_per_mm
+            beyond_steps = point[None, :] + normal[None, :] * np.arange(3.5, 5.01, 0.5)[:, None] * px_per_mm
+            columns = np.round(np.concatenate([line_steps, beyond_steps])[:, 0]).astype(int)
+            rows = np.round(np.concatenate([line_steps, beyond_steps])[:, 1]).astype(int)
+            # CASE: 재는 곳이 이미지 밖 (이미지 끝에 걸린 변) → 이 자리는 보지 않는다
+            if columns.min() < 0 or rows.min() < 0 or columns.max() >= width or rows.max() >= height:
+                continue
+            values = lightness[rows, columns]
+            line_values.append(float(values[:len(line_steps)].min()))
+            beyond_values.append(float(np.median(values[len(line_steps):])))
+        # CASE: 잴 수 있는 자리가 적음
+        if len(line_values) < 8:
+            continue
+        line_lightness = float(np.median(line_values))
+        beyond_lightness = float(np.median(beyond_values))
+        # CASE: 변 바로 바깥 선이 글자만큼 진하고 종이보다 확실히 어두우며, 그 너머가 다시 종이 밝기 → 인쇄된 선
+        if (line_lightness <= ink_lightness + PRINTED_LINE_INK_MARGIN_L and line_lightness < paper_lightness - PRINTED_LINE_MIN_DEPTH_L
+                and abs(beyond_lightness - paper_lightness) <= PRINTED_LINE_BEYOND_SAME_L):
+            names.append(name)
+    return names
+
+
+def edge_steps_along(lab: np.ndarray, start: np.ndarray, direction: np.ndarray, normal: np.ndarray, distances_mm: np.ndarray,
+                     px_per_mm: float) -> np.ndarray:
+    """start에서 direction으로 distances_mm 떨어진 점마다, 선 안쪽(-normal)과 바깥(+normal) CONTINUE_PROBE_MM 거리 평균 색의 차이(ΔE).
+
+    안팎 점 중 하나라도 이미지 밖이면 그 점은 빼고 돌려준다.
+    """
+    height, width = lab.shape[:2]
+    points = start[None, :] + direction[None, :] * (distances_mm * px_per_mm)[:, None]
+    probes = np.asarray(CONTINUE_PROBE_MM) * px_per_mm
+    inside = points[:, None, :] - normal[None, None, :] * probes[None, :, None]
+    outside = points[:, None, :] + normal[None, None, :] * probes[None, :, None]
+    every = np.concatenate([inside, outside], axis=1)
+    valid = ((every[..., 0] >= 0) & (every[..., 0] <= width - 1) & (every[..., 1] >= 0) & (every[..., 1] <= height - 1)).all(axis=1)
+    # CASE: 잴 수 있는 점이 없음
+    if not valid.any():
+        return np.zeros(0)
+    columns = np.round(every[valid, :, 0]).astype(int)
+    rows = np.round(every[valid, :, 1]).astype(int)
+    colors = lab[rows, columns]
+    count = len(probes)
+    return np.linalg.norm(colors[:, :count].mean(axis=1) - colors[:, count:].mean(axis=1), axis=1)
+
+
+def sides_with_paper_beyond_corner(fit: OutlineFit, base: PaperDetection, work_bgr: np.ndarray, px_per_mm: float) -> list:
+    """외곽 모형의 종이 끝 변(edge) 중, 이웃 변의 안팎 색 차이가 모서리 너머(이 변 바깥)까지 이어지는 변 이름들 (종이가 이 변 너머까지 있음)."""
+    # CASE: 사각형이 없음
+    if fit.quad is None:
+        return []
+    quad = np.asarray(fit.quad, dtype=np.float64)
+    center = quad.mean(axis=0)
+    lab = base.corrected_lab(cv2.GaussianBlur(work_bgr, (0, 0), 1.0))
+    inside_distances = np.arange(CONTINUE_INSIDE_RANGE_MM[0], CONTINUE_INSIDE_RANGE_MM[1], CONTINUE_STEP_MM)
+    beyond_distances = np.arange(CONTINUE_BEYOND_RANGE_MM[0], CONTINUE_BEYOND_RANGE_MM[1], CONTINUE_STEP_MM)
+    names = []
+    for name, corners in CORNERS_OF_SIDE.items():
+        side = fit.sides.get(name)
+        # CASE: 이미지 끝 변이거나 변이 없음 → 보지 않는다
+        if side is None or side.kind != "edge":
+            continue
+        for other_name, other_corners in CORNERS_OF_SIDE.items():
+            shared = set(corners) & set(other_corners)
+            other = fit.sides.get(other_name)
+            # CASE: 이웃 변이 아니거나, 이웃 변이 종이 끝 변이 아님
+            if other_name == name or len(shared) != 1 or other is None or other.kind != "edge":
+                continue
+            corner = quad[shared.pop()]
+            far_corner = quad[(set(other_corners) - set(corners)).pop()]
+            along = (corner - far_corner) / max(np.linalg.norm(corner - far_corner), 1e-9)
+            normal = np.array([along[1], -along[0]])
+            # CASE: 법선이 안쪽을 향함 → 바깥쪽으로 뒤집는다
+            if normal @ ((corner + far_corner) / 2 - center) < 0:
+                normal = -normal
+            side_steps = edge_steps_along(lab, corner, -along, normal, inside_distances, px_per_mm)
+            beyond_steps = edge_steps_along(lab, corner, along, normal, beyond_distances, px_per_mm)
+            # CASE: 이웃 변 위나 모서리 너머를 충분히 잴 수 없음 (이미지 끝)
+            if len(side_steps) < 8 or len(beyond_steps) * CONTINUE_STEP_MM < CONTINUE_MIN_BEYOND_MM:
+                continue
+            side_step = float(np.median(side_steps))
+            beyond_step = float(np.median(beyond_steps))
+            # CASE: 이웃 변의 종이 끝 색 차이가 모서리 너머에서도 이어짐 → 종이가 이 변 너머까지 있다
+            if side_step >= CONTINUE_MIN_SIDE_STEP and beyond_step >= max(CONTINUE_MIN_STEP, CONTINUE_RATIO * side_step):
+                names.append(name)
+                break
+    return names
+
+
+def inset_quad_by(quad: np.ndarray, distance_px: float) -> np.ndarray:
+    """사각형 꼭짓점을 중심 쪽으로 옮겨 변에서 약 distance_px 들어온 사각형을 만든다."""
+    center = quad.mean(axis=0)
+    direction = center - quad
+    lengths = np.maximum(np.linalg.norm(direction, axis=1, keepdims=True), 1e-9)
+    return quad + direction / lengths * distance_px * np.sqrt(2.0)
 
 
 def compare_with_base(outline: PaperDetection, base: PaperDetection, work_bgr: np.ndarray, px_per_mm: float) -> tuple:
