@@ -212,6 +212,12 @@ class SampleOptions:
     # 흑백 풍경 그림이 종이 끝까지 닿는 변 (top / left / right 중에서. 아래는 넘버링 자리라 뺀다).
     # 그 변만 종이 끝 안쪽 띠가 그림 색이 되어, 변마다 띠 색이 다른 문서가 된다
     picture_bleed_sides: tuple = ()
+    # 사진·테두리 문서 (그림·사진 진단 세트용, 2026-11-03). 기본값이면 아무것도 하지 않고 난수 흐름도 그대로다
+    photo_tone: str = "normal"  # content_style "photo"(종이 전체가 흑백 풍경 사진)의 밝기: normal / dark(어두운 사진) / bright(밝은 사진)
+    photo_border_mm: float = 0.0  # 사진 둘레 흰 테두리 폭 (0이면 사진이 네 변 모두 종이 끝까지 닿음)
+    stamp_label: bool = False  # 넘버링 자리에 흰 라벨을 붙이고 그 위에 찍음 (사진 위에 바로 찍지 않음)
+    printed_frame: bool = False  # 종이 끝 안쪽 2.5~10mm에 인쇄된 굵은 테두리 선 (상장·증서처럼, 종이 끝과 헷갈리기 쉬움)
+    header_bar: bool = False  # 위쪽 종이 끝까지 닿는 어두운 머리글 띠 (위 변의 종이 끝 안쪽이 어두움)
 
 
 @dataclass
@@ -449,9 +455,48 @@ def make_landscape_picture(picture_w: int, picture_h: int, rng: random.Random) -
     return np.repeat(gray[..., None], 3, axis=2)
 
 
+def adjust_photo_tone(picture: np.ndarray, tone: str) -> np.ndarray:
+    """흑백 풍경 그림의 밝기를 바꾼다 (normal: 그대로 / dark: 어둡게 / bright: 밝게)."""
+    gray = picture.astype(np.float32)
+    # CASE 1: 어두운 사진 → 전체를 어둡게 (밝은 하늘도 회색이 된다)
+    if tone == "dark":
+        gray = gray * 0.55
+    # CASE 2: 밝은 사진 → 어두운 곳을 밝게 끌어올린다 (산·나무도 옅은 회색)
+    elif tone == "bright":
+        gray = 255 - (255 - gray) * 0.5
+    # CASE 3: 보통 → 그대로
+    return np.clip(gray, 0, 255).astype(np.uint8)
+
+
+def stamp_hidden_by_picture(paper: np.ndarray, ink: np.ndarray, ink_color: np.ndarray, origin: tuple) -> bool:
+    """도장을 찍기 전 종이(사진)에서, 도장 자리의 바탕이 어둡거나 얼룩덜룩해 넘버링이 거의 안 보이는지 본다.
+
+    도장 잉크 둘레(잉크가 없는 곳)의 밝기 평균과 잉크 밝기 차이가 100보다 작거나, 바탕 밝기가 고르지 않으면(표준편차 25 초과) 안 보인다고 본다.
+    """
+    paper_h, paper_w = paper.shape[:2]
+    layer_h, layer_w = ink.shape
+    x0, y0 = origin
+    paper_x0, paper_y0 = max(x0, 0), max(y0, 0)
+    paper_x1, paper_y1 = min(x0 + layer_w, paper_w), min(y0 + layer_h, paper_h)
+    # CASE: 도장이 종이와 겹치지 않음 → 판단할 것이 없다
+    if paper_x1 <= paper_x0 or paper_y1 <= paper_y0:
+        return False
+    region = paper[paper_y0:paper_y1, paper_x0:paper_x1].astype(np.float32).mean(axis=2)
+    ink_part = ink[paper_y0 - y0:paper_y1 - y0, paper_x0 - x0:paper_x1 - x0]
+    surrounding = region[ink_part < 0.05]
+    # CASE: 잉크 둘레가 거의 없음 → 판단할 수 없으니 보인다고 본다
+    if surrounding.size < 50:
+        return False
+    ink_gray = float(np.mean(ink_color))
+    return bool(surrounding.mean() - ink_gray < 100 or surrounding.std() > 25)
+
+
 def draw_bar_chart(draw, box: tuple, text_color: tuple, font, korean: bool, place_word, word_boxes: list, allowed_mask, rng: random.Random) -> None:
     """막대그래프(세로축·가로축, 회색 막대, 눈금 숫자, 막대 이름)를 box 안에 그리고 정답 내용에 넣는다."""
     x0, y0, x1, y1 = box
+    # CASE: 그래프를 그릴 높이가 30mm도 안 됨 (작은 종이에서 제목 아래 넘버링 자리까지가 좁음) → 그래프를 그리지 않는다
+    if y1 - y0 < mm_to_px(30):
+        return
     axis_left = x0 + mm_to_px(14)
     axis_bottom = y1 - mm_to_px(8)
     line_width = max(2, int(round(mm_to_px(0.3))))
@@ -1314,6 +1359,15 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
     margin_bottom = mm_to_px(rng.uniform(20, 35))
     # 넘버링 자리 바로 위까지 (그림·표·그래프가 넘버링을 덮지 않게)
     content_bottom = min(height - margin_bottom, stamp_reserved[1] - mm_to_px(2))
+    # CASE: 위쪽 종이 끝까지 닿는 어두운 머리글 띠 → 종이 밖까지 늘려 그리고, 본문은 띠 아래에서 시작한다
+    if options.header_bar:
+        bar_bottom = mm_to_px(rng.uniform(12, 30))
+        bar_value = rng.randint(25, 90)
+        bar_box = (-mm_to_px(3), -mm_to_px(3), width + mm_to_px(3), bar_bottom)
+        draw.rectangle(bar_box, fill=(bar_value, bar_value, bar_value + 3))
+        add_clipped_box(bar_box)
+        reserved_boxes.append(bar_box)
+        margin_top = max(margin_top, bar_bottom + mm_to_px(6))
     # CASE 1: 표만 있는 문서 → 위아래로 표 1~2개 (넘버링 자리는 비운다)
     if options.content_style == "table":
         table_bottom = min(height - margin_bottom, stamp_reserved[1] - mm_to_px(2))
@@ -1339,6 +1393,19 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
         if "right" in options.picture_bleed_sides:
             x1 = width + bleed
         pil_paper.paste(Image.fromarray(make_landscape_picture(x1 - x0, y1 - y0, rng)), (x0, y0))
+        add_clipped_box((x0, y0, x1, y1))
+    # CASE 1-1-1: 종이 전체가 흑백 풍경 사진 → 흰 테두리가 없으면 네 변 모두 종이 끝까지 닿는다
+    elif options.content_style == "photo":
+        border = int(round(mm_to_px(options.photo_border_mm)))
+        bleed = int(mm_to_px(3))
+        # CASE: 흰 테두리 없음 → 종이 밖까지 늘려 종이 끝에서 잘린 사진
+        if border <= 0:
+            x0, y0, x1, y1 = -bleed, -bleed, width + bleed, height + bleed
+        # CASE: 흰 테두리 있음 → 테두리 안쪽만 사진
+        else:
+            x0, y0, x1, y1 = border, border, width - border, height - border
+        picture = adjust_photo_tone(make_landscape_picture(x1 - x0, y1 - y0, rng), options.photo_tone)
+        pil_paper.paste(Image.fromarray(picture), (x0, y0))
         add_clipped_box((x0, y0, x1, y1))
     # CASE 1-2: 막대그래프만 있는 문서 → 제목 + 축 + 막대 + 눈금 글
     elif options.content_style == "chart":
@@ -1393,7 +1460,7 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
 
     # 위쪽 가로줄 (문서 안에 인쇄된 선: 그림자와 헷갈리지 않아야 함). 봉투에는 넣지 않는다
     # (봉투가 아니면 난수를 먼저 뽑아 기존 세트가 그대로 만들어지게 한다)
-    if options.envelope is None and (rng.random() < 0.4 or options.top_rule_line):
+    if options.envelope is None and (rng.random() < 0.4 or options.top_rule_line) and options.content_style != "photo" and not options.header_bar:
         rule_y = mm_to_px(rng.uniform(8, 14))
         rule_line = (margin_left, rule_y, width - margin_right, rule_y)
         rule_width = max(2, int(mm_to_px(0.3)))
@@ -1483,6 +1550,23 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
     if options.handwriting:
         draw_handwriting(draw, near_edge_mask, reserved_boxes, word_boxes, width, height, rng)
 
+    # CASE: 종이 끝 안쪽의 인쇄된 굵은 테두리 선 (넘버링 도장 바깥쪽에 오도록 안쪽 거리를 정한다)
+    if options.printed_frame:
+        stamp_gap_mm = min(width - stamp_box[:, 0].max(), height - stamp_box[:, 1].max()) / mm_to_px(1)
+        frame_width = max(2, int(round(mm_to_px(rng.uniform(0.4, 2.0)))))
+        inset = mm_to_px(rng.uniform(2.5, max(2.6, min(10.0, stamp_gap_mm - 3.0))))
+        frame_box = (inset, inset, width - inset, height - inset)
+        draw.rectangle(frame_box, outline=text_color, width=frame_width)
+        add_clipped_box((inset, inset, width - inset, inset + frame_width))
+        add_clipped_box((inset, height - inset - frame_width, width - inset, height - inset))
+        add_clipped_box((inset, inset, inset + frame_width, height - inset))
+        add_clipped_box((width - inset - frame_width, inset, width - inset, height - inset))
+
+    # CASE: 넘버링 자리에 흰 라벨을 붙임 (사진·그림 위에 바로 찍지 않음)
+    if options.stamp_label:
+        label_value = rng.randint(238, 248)
+        draw.rectangle(stamp_reserved, fill=(label_value, label_value, label_value - 4))
+
     # 넘버링 도장
     paper = np.array(pil_paper)
     # CASE: 연필 글씨 → 획의 결을 거칠게
@@ -1500,13 +1584,15 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
     # CASE: 접힌 모서리 → 접혀 올라온 뒷면 삼각형
     if flap is not None:
         paper = draw_folded_flap(paper, flap, paper_rgb, rng)
+    # CASE: 종이 전체가 사진이고 라벨 없이 사진 위에 찍음 → 도장 자리 바탕이 어두우면 넘버링이 거의 안 보인다
+    stamp_hidden = options.content_style == "photo" and not options.stamp_label and stamp_hidden_by_picture(paper, stamp_ink, stamp_ink_color, stamp_origin)
     stamp_on_paper(paper, stamp_ink, stamp_ink_color, stamp_origin)
-    numbering_hard = False
+    numbering_hard = stamp_hidden
     # CASE: 검정 영역이 있으면 도장이 그 안에 있는지 기록
     if dark_box is not None:
         x0, y0, x1, y1 = dark_box
         center_x, center_y = stamp_box.mean(axis=0)
-        numbering_hard = bool(x0 <= center_x <= x1 and y0 <= center_y <= y1)
+        numbering_hard = stamp_hidden or bool(x0 <= center_x <= x1 and y0 <= center_y <= y1)
 
     return PaperLayout(
         image=paper,
@@ -1547,6 +1633,49 @@ def paper_background_delta_e(paper_rgb, background_rgb, paper_opacity: float) ->
     """스캔에 보이는 종이 색(반투명이면 여백 색이 섞인 색)과 여백 색의 차이(ΔE)를 구한다."""
     seen_paper = [paper * (paper_opacity + (1 - paper_opacity) * background / paper) for paper, background in zip(paper_rgb, background_rgb)]
     return color_distance_lab(np.clip(np.round(seen_paper), 0, 255), background_rgb)
+
+
+# 종이 끝 안팎 색 차이로 변이 보이는지 볼 때의 기준 (그림·사진이 종이 끝까지 닿는 문서의 정답 기록용)
+EDGE_PROBE_MM = 1.0  # 종이 끝에서 안쪽·바깥쪽으로 이만큼 떨어진 곳의 색을 견준다
+EDGE_VISIBLE_DELTA_E = 3.0  # 안팎 색 차이가 이보다 크면 그 자리의 종이 끝은 보인다
+EDGE_HIDDEN_VISIBLE_RATIO = 0.15  # 변에서 보이는 자리가 이 비율보다 적으면 사람 눈에도 그 변이 안 보인다
+
+
+def hidden_paper_sides(scan: np.ndarray, paper_corners: np.ndarray) -> list:
+    """종이 끝 안쪽과 바깥쪽 색이 변 거의 전체에서 같아, 사람 눈에도 안 보이는 변 이름 목록을 돌려준다.
+
+    paper_corners는 스캔 좌표의 종이 네 꼭짓점(왼쪽 위부터 시계 방향). 이미지 밖으로 나간(잘린) 변은 넣지 않는다.
+    변을 따라 60곳에서 종이 끝 1mm 안쪽·바깥쪽 색(5×5 픽셀 평균)을 견주고, 색 차이가 ΔE 3 넘는 곳이 15%보다 적으면 안 보이는 변이다.
+    """
+    scan_h, scan_w = scan.shape[:2]
+    lab = cv2.cvtColor(scan, cv2.COLOR_RGB2LAB).astype(np.float32)
+    lab[..., 0] *= 100.0 / 255.0
+    lab[..., 1:] -= 128.0
+    center = paper_corners.mean(axis=0)
+    probe = mm_to_px(EDGE_PROBE_MM)
+    hidden = []
+    for name, start, end in zip(("top", "right", "bottom", "left"), paper_corners, np.roll(paper_corners, -1, axis=0)):
+        direction = (end - start) / max(np.linalg.norm(end - start), 1e-6)
+        normal = np.array([direction[1], -direction[0]])
+        # CASE: 법선이 종이 안쪽을 향함 → 바깥쪽을 향하게 뒤집는다
+        if np.dot((start + end) / 2 - center, normal) < 0:
+            normal = -normal
+        visible = 0
+        measured = 0
+        for ratio in np.linspace(0.03, 0.97, 60):
+            point = start + (end - start) * ratio
+            inner, outer = point - normal * probe, point + normal * probe
+            # CASE: 바깥쪽이 이미지 밖 (잘린 변) → 이 자리는 견주지 않는다
+            if not (2 <= outer[0] < scan_w - 3 and 2 <= outer[1] < scan_h - 3 and 2 <= inner[0] < scan_w - 3 and 2 <= inner[1] < scan_h - 3):
+                continue
+            inner_color = lab[int(inner[1]) - 2:int(inner[1]) + 3, int(inner[0]) - 2:int(inner[0]) + 3].reshape(-1, 3).mean(axis=0)
+            outer_color = lab[int(outer[1]) - 2:int(outer[1]) + 3, int(outer[0]) - 2:int(outer[0]) + 3].reshape(-1, 3).mean(axis=0)
+            measured += 1
+            visible += float(np.linalg.norm(inner_color - outer_color)) > EDGE_VISIBLE_DELTA_E
+        # CASE: 변의 1/4 넘게 이미지 안에 있고, 보이는 자리가 기준보다 적음 → 안 보이는 변
+        if measured >= 15 and visible < measured * EDGE_HIDDEN_VISIBLE_RATIO:
+            hidden.append(name)
+    return hidden
 
 
 def compose_affine(outer: np.ndarray, inner: np.ndarray) -> np.ndarray:
@@ -1923,6 +2052,12 @@ def generate_sample(options: SampleOptions, seed: int) -> tuple:
     if options.scanner_strip is not None:
         scan = add_scanner_strip(scan, options.scanner_strip, margins[options.scanner_strip], rng)
 
+    # CASE: 그림·사진·머리글 띠가 종이 끝까지 닿는 문서 → 종이 끝 안팎 색이 같아 안 보이는 변을 정답에 기록한다
+    # (종이 바탕색으로 재는 색 차이(ΔE)만으로는 이런 변을 알 수 없다. 난수를 쓰지 않는다)
+    edge_hidden_sides = None
+    if options.content_style == "photo" or options.header_bar or options.picture_bleed_sides:
+        edge_hidden_sides = hidden_paper_sides(scan, transform_points(placement, [[0, 0], [paper_w, 0], [paper_w, paper_h], [0, paper_h]]))
+
     # 스캐너 효과: 약한 흐림과 잡음
     scan = cv2.GaussianBlur(scan, (0, 0), rng.uniform(0.5, 1.0))
     # CASE: 초점이 맞지 않은 스캔 → 더 흐리게
@@ -1981,6 +2116,9 @@ def generate_sample(options: SampleOptions, seed: int) -> tuple:
         "paper_background_delta_e": round(paper_background_delta_e(layout.paper_rgb, background_rgb, options.paper_opacity), 1),
         "options": {key: (list(value) if isinstance(value, tuple) else value) for key, value in options.__dict__.items()},
     }
+    # CASE: 종이 끝 안팎 색을 견준 문서 → 안 보이는 변 목록을 남긴다 (채점기는 이 목록으로 외곽이 보이는지 판단한다)
+    if edge_hidden_sides is not None:
+        truth["edge_hidden_sides"] = edge_hidden_sides
     # CASE: 모서리가 접히거나 찢어진 종이 → 원래 직사각형 외곽도 남긴다 (채점기는 이 직사각형을 정답 자르기 기준으로 쓴다)
     if layout.intact_polygon is not None:
         truth["paper_polygon_intact"] = to_output(transform_points(placement, layout.intact_polygon)).round(2).tolist()
@@ -2260,6 +2398,65 @@ def random_hard_options(index: int, rng: random.Random) -> SampleOptions:
     return options
 
 
+# ── 새 상황을 섞은 세트 (--varied, 2026-11-01) ─────────────────────
+# 사전 테스트에 1장씩만 있던 상황(한글, 표·그림·그래프·서식, 접힐 위치·크기를 정한 모서리, 찢어진 모서리)을 무작위 세트에 섞는다
+VARIED_FEATURES = ("korean", "table", "scenery", "chart", "sparse", "form", "dog_ear", "torn")
+
+
+def random_varied_options(index: int, rng: random.Random) -> SampleOptions:
+    """기본 무작위 옵션에 새 상황 하나를 번호 순서대로 돌려 넣는다 (--varied 세트).
+
+    표·그림·그래프·서식은 곧은 직사각형 종이에만 넣는다 (찢어지거나 접혀 없어진 곳까지 그린 선·그림이 정답에 들어가지 않도록).
+    그런 종이가 아니면 한글 본문으로 바꾼다.
+    """
+    options = random_options(index, rng)
+    feature = VARIED_FEATURES[index % len(VARIED_FEATURES)]
+    # CASE: 그림·선이 종이 전체에 걸리는 내용인데 곧은 직사각형 종이가 아님 → 한글 본문으로 바꾼다
+    if feature in ("table", "scenery", "chart", "form") and not plain_rectangle(options):
+        feature = "korean"
+    # CASE 1: 한글 본문
+    if feature == "korean":
+        options.language = "korean"
+    # CASE 2: 표만 있는 문서 (절반은 한글)
+    elif feature == "table":
+        options.content_style = "table"
+        options.language = "korean" if rng.random() < 0.5 else "latin"
+    # CASE 3: 흑백 풍경 그림 (30%는 위·왼쪽·오른쪽 중 1~2개 변의 종이 끝까지 닿음)
+    elif feature == "scenery":
+        options.content_style = "scenery"
+        # CASE: 그림이 종이 끝까지 닿는 경우
+        if rng.random() < 0.3:
+            options.picture_bleed_sides = tuple(rng.sample(["top", "left", "right"], rng.choice([1, 2])))
+    # CASE 4: 막대그래프 (절반은 한글)
+    elif feature == "chart":
+        options.content_style = "chart"
+        options.language = "korean" if rng.random() < 0.5 else "latin"
+    # CASE 5: 거의 빈 문서
+    elif feature == "sparse":
+        options.content_style = "sparse"
+    # CASE 6: 서식 문서 (70%는 한글)
+    elif feature == "form":
+        options.content_style = "form"
+        options.language = "korean" if rng.random() < 0.7 else "latin"
+    # CASE 7: 접힌 모서리 (그림자 없는 곧은 직사각형 종이만, 위치·크기 무작위)
+    elif feature == "dog_ear":
+        # CASE: 접을 수 있는 종이 → 넘버링 모서리가 아닌 곳을 3~30mm로 접는다
+        if options.shape == "rect" and options.shadow_side is None:
+            options.dog_ear = True
+            options.dog_ear_corner = rng.choice(["top_left", "top_right", "bottom_left"])
+            options.dog_ear_size_mm = rng.uniform(3, 30)
+        # CASE: 접을 수 없는 종이 → 한글 본문으로 바꾼다
+        else:
+            options.language = "korean"
+    # CASE 8: 찢어진 모서리 (크게 또는 살짝, 절반은 한글)
+    else:
+        options.shape = rng.choice(["torn", "torn_small"])
+        options.language = "korean" if rng.random() < 0.5 else "latin"
+    # 맨 위 가로줄은 30% 더 넣는다 (기본 40%와 별개로)
+    options.top_rule_line = rng.random() < 0.3
+    return options
+
+
 # ── 봉투 세트 (--envelope) ─────────────────────────────────────
 # 봉투 몸통 크기 (mm): 서류봉투는 각대봉투·C4·C5·규격 소봉투(가로), 돈봉투는 세로로 긴 작은 봉투
 ENVELOPE_SIZES = {
@@ -2361,6 +2558,7 @@ def main() -> None:
     parser.add_argument("--hard", action="store_true", help="어려운 상황을 한 장에 2~4개씩 겹쳐 넣는다")
     parser.add_argument("--envelope", action="store_true", help="서류봉투·돈봉투를 만든다 (--hard·--mino와 함께 쓰지 않음)")
     parser.add_argument("--white-shadow", action="store_true", help="흰 덮개 위 흰 종이 + 한 변 그림자 (다른 세트 옵션과 함께 쓰지 않음)")
+    parser.add_argument("--varied", action="store_true", help="한글·표·그림·그래프·서식·접히거나 찢어진 모서리를 섞는다 (다른 세트 옵션과 함께 쓰지 않음)")
     args = parser.parse_args()
 
     out_dir = Path(args.out)
@@ -2374,6 +2572,9 @@ def main() -> None:
         # CASE 1-1: 흰 종이 + 흰 덮개 세트
         elif args.white_shadow:
             options = random_white_shadow_options(index, rng)
+        # CASE 1-2: 새 상황을 섞은 세트
+        elif args.varied:
+            options = random_varied_options(index, rng)
         # CASE 2: 어려운 상황 세트
         elif args.hard:
             options = random_hard_options(index, rng)

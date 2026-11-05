@@ -40,8 +40,13 @@ from auto_image_editor.settings import STATUS_DONE, STATUS_REVIEW, Settings
 ANGLE_TOLERANCE_DEG = 1.0
 TIGHTNESS_TOLERANCE_MM = 1.5
 PAPER_CUT_LIMIT_MM = 3.0  # 내용이 잘리지 않는다면 종이는 이만큼까지만 잘라도 된다 (참고 지표)
-# 종이와 여백 색 차이가 이보다 작고 그림자·경계선도 없으면 사람 눈으로도 문서 외곽을 알 수 없다 (검수필요가 정답)
+# 종이와 여백 색 차이가 이보다 작고 그림자·경계선도 없으면 사람 눈으로도 문서 외곽을 알 수 없다
+# (검수필요가 정답. 완료로 냈다면 자르기·넘버링 등 모든 검사가 맞아야 정답: 2026-11-02 외곽 모형이 이런 문서도 정확히 찾는다)
 INVISIBLE_OUTLINE_DELTA_E = 2.0
+# 참고 지표 (2026-11-03): 종이 끝까지 닿은 내용(종이 끝까지 인쇄된 사진·그림, 종이 끝에서 잘린 글줄)은 종이 끝에서 이 거리(mm) 안에 닿은
+# 상자로 보고, 이 깊이(mm)까지 잘린 것은 '종이 끝 흐린 띠 안의 잘림'으로 따로 센다. 통과 판정(pass)은 바꾸지 않고 pass_edge에만 쓴다
+EDGE_CONTENT_TOUCH_MM = 0.5
+EDGE_CONTENT_CUT_ALLOWANCE_MM = 0.5
 
 _reader = None
 
@@ -79,8 +84,14 @@ def truth_shadow_polygons(truth: dict) -> list:
 
 
 def outline_invisible(truth: dict) -> bool:
-    """종이와 여백 색이 거의 같고(ΔE 2 미만) 그림자·경계선도 없어 문서 외곽을 알 수 없는 이미지인지 (흰 덮개 위 흰 종이 등)."""
+    """종이와 여백 색이 거의 같고(ΔE 2 미만) 그림자·경계선도 없어 문서 외곽을 알 수 없는 이미지인지 (흰 덮개 위 흰 종이 등).
+
+    그림·사진이 종이 끝까지 닿는 문서는 정답에 기록된 '안 보이는 변'(종이 끝 안팎 색을 변마다 견준 것)으로 판단한다.
+    """
     options = truth["options"]
+    # CASE: 변마다 종이 끝 안팎 색을 견준 기록이 있음 → 안 보이는 변이 하나라도 있으면 외곽을 알 수 없다
+    if "edge_hidden_sides" in truth:
+        return len(truth["edge_hidden_sides"]) > 0
     return (
         truth["paper_background_delta_e"] < INVISIBLE_OUTLINE_DELTA_E
         and not options.get("shadow_side")
@@ -228,9 +239,15 @@ def truth_path_for(image_path: Path) -> Path:
     return image_path.parent / "truth_json" / f"{image_path.stem}.json"
 
 
-def evaluate_one(image_path: str, failure_dir: str | None) -> dict:
-    """합성 이미지 1장을 처리하고 정답과 비교한다."""
+def evaluate_one(image_path: str, failure_dir: str | None, use_outline_model: bool | None = None) -> dict:
+    """합성 이미지 1장을 처리하고 정답과 비교한다.
+
+    use_outline_model: 외곽 모형을 쓸지 (설정 use_outline_model). None이면 설정 기본값 그대로
+    """
     settings = Settings()
+    # CASE: 외곽 모형 사용 여부를 정해 줌 → 설정 기본값 대신 그 값
+    if use_outline_model is not None:
+        settings.use_outline_model = use_outline_model
     path = Path(image_path)
     truth = json.loads(truth_path_for(path).read_text(encoding="utf-8"))
     loaded = read_image(path, settings.default_dpi)
@@ -254,6 +271,7 @@ def evaluate_one(image_path: str, failure_dir: str | None) -> dict:
         barely_visible = truth.get("overlap_visible_mm2", 1e9) < 300
         record["status_ok"] = result.status == STATUS_REVIEW or barely_visible
         record["pass"] = record["status_ok"]
+        record["pass_edge"] = record["pass"]
         record["wrong_number_accepted"] = False
         save_failure(record, result, loaded, failure_dir)
         return record
@@ -266,13 +284,27 @@ def evaluate_one(image_path: str, failure_dir: str | None) -> dict:
     matrix = result.geometry["output_matrix"]
 
     cut_words = 0
+    deep_cut_words = 0
+    edge_cut_mm = 0.0
+    full_px_per_mm = loaded.dpi / 25.4
+    paper_outline = np.asarray(truth["paper_polygon"], dtype=np.float32)
     for box in truth["words"]:
         corners = transform_points(matrix, box)
         # CASE: 글자 상자가 결과 이미지 밖으로 나감 = 잘림
         if corners[:, 0].min() < -1 or corners[:, 1].min() < -1 or corners[:, 0].max() > output_w + 1 or corners[:, 1].max() > output_h + 1:
             cut_words += 1
+            depth_mm = max(-corners[:, 0].min(), -corners[:, 1].min(), corners[:, 0].max() - output_w, corners[:, 1].max() - output_h) / full_px_per_mm
+            touches_edge = min(cv2.pointPolygonTest(paper_outline, (float(x), float(y)), True) for x, y in np.asarray(box, dtype=np.float64)) <= EDGE_CONTENT_TOUCH_MM * full_px_per_mm
+            # CASE: 종이 끝까지 닿은 내용이 종이 끝 흐린 띠 깊이 안에서만 잘림 → 참고 지표에서는 잘림으로 세지 않는다
+            if touches_edge and depth_mm <= EDGE_CONTENT_CUT_ALLOWANCE_MM:
+                edge_cut_mm = max(edge_cut_mm, depth_mm)
+            # CASE: 그보다 깊게 잘림
+            else:
+                deep_cut_words += 1
     record["cut_words"] = cut_words
     record["words_ok"] = cut_words == 0
+    record["edge_cut_mm"] = round(edge_cut_mm, 2)
+    record["words_ok_edge"] = deep_cut_words == 0
 
     margin_px = settings.numbering_margin_mm * loaded.dpi / 25.4
     numbering_corners = transform_points(matrix, truth_numbering_points(truth))
@@ -311,10 +343,11 @@ def evaluate_one(image_path: str, failure_dir: str | None) -> dict:
 
     invisible = outline_invisible(truth)
     # 결과 분류
-    # CASE: 문서 외곽을 알 수 없음 (색이 거의 같고 그림자·경계선 없음) → 검수필요가 정답
+    # CASE: 문서 외곽을 알 수 없음 (색이 거의 같고 그림자·경계선 없음) → 검수필요가 정답.
+    # 완료로 냈다면 넘버링을 정확히 읽고 아래 다른 검사(자르기 위치 등)도 모두 맞아야 정답
     if invisible:
-        record["status_ok"] = result.status == STATUS_REVIEW
-        numbering_requirement = True
+        record["status_ok"] = result.status in (STATUS_REVIEW, STATUS_DONE)
+        numbering_requirement = numbering_correct or result.status == STATUS_REVIEW
     # CASE: 넘버링이 거의 안 보임 → 검수 폴더로 가도 정답으로 본다
     elif truth["numbering"]["hard"]:
         record["status_ok"] = (result.status == STATUS_DONE and numbering_correct) or result.status == STATUS_REVIEW
@@ -339,9 +372,15 @@ def evaluate_one(image_path: str, failure_dir: str | None) -> dict:
         record["angle_ok"], record["words_ok"], record["numbering_margin_ok"],
         record["tight_ok"], record["status_ok"], record["margin_ok"], numbering_requirement,
     ])
+    # 참고 지표: 종이 끝까지 닿은 내용의 0.5mm 이내 잘림은 잘림으로 세지 않은 통과
+    record["pass_edge"] = all([
+        record["angle_ok"], record["words_ok_edge"], record["numbering_margin_ok"],
+        record["tight_ok"], record["status_ok"], record["margin_ok"], numbering_requirement,
+    ])
     # CASE: 외곽을 알 수 없는 문서를 검수필요로 보냄 → 사람이 직접 자르므로 자르기 결과는 채점하지 않는다
     if invisible and result.status == STATUS_REVIEW:
         record["pass"] = True
+        record["pass_edge"] = True
     save_failure(record, result, loaded, failure_dir)
     return record
 
@@ -414,6 +453,16 @@ def feature_names(options: dict, truth: dict) -> str:
     # CASE: 본문 글이 아닌 문서 (표만·흑백 풍경 그림·막대그래프·거의 빈 문서·서식)
     if options.get("content_style", "text") != "text":
         names.append(options["content_style"])
+    # CASE: 종이 전체가 사진 → 사진 밝기·흰 테두리 표시
+    if options.get("content_style") == "photo":
+        names.append("photo_" + options.get("photo_tone", "normal") + ("+border" if options.get("photo_border_mm", 0) > 0 else ""))
+    for key in ("stamp_label", "printed_frame", "header_bar"):
+        # CASE: 사진·테두리 진단 세트의 특징이 켜져 있음
+        if options.get(key):
+            names.append(key)
+    # CASE: 그림이 종이 끝까지 닿는 변이 있음
+    if options.get("picture_bleed_sides"):
+        names.append("bleed:" + ",".join(options["picture_bleed_sides"]))
     # CASE: 한글 문서
     if options.get("language", "latin") != "latin":
         names.append(options["language"])
@@ -553,6 +602,10 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     parser.add_argument("--only", nargs="*", default=None, help="특정 파일만 (예: sample_003.jpg)")
     parser.add_argument("--from-csv", default=None, help="이미 측정한 결과(CSV)로 보고서만 다시 쓴다")
+    parser.add_argument("--outline-model", dest="outline_model", action="store_const", const=True, default=None,
+                        help="외곽 모형도 써서 처리한다 (설정 use_outline_model 켜기)")
+    parser.add_argument("--no-outline-model", dest="outline_model", action="store_const", const=False,
+                        help="외곽 모형을 쓰지 않는다 (이전 방식만, 설정 use_outline_model 끄기)")
     args = parser.parse_args()
 
     # CASE: 측정은 다시 하지 않고 기존 결과표로 보고서만 다시 쓴다
@@ -570,7 +623,8 @@ def main() -> None:
         Path(args.failures).mkdir(parents=True, exist_ok=True)
 
     with ProcessPoolExecutor(max_workers=args.workers) as executor:
-        records = list(executor.map(evaluate_one, [str(path) for path in images], [args.failures] * len(images)))
+        records = list(executor.map(evaluate_one, [str(path) for path in images], [args.failures] * len(images),
+                                    [args.outline_model] * len(images)))
 
     write_report(records, Path(args.report))
     csv_path = Path(args.report).with_suffix(".csv")
