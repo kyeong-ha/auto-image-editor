@@ -54,6 +54,29 @@ def side_line_from_quad(quad: np.ndarray, side: str) -> Line:
     return Line(quad[first].astype(np.float64), direction / max(np.linalg.norm(direction), 1e-9))
 
 
+def slide_band_to_moved_corners(band: np.ndarray, quad: np.ndarray, side: str, moved_px: dict, new_quad_mask: np.ndarray) -> np.ndarray:
+    """옮기지 않은 변의 바깥 띠(그림자·띠) 마스크를, 이웃 변을 옮긴 거리만큼 그 꼭짓점 쪽으로 늘린다.
+
+    이웃 변을 띠 바깥 끝으로 옮기면 종이가 그만큼 넓어지는데, 이 변의 띠는 옛 꼭짓점에서 끝나 있어
+    새 꼭짓점과 옛 꼭짓점 사이(넓어진 종이 바로 바깥)의 띠가 여백으로 잡혔다 (아래 변 띠 + 옮긴 왼쪽 변의 모서리).
+    띠를 변 방향으로 옮긴 거리만큼 밀어 겹쳐 그 자리를 채운다. 새 사각형 안쪽(종이)은 빼고 돌려준다.
+    """
+    first, second = CORNERS_OF_SIDE[side]
+    extended = band.copy()
+    for neighbor, distance_px in moved_px.items():
+        neighbor_corners = CORNERS_OF_SIDE[neighbor]
+        # CASE: 옮긴 변이 이 변과 꼭짓점을 나누지 않음 (마주 보는 변) → 늘리지 않는다
+        if first not in neighbor_corners and second not in neighbor_corners:
+            continue
+        shared, other = (first, second) if first in neighbor_corners else (second, first)
+        direction = quad[shared] - quad[other]
+        direction = direction / max(np.linalg.norm(direction), 1e-9)
+        shift = np.float32([[1, 0, direction[0] * distance_px], [0, 1, direction[1] * distance_px]])
+        shifted = cv2.warpAffine(band, shift, (band.shape[1], band.shape[0]), flags=cv2.INTER_NEAREST)
+        extended = cv2.bitwise_or(extended, shifted)
+    return cv2.bitwise_and(extended, cv2.bitwise_not(new_quad_mask))
+
+
 def printed_band_width_mm(lab: np.ndarray, quad: np.ndarray, side: str, cover_lab: np.ndarray, px_per_mm: float) -> float | None:
     """변 바로 바깥의 인쇄된 어두운 띠가 있으면 변에서 띠 바깥 끝까지의 거리(mm)를, 없으면 None을 돌려준다."""
     height, width = lab.shape[:2]
@@ -153,12 +176,17 @@ def extend_over_printed_bands(detection: PaperDetection, work_bgr: np.ndarray, p
     if new_quad is None:
         return detection, {}
     shape = work_bgr.shape[:2]
-    added = cv2.bitwise_and(polygon_to_mask(new_quad, shape), cv2.bitwise_not(polygon_to_mask(quad, shape)))
+    new_quad_mask = polygon_to_mask(new_quad, shape)
+    added = cv2.bitwise_and(new_quad_mask, cv2.bitwise_not(polygon_to_mask(quad, shape)))
     sides = dict(detection.sides)
     for side in moved:
         sides[side] = replace(sides[side], line=lines[side], has_shadow=False, shadow_width_mm=0.0, shadow_outer_line=None)
-    edge_bands = {side: band for side, band in detection.edge_band_masks.items() if side not in moved}
-    transition_bands = {side: band for side, band in detection.transition_band_masks.items() if side not in moved}
+    # 옮긴 변의 띠는 이제 종이라 지우고, 옮기지 않은 변의 띠는 옮긴 이웃 변의 새 꼭짓점까지 늘린다
+    moved_px = {side: distance * px_per_mm for side, distance in moved.items()}
+    edge_bands = {side: slide_band_to_moved_corners(band, quad, side, moved_px, new_quad_mask)
+                  for side, band in detection.edge_band_masks.items() if side not in moved}
+    transition_bands = {side: slide_band_to_moved_corners(band, quad, side, moved_px, new_quad_mask)
+                        for side, band in detection.transition_band_masks.items() if side not in moved}
     return replace(
         detection,
         quad=new_quad,

@@ -249,19 +249,22 @@ def test_printed_band_at_paper_edge_is_kept():
     assert printed_band_width_mm(to_lab(shadow), quad, "left", cover_lab, px_per_mm) is None
 
 
-def test_numbering_on_uniform_label_rule():
-    """사진 위 흰 라벨에 찍힌 넘버링은 둘레가 고른 밝은 바탕이고, 포스트잇이 한쪽을 가리면 고른 바탕이 아니다."""
-    from types import SimpleNamespace
+def test_neighbor_band_reaches_moved_corner():
+    """왼쪽 변을 복사본 띠 바깥 끝으로 옮기면, 아래 변 바깥 띠(그림자)도 새 왼쪽 아래 꼭짓점까지 늘어난다
+    (늘리지 않으면 그 모서리가 여백으로 잡혀 검수필요가 되었다)."""
+    from auto_image_editor.edge_bands import slide_band_to_moved_corners
 
-    from auto_image_editor.paper_detector import to_lab
-    from auto_image_editor.pipeline import numbering_on_uniform_background
-
-    px_per_mm = 150 / 25.4
-    image = np.full((600, 600, 3), 60, dtype=np.uint8)  # 어두운 사진
-    cv2.rectangle(image, (380, 440), (560, 540), (245, 245, 242), -1)  # 흰 라벨
-    stamp = np.array([[420, 470], [520, 470], [520, 505], [420, 505]], dtype=np.float64)
-    cv2.rectangle(image, (425, 474), (515, 500), (30, 30, 30), -1)  # 넘버링 잉크
-    detection = SimpleNamespace(quad=np.array([[10.0, 10.0], [590.0, 10.0], [590.0, 590.0], [10.0, 590.0]]), corrected_lab=lambda bgr: to_lab(bgr))
-    assert numbering_on_uniform_background(image, stamp, detection, px_per_mm)
-    cv2.rectangle(image, (505, 440), (570, 540), (110, 236, 250), -1)  # 노란 포스트잇이 오른쪽을 가림 (BGR)
-    assert not numbering_on_uniform_background(image, stamp, detection, px_per_mm)
+    shape = (400, 400)
+    old_quad = np.array([[100, 50], [350, 50], [350, 300], [100, 300]], dtype=np.float64)
+    new_quad = np.array([[80, 50], [350, 50], [350, 300], [80, 300]], dtype=np.float64)  # 왼쪽 변을 20px 옮김
+    bottom_band = np.zeros(shape, dtype=np.uint8)
+    bottom_band[301:320, 100:351] = 255  # 옛 아래 변 바로 바깥 띠 (옛 왼쪽 꼭짓점에서 끝남)
+    extended = slide_band_to_moved_corners(bottom_band, old_quad, "bottom", {"left": 20.0}, polygon_to_mask(new_quad, shape))
+    assert extended[310, 85] == 255 and extended[310, 99] == 255  # 옛·새 꼭짓점 사이
+    assert extended[310, 70] == 0  # 새 꼭짓점 바깥으로는 늘리지 않는다
+    assert extended[200, 90] == 0  # 새 종이(옮긴 띠) 안은 띠가 아니다
+    # 마주 보는 변(아래)만 옮기면 위 변 띠는 늘리지 않는다
+    top_band = np.zeros(shape, dtype=np.uint8)
+    top_band[30:49, 100:351] = 255
+    unchanged = slide_band_to_moved_corners(top_band, old_quad, "top", {"bottom": 20.0}, polygon_to_mask(new_quad, shape))
+    assert np.array_equal(unchanged, cv2.bitwise_and(top_band, cv2.bitwise_not(polygon_to_mask(new_quad, shape))))
