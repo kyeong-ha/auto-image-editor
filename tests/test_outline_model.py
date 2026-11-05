@@ -7,6 +7,7 @@
 import json
 import random
 
+import cv2
 import numpy as np
 import pytest
 
@@ -180,3 +181,39 @@ def test_enclosed_by_paper_rule():
     assert enclosed_by_paper(seed, outline_quad, lab, paper_color, px_per_mm)
     lab[100:110, 20:100, 0] = 60.0  # 그림이 왼쪽 외곽 끝까지 이어짐 (덮개와 이어진 틈)
     assert not enclosed_by_paper(seed, outline_quad, lab, paper_color, px_per_mm)
+
+
+def test_printed_line_boundary_rule():
+    """흰 종이 위 인쇄된 테두리 선(글자만큼 진함)을 종이 끝으로 잡은 사각형은 네 변 모두 인쇄된 선으로 보고,
+    진짜 종이 끝(바깥이 흰 덮개)이나 옅은 그림자 선을 종이 끝으로 잡은 사각형은 그렇게 보지 않는다.
+    (생성기 이미지는 운영체제 글꼴에 따라 달라져, 그리지 않고 직접 만든 이미지로 본다)"""
+    from types import SimpleNamespace
+
+    from auto_image_editor.outline_detection import printed_line_boundary_sides
+    from auto_image_editor.paper_detector import to_lab
+
+    px_per_mm = 150 / 25.4
+    image = np.full((1300, 1000, 3), 244, dtype=np.uint8)  # 흰 덮개와 흰 종이 (거의 같은 색)
+    # 종이 끝에서 5mm 안쪽(종이 끝은 100px)의 1mm 굵기 테두리 선
+    frame = (130, 130, 870, 1170)
+    cv2.rectangle(image, frame[:2], frame[2:], (30, 30, 30), 6)
+    # 안쪽 글자 (글자만큼 진한 잉크)
+    for row in range(220, 1050, 40):
+        for column in range(200, 780, 30):
+            cv2.rectangle(image, (column, row), (column + 18, row + 14), (35, 35, 35), -1)
+    image = cv2.GaussianBlur(image, (0, 0), 0.8)
+
+    def detection_with(quad):
+        """사각형과 조명 보정 없는 Lab 변환만 가진 문서 찾기 결과."""
+        return SimpleNamespace(quad=np.asarray(quad, dtype=np.float64), corrected_lab=lambda bgr: to_lab(bgr))
+
+    inner = frame[0] + 3
+    at_frame = [[inner, inner], [frame[2] - 3, inner], [frame[2] - 3, frame[3] - 3], [inner, frame[3] - 3]]
+    assert sorted(printed_line_boundary_sides(detection_with(at_frame), image, px_per_mm)) == ["bottom", "left", "right", "top"]
+    at_paper_edge = [[100, 100], [900, 100], [900, 1200], [100, 1200]]
+    assert printed_line_boundary_sides(detection_with(at_paper_edge), image, px_per_mm) == []
+    # 같은 자리의 선이 옅은 그림자(종이보다 조금 어두움)이면 인쇄된 선이 아니다
+    light = np.full_like(image, 244)
+    cv2.rectangle(light, frame[:2], frame[2:], (175, 175, 175), 6)
+    light[220:1050, 200:780] = image[220:1050, 200:780]
+    assert printed_line_boundary_sides(detection_with(at_frame), light, px_per_mm) == []
