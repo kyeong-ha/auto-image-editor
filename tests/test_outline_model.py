@@ -217,3 +217,54 @@ def test_printed_line_boundary_rule():
     cv2.rectangle(light, frame[:2], frame[2:], (175, 175, 175), 6)
     light[220:1050, 200:780] = image[220:1050, 200:780]
     assert printed_line_boundary_sides(detection_with(at_frame), light, px_per_mm) == []
+
+
+def test_printed_band_at_paper_edge_is_kept():
+    """복사본처럼 종이 끝 안쪽이 고르게 진한 띠는 종이로 보아 띠 바깥 끝까지의 거리를 돌려주고,
+    종이 끝에서 멀어질수록 옅어지는 그림자 띠는 그렇게 보지 않는다 (직접 만든 이미지)."""
+    from auto_image_editor.edge_bands import printed_band_width_mm
+    from auto_image_editor.paper_detector import to_lab
+
+    px_per_mm = 150 / 25.4
+    cover = (160, 160, 158)
+    image = np.full((900, 900, 3), cover, dtype=np.uint8)
+    paper = (100, 100, 800, 800)  # 종이 끝
+    cv2.rectangle(image, paper[:2], (paper[2] - 1, paper[3] - 1), (244, 243, 238), -1)
+    band_px = int(round(4.0 * px_per_mm))
+    image[paper[1]:paper[3], paper[0]:paper[0] + band_px] = (45, 45, 45)  # 왼쪽 4mm 복사본 띠
+    image = cv2.GaussianBlur(image, (0, 0), 0.8)
+    lab = to_lab(image)
+    cover_lab = to_lab(np.array([[cover]], dtype=np.uint8))[0, 0].astype(np.float64)
+    inner_left = paper[0] + band_px
+    quad = np.array([[inner_left, paper[1]], [paper[2], paper[1]], [paper[2], paper[3]], [inner_left, paper[3]]], dtype=np.float64)
+    width = printed_band_width_mm(lab, quad, "left", cover_lab, px_per_mm)
+    assert width is not None and abs(width - 4.0) < 0.6
+
+    # 같은 자리가 종이 끝으로 갈수록 진해지는 그림자 (종이 밝기의 60% 안팎)이면 띠가 아니다
+    shadow = np.full((900, 900, 3), cover, dtype=np.float32)
+    shadow[paper[1]:paper[3], paper[0]:paper[2]] = (244, 243, 238)
+    ramp = np.linspace(0.55, 1.0, band_px, dtype=np.float32)
+    shadow[paper[1]:paper[3], paper[0]:paper[0] + band_px] *= ramp[None, :, None]
+    shadow = cv2.GaussianBlur(np.clip(shadow, 0, 255).astype(np.uint8), (0, 0), 0.8)
+    assert printed_band_width_mm(to_lab(shadow), quad, "left", cover_lab, px_per_mm) is None
+
+
+def test_neighbor_band_reaches_moved_corner():
+    """왼쪽 변을 복사본 띠 바깥 끝으로 옮기면, 아래 변 바깥 띠(그림자)도 새 왼쪽 아래 꼭짓점까지 늘어난다
+    (늘리지 않으면 그 모서리가 여백으로 잡혀 검수필요가 되었다)."""
+    from auto_image_editor.edge_bands import slide_band_to_moved_corners
+
+    shape = (400, 400)
+    old_quad = np.array([[100, 50], [350, 50], [350, 300], [100, 300]], dtype=np.float64)
+    new_quad = np.array([[80, 50], [350, 50], [350, 300], [80, 300]], dtype=np.float64)  # 왼쪽 변을 20px 옮김
+    bottom_band = np.zeros(shape, dtype=np.uint8)
+    bottom_band[301:320, 100:351] = 255  # 옛 아래 변 바로 바깥 띠 (옛 왼쪽 꼭짓점에서 끝남)
+    extended = slide_band_to_moved_corners(bottom_band, old_quad, "bottom", {"left": 20.0}, polygon_to_mask(new_quad, shape))
+    assert extended[310, 85] == 255 and extended[310, 99] == 255  # 옛·새 꼭짓점 사이
+    assert extended[310, 70] == 0  # 새 꼭짓점 바깥으로는 늘리지 않는다
+    assert extended[200, 90] == 0  # 새 종이(옮긴 띠) 안은 띠가 아니다
+    # 마주 보는 변(아래)만 옮기면 위 변 띠는 늘리지 않는다
+    top_band = np.zeros(shape, dtype=np.uint8)
+    top_band[30:49, 100:351] = 255
+    unchanged = slide_band_to_moved_corners(top_band, old_quad, "top", {"bottom": 20.0}, polygon_to_mask(new_quad, shape))
+    assert np.array_equal(unchanged, cv2.bitwise_and(top_band, cv2.bitwise_not(polygon_to_mask(new_quad, shape))))
