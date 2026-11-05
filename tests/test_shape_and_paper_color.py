@@ -146,3 +146,41 @@ def test_paper_cut_off_by_image_edge_is_not_filled_as_missing_corner(tmp_path, r
     result, _, _ = process_sample(options, 91 * 100000 + 284, tmp_path, reader)
     assert result.status == STATUS_DONE
     assert not any("모서리" in note for note in result.notes)
+
+
+def test_open_envelope_flap_sides_are_filled():
+    """펼친 봉투의 뾰족한 덮개 양옆 빈 곳 (2026-11-05): 덮개 끝을 위 변으로 써서 그 변이 곧은 변이 아니고 빈 곳이 변 길이의
+    45%보다 길어도, 깊은 세모꼴이고 꼭짓점이 이미지 안쪽이면 채운다. 같은 모양이 이미지 끝에 걸렸거나,
+    한 변을 따라 긴 네모꼴 빈 곳(그림자·검은 띠)이면 채우지 않는다 (직접 만든 마스크)."""
+    from types import SimpleNamespace
+
+    import cv2
+
+    from auto_image_editor.pipeline import fill_missing_corners
+
+    def detection_for(flap_tip_y: int, body_top_y: int):
+        """봉투 몸통(150~750, body_top_y~900)과 가운데가 flap_tip_y까지 올라간 세모 덮개의 문서 찾기 결과."""
+        mask = np.zeros((1000, 900), dtype=np.uint8)
+        envelope = np.array([[150, body_top_y], [450, flap_tip_y], [750, body_top_y], [750, 900], [150, 900]], dtype=np.int32)
+        cv2.fillPoly(mask, [envelope], 255)
+        quad = np.array([[150, flap_tip_y], [750, flap_tip_y], [750, 900], [150, 900]], dtype=np.float64)
+        sides = {name: SimpleNamespace(valid=name != "top") for name in ("top", "right", "bottom", "left")}
+        return SimpleNamespace(paper_mask=mask, quad=quad, sides=sides)
+
+    # 덮개 끝이 이미지 안쪽 (위 끝에서 50px ≈ 8.5mm) → 양옆 두 빈 곳을 채운다
+    filled, count = fill_missing_corners(detection_for(50, 350), 0.0, PX_PER_MM)
+    assert count == 2
+    assert filled[120, 200] == 255 and filled[120, 700] == 255
+    # 덮개 끝이 이미지 위 끝에 닿음 (꼭짓점을 믿을 수 없다) → 채우지 않는다
+    _, count = fill_missing_corners(detection_for(0, 300), 0.0, PX_PER_MM)
+    assert count == 0
+
+    # 오른쪽 변을 따라 길게 빈 네모꼴 (종이 위 그림자 등) → 채우지 않는다.
+    # 종이 마스크가 사각형 오른쪽·아래 변보다 1픽셀 짧아 변을 따라 틈이 붙어 있다 (틈이 감싸는 상자를 늘려 세모꼴로 보면 안 된다)
+    mask = np.zeros((1000, 900), dtype=np.uint8)
+    mask[100:900, 150:750] = 255
+    mask[100:700, 650:750] = 0
+    quad = np.array([[150, 100], [750, 100], [750, 900], [150, 900]], dtype=np.float64)
+    sides = {name: SimpleNamespace(valid=True) for name in ("top", "right", "bottom", "left")}
+    _, count = fill_missing_corners(SimpleNamespace(paper_mask=mask, quad=quad, sides=sides), 0.0, PX_PER_MM)
+    assert count == 0

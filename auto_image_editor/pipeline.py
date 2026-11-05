@@ -50,6 +50,13 @@ MISSING_CORNER_REACH_MM = 3.0
 MISSING_CORNER_MIN_DEPTH_MM = 2.0
 # - 이웃한 두 변 방향으로 각각 변 길이의 이 비율보다 짧다 (한 변 전체를 따라 빈 곳 = 종이 위 그림자·검은 띠는 채우지 않는다)
 MISSING_CORNER_MAX_SIDE_RATIO = 0.45
+# - 단, 이만큼(mm) 넘게 깊고 세모꼴(변에서 2mm 넘게 안쪽 빈 곳이 감싸는 상자의 이 비율 이하)이면 펼친 봉투의 뾰족한 덮개 옆 빈 곳이라 길어도 채운다
+#   (요구사항 2026-11-01: 덮개를 펼친 봉투는 덮개 끝까지 다 남긴다. 2026-11-05 채점을 요구사항에 맞추자 돈봉투 덮개를 통째로 잘라
+#    완료로 내던 것이 드러났다. 그림자·검은 띠는 얇거나 네모꼴이다)
+FLAP_SIDE_MIN_DEPTH_MM = 12.0
+FLAP_SIDE_MAX_FILL_RATIO = 0.7
+# 뾰족한 덮개 끝을 변으로 쓴 꼭짓점은 이미지 끝에서 이만큼(mm) 넘게 안쪽이어야 채운다 (이미지 끝에 걸린 문서와 구별)
+FLAP_CORNER_IMAGE_MARGIN_MM = 2.0
 
 
 @dataclass
@@ -261,6 +268,25 @@ def shadow_band_mask(detection: PaperDetection) -> np.ndarray | None:
     return mask
 
 
+def corner_inside_image(corner: np.ndarray, shape: tuple, margin_px: float) -> bool:
+    """꼭짓점이 이미지 끝에서 margin_px 넘게 안쪽에 있는지."""
+    height, width = shape[:2]
+    return margin_px < corner[0] < width - margin_px and margin_px < corner[1] < height - margin_px
+
+
+def is_triangle_like(upright_points: np.ndarray) -> bool:
+    """빈 곳(바로 세운 좌표의 픽셀들)이 감싸는 상자의 FLAP_SIDE_MAX_FILL_RATIO 이하만 차지하는 세모꼴인지.
+
+    변에서 얇게(2mm 안) 빈 픽셀은 빼고 받는다. 변을 따라 붙은 1~2픽셀 틈이 네모꼴 빈 곳(그림자 등)의 감싸는 상자를
+    늘려 세모꼴처럼 보이게 하지 않도록.
+    """
+    # CASE: 깊게 빈 픽셀이 없음
+    if len(upright_points) == 0:
+        return False
+    box_area = max((np.ptp(upright_points[:, 0]) + 1) * (np.ptp(upright_points[:, 1]) + 1), 1.0)
+    return len(upright_points) <= FLAP_SIDE_MAX_FILL_RATIO * box_area
+
+
 def fill_missing_corners(detection: PaperDetection, paper_angle_deg: float, px_per_mm: float) -> tuple:
     """찾은 네 변 직사각형 안에서 모서리 쪽이 비어 있으면(접히거나 찢어져 없어진 모서리) 그 자리를 종이로 채운 마스크를 만든다.
 
@@ -298,16 +324,22 @@ def fill_missing_corners(detection: PaperDetection, paper_angle_deg: float, px_p
         # CASE: 꼭짓점 가까이에 닿지 않음 (변 가운데의 홈·구멍 등) → 채우지 않는다
         if corner_distances[nearest_corner] > reach_px:
             continue
-        # CASE: 그 꼭짓점에서 만나는 두 변 중 하나라도 곧은 변으로 찾지 못함 (문서가 이미지 끝에 걸려 그 변을 이미지 끝으로 대신한 경우 등)
-        #       → 꼭짓점 위치를 믿을 수 없고, 빈 곳이 이미지 끝과 종이 사이의 여백일 수 있어 채우지 않는다
-        if not all(detection.sides.get(side) is not None and detection.sides[side].valid for side in corner_sides[nearest_corner]):
-            continue
         # CASE: 얇게 빈 곳 (휜 변·흐린 경계) → 채우지 않는다
         if float(depth_map[part].max()) < MISSING_CORNER_MIN_DEPTH_MM:
             continue
         upright = transform_points(frame.matrix, points)
-        # CASE: 한 변을 따라 길게 빈 곳 (종이 위 그림자·이미지 끝 검은 띠 등) → 모서리가 없어진 것이 아니므로 채우지 않는다
-        if np.ptp(upright[:, 0]) > side_width * MISSING_CORNER_MAX_SIDE_RATIO or np.ptp(upright[:, 1]) > side_height * MISSING_CORNER_MAX_SIDE_RATIO:
+        long_along_side = np.ptp(upright[:, 0]) > side_width * MISSING_CORNER_MAX_SIDE_RATIO or np.ptp(upright[:, 1]) > side_height * MISSING_CORNER_MAX_SIDE_RATIO
+        flap_side = float(depth_map[part].max()) >= FLAP_SIDE_MIN_DEPTH_MM and is_triangle_like(
+            upright[depth_map[ys, xs] >= MISSING_CORNER_MIN_DEPTH_MM])
+        corner_valid = all(detection.sides.get(side) is not None and detection.sides[side].valid for side in corner_sides[nearest_corner])
+        # CASE: 그 꼭짓점에서 만나는 두 변 중 하나라도 곧은 변으로 찾지 못함 (문서가 이미지 끝에 걸려 그 변을 이미지 끝으로 대신한 경우 등)
+        #       → 꼭짓점 위치를 믿을 수 없고, 빈 곳이 이미지 끝과 종이 사이의 여백일 수 있어 채우지 않는다.
+        #       단, 뾰족한 덮개 옆 빈 곳이고 그 꼭짓점이 이미지 안쪽(이미지 끝에서 2mm 넘게)이면 덮개 끝을 변으로 쓴 것이라 채운다
+        if not corner_valid and not (flap_side and corner_inside_image(quad[nearest_corner], paper.shape, FLAP_CORNER_IMAGE_MARGIN_MM * px_per_mm)):
+            continue
+        # CASE: 한 변을 따라 길게 빈 곳인데 펼친 봉투 덮개 옆처럼 깊은 세모꼴이 아님 (종이 위 그림자·이미지 끝 검은 띠 등)
+        # → 모서리가 없어진 것이 아니므로 채우지 않는다
+        if long_along_side and not flap_side:
             continue
         # CASE: 접히거나 찢어져 없어진 모서리 → 종이로 채운다
         filled[part] = 255
