@@ -304,3 +304,16 @@ def test_grader_content_includes_partial_boxes():
     whole, partial = [[0, 0], [1, 0], [1, 1], [0, 1]], [[5, 5], [6, 5], [6, 6]]
     assert truth_content_boxes({"words": [whole], "words_partial": [partial]}) == [whole, partial]
     assert truth_content_boxes({"words": [whole]}) == [whole]
+
+
+def test_open_envelope_reference_keeps_whole_flap():
+    """채점기: 덮개를 펼친 봉투는 바로 세웠을 때 덮개까지 감싸는 직사각형을 정답 자르기 기준으로 쓴다 (덮개 끝까지 남김)."""
+    import cv2
+
+    from tools.evaluate import upright_bounding_rectangle
+
+    _, truth = generate_sample(SampleOptions(envelope="money", envelope_flap_open=True, paper_color_name="kraft", angle_deg=3.0), seed=5)
+    polygon = np.asarray(truth["paper_polygon"], dtype=np.float64)
+    rectangle = upright_bounding_rectangle(polygon, truth["paper_angle_deg"]).astype(np.float32)
+    assert len(rectangle) == 4
+    assert min(cv2.pointPolygonTest(rectangle, (float(x), float(y)), True) for x, y in polygon) >= -1.0

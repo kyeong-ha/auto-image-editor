@@ -133,6 +133,16 @@ def stamp_zone_position(truth: dict, settings: Settings) -> str:
     return "inside" if inside_mm > 0 else "outside"
 
 
+def upright_bounding_rectangle(polygon: np.ndarray, angle_deg: float) -> np.ndarray:
+    """다각형을 기울기만큼 되돌려 바로 세웠을 때 감싸는 직사각형을, 다시 기울인 네 꼭짓점으로 돌려준다."""
+    center = tuple(polygon.mean(axis=0))
+    upright = transform_points(cv2.getRotationMatrix2D(center, -angle_deg, 1.0), polygon)
+    x0, y0 = upright.min(axis=0)
+    x1, y1 = upright.max(axis=0)
+    rectangle = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+    return transform_points(cv2.getRotationMatrix2D(center, angle_deg, 1.0), rectangle)
+
+
 def oracle_sides(truth: dict, loaded, settings: Settings) -> tuple:
     """정답 정보(진짜 종이 모양·글자 위치·넘버링 위치·기울기)로 계산한 '정답 자르기 영역'을 구한다.
 
@@ -148,6 +158,10 @@ def oracle_sides(truth: dict, loaded, settings: Settings) -> tuple:
     # (요구사항 2026-11-01: 없어진 모서리 여백을 줄이려고 빈 종이를 잘라 내지 않고, 종이 전체를 남긴 채 완료가 정답)
     if truth.get("paper_polygon_intact") is not None:
         paper_polygon = truth["paper_polygon_intact"]
+    # CASE: 덮개를 펼친 봉투 → 덮개 끝까지 다 남기는 것이 정답 (요구사항 2026-11-01: 덮개 양옆의 비스듬한 빈 곳은 여백으로 남는다).
+    # 바로 세웠을 때 봉투(덮개 포함)를 감싸는 직사각형 전체를 정답 자르기 기준으로 쓴다 (2026-11-05 채점 바로잡음)
+    elif truth.get("options", {}).get("envelope_flap_open"):
+        paper_polygon = upright_bounding_rectangle(np.asarray(paper_polygon, dtype=np.float64), truth["paper_angle_deg"])
     paper = polygon_to_mask(transform_points(to_work, paper_polygon), work_bgr.shape[:2])
     # CASE: 그림자가 있으면 그림자 영역은 종이에서 뺀다
     for polygon in truth_shadow_polygons(truth):
@@ -298,11 +312,14 @@ def evaluate_one(image_path: str, failure_dir: str | None, use_outline_model: bo
     edge_cut_mm = 0.0
     full_px_per_mm = loaded.dpi / 25.4
     paper_outline = np.asarray(truth["paper_polygon"], dtype=np.float32)
-    for box in truth_content_boxes(truth):
+    cut_partial = 0
+    whole_count = len(truth["words"])
+    for box_index, box in enumerate(truth_content_boxes(truth)):
         corners = transform_points(matrix, box)
         # CASE: 글자 상자가 결과 이미지 밖으로 나감 = 잘림
         if corners[:, 0].min() < -1 or corners[:, 1].min() < -1 or corners[:, 0].max() > output_w + 1 or corners[:, 1].max() > output_h + 1:
             cut_words += 1
+            cut_partial += box_index >= whole_count
             depth_mm = max(-corners[:, 0].min(), -corners[:, 1].min(), corners[:, 0].max() - output_w, corners[:, 1].max() - output_h) / full_px_per_mm
             touches_edge = min(cv2.pointPolygonTest(paper_outline, (float(x), float(y)), True) for x, y in np.asarray(box, dtype=np.float64)) <= EDGE_CONTENT_TOUCH_MM * full_px_per_mm
             # CASE: 종이 끝까지 닿은 내용이 종이 끝 흐린 띠 깊이 안에서만 잘림 → 참고 지표에서는 잘림으로 세지 않는다
@@ -312,6 +329,7 @@ def evaluate_one(image_path: str, failure_dir: str | None, use_outline_model: bo
             else:
                 deep_cut_words += 1
     record["cut_words"] = cut_words
+    record["cut_partial_words"] = cut_partial  # 그중 이미지 끝에 걸려 일부만 보이는 내용
     record["words_ok"] = cut_words == 0
     record["edge_cut_mm"] = round(edge_cut_mm, 2)
     record["words_ok_edge"] = deep_cut_words == 0

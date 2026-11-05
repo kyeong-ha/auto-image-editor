@@ -26,6 +26,7 @@ from . import angle_selector
 from .angle_selector import AngleDecision
 from .content_detector import detect_content_points
 from .crop_planner import CropPlan, RotatedFrame, make_rotated_frame, plan_crop
+from .edge_bands import extend_over_printed_bands
 from .geometry import compose_affine, invert_affine, rotation_about, transform_points, translation
 from .image_io import LoadedImage, read_image
 from .numbering_reader import NumberingReader, NumberingResult, bottom_right_area, find_numbering
@@ -205,6 +206,48 @@ def numbering_surroundings_off_paper(
         off_paper = np.linalg.norm(lab[strip_pixels] - paper_lab, axis=1) > 15.0
         worst = max(worst, float(off_paper.mean()))
     return worst
+
+
+# 넘버링 둘레가 종이 색이 아니어도 받아들이는 '고른 밝은 바탕'(2026-11-05, 사진 문서의 라벨·밝은 하늘): 둘레 네 띠 픽셀의 중앙값 색과
+# 띠마다 이만큼(ΔE) 넘게 다른 픽셀이 이 비율 이하이고, 그 색이 이만큼 밝고(L) 색기가 이만큼 이하(포스트잇은 색이 짙다)일 때
+UNIFORM_SURROUND_DELTA_E = 10.0
+UNIFORM_SURROUND_MAX_OFF_RATIO = 0.2
+UNIFORM_SURROUND_MIN_L = 60.0
+UNIFORM_SURROUND_MAX_CHROMA = 15.0
+
+
+def numbering_on_uniform_background(work_bgr: np.ndarray, numbering_polygon: np.ndarray, detection: PaperDetection, px_per_mm: float) -> bool:
+    """넘버링 상자 네 변 바로 바깥(1.5mm 띠)이 모두 종이 위에 있고, 서로 같은 밝고 고른 바탕(라벨·밝은 하늘 등)인지.
+
+    포스트잇·검정 영역이 도장 일부를 가렸으면 그쪽 띠만 색이 달라 고른 바탕이 아니다.
+    """
+    from .paper_detector import polygon_to_mask
+
+    shape = work_bgr.shape[:2]
+    lab = detection.corrected_lab(cv2.GaussianBlur(work_bgr, (0, 0), 1.0))
+    paper_area = polygon_to_mask(detection.quad, shape) > 0
+    corners = cv2.boxPoints(cv2.minAreaRect(np.asarray(numbering_polygon, dtype=np.float32))).astype(np.float64)
+    center = corners.mean(axis=0)
+    gap, width = 0.3 * px_per_mm, 1.5 * px_per_mm
+    strips = []
+    for index in range(4):
+        start, end = corners[index], corners[(index + 1) % 4]
+        normal = np.array([-(end - start)[1], (end - start)[0]])
+        normal /= max(np.linalg.norm(normal), 1e-6)
+        # 바깥쪽을 향하게 맞춘다
+        if np.dot((start + end) / 2 - center, normal) < 0:
+            normal = -normal
+        strip = np.array([start + normal * gap, end + normal * gap, end + normal * (gap + width), start + normal * (gap + width)])
+        strip_mask = polygon_to_mask(strip, shape) > 0
+        # CASE: 띠가 거의 없거나 종이 밖에 걸침 → 고른 바탕인지 알 수 없다
+        if strip_mask.sum() < 10 or (strip_mask & ~paper_area).any():
+            return False
+        strips.append(lab[strip_mask])
+    local = np.median(np.concatenate(strips), axis=0)
+    # CASE: 바탕이 어둡거나 색이 짙음 (검정 영역·포스트잇) → 고른 밝은 바탕이 아니다
+    if local[0] < UNIFORM_SURROUND_MIN_L or np.hypot(local[1], local[2]) > UNIFORM_SURROUND_MAX_CHROMA:
+        return False
+    return all(float((np.linalg.norm(pixels - local, axis=1) > UNIFORM_SURROUND_DELTA_E).mean()) <= UNIFORM_SURROUND_MAX_OFF_RATIO for pixels in strips)
 
 
 def shadow_band_mask(detection: PaperDetection) -> np.ndarray | None:
@@ -532,6 +575,12 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
             detection = outline_detection
             weakest = min(side.support for side in outline.sides.values())
             outline_decision = AngleDecision(outline.angle_deg, angle_selector.BASIS_OUTLINE, f"네 변 지지율 최소 {weakest:.2f}", True)
+    # 종이 끝의 인쇄된 어두운 띠(복사본 띠 등)는 그림자가 아니라 종이로 보아, 변을 띠 바깥 끝으로 옮긴다
+    detection, moved_bands = extend_over_printed_bands(detection, work_bgr, work_px_per_mm)
+    # CASE: 옮긴 변이 있음 → 결과 '참고'에 남긴다
+    if moved_bands:
+        moved_text = ", ".join(f"{angle_selector.SIDE_NAMES_KO[side]} {distance:.1f}mm" for side, distance in moved_bands.items())
+        result.notes.append(f"종이 끝의 어두운 띠(복사본 띠 등)를 종이로 보아 남김 ({moved_text})")
 
     # 4. 기울기 기준 정하기
     # CASE: 외곽 모형으로 외곽을 찾음 → 그 기울기 (더 나란한 두 변의 평균)
@@ -625,6 +674,13 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     if numbering is not None:
         off_paper_ratio = numbering_surroundings_off_paper(work_bgr, numbering.polygon, detection, work_px_per_mm)
         main_corner_hidden_ratio = hidden_area_in_main_corner(work_bgr, detection, plan.frame.paper_angle_deg, work_px_per_mm, settings)
+        # CASE: 둘레가 종이 색은 아니지만 네 쪽 모두 같은 밝고 고른 바탕(사진 문서의 라벨·밝은 하늘 등) → 가려진 것이 아니라 받아들인다.
+        # 모서리 구역의 종이 색이 아닌 덩어리도 그 바탕(사진 등)이라 '가려진 넘버링' 사유로 보지 않는다
+        if off_paper_ratio > settings.numbering_surroundings_limit and numbering_on_uniform_background(
+                work_bgr, numbering.polygon, detection, work_px_per_mm):
+            off_paper_ratio = 0.0
+            main_corner_hidden_ratio = 0.0
+            result.notes.append("넘버링 둘레가 종이 색은 아니지만 고른 밝은 바탕(라벨 등)이라 받아들임")
     # 찾은 외곽을 믿을 수 있을 때만(위 7단계) 문서 모양 때문에 남는 여백을 빼고 잰다
     margin_mm = margin_outside_paper_mm(detection, plan, work_px_per_mm, outline_trusted)
     printed_sides = []

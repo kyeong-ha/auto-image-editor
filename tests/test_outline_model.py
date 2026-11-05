@@ -217,3 +217,51 @@ def test_printed_line_boundary_rule():
     cv2.rectangle(light, frame[:2], frame[2:], (175, 175, 175), 6)
     light[220:1050, 200:780] = image[220:1050, 200:780]
     assert printed_line_boundary_sides(detection_with(at_frame), light, px_per_mm) == []
+
+
+def test_printed_band_at_paper_edge_is_kept():
+    """복사본처럼 종이 끝 안쪽이 고르게 진한 띠는 종이로 보아 띠 바깥 끝까지의 거리를 돌려주고,
+    종이 끝에서 멀어질수록 옅어지는 그림자 띠는 그렇게 보지 않는다 (직접 만든 이미지)."""
+    from auto_image_editor.edge_bands import printed_band_width_mm
+    from auto_image_editor.paper_detector import to_lab
+
+    px_per_mm = 150 / 25.4
+    cover = (160, 160, 158)
+    image = np.full((900, 900, 3), cover, dtype=np.uint8)
+    paper = (100, 100, 800, 800)  # 종이 끝
+    cv2.rectangle(image, paper[:2], (paper[2] - 1, paper[3] - 1), (244, 243, 238), -1)
+    band_px = int(round(4.0 * px_per_mm))
+    image[paper[1]:paper[3], paper[0]:paper[0] + band_px] = (45, 45, 45)  # 왼쪽 4mm 복사본 띠
+    image = cv2.GaussianBlur(image, (0, 0), 0.8)
+    lab = to_lab(image)
+    cover_lab = to_lab(np.array([[cover]], dtype=np.uint8))[0, 0].astype(np.float64)
+    inner_left = paper[0] + band_px
+    quad = np.array([[inner_left, paper[1]], [paper[2], paper[1]], [paper[2], paper[3]], [inner_left, paper[3]]], dtype=np.float64)
+    width = printed_band_width_mm(lab, quad, "left", cover_lab, px_per_mm)
+    assert width is not None and abs(width - 4.0) < 0.6
+
+    # 같은 자리가 종이 끝으로 갈수록 진해지는 그림자 (종이 밝기의 60% 안팎)이면 띠가 아니다
+    shadow = np.full((900, 900, 3), cover, dtype=np.float32)
+    shadow[paper[1]:paper[3], paper[0]:paper[2]] = (244, 243, 238)
+    ramp = np.linspace(0.55, 1.0, band_px, dtype=np.float32)
+    shadow[paper[1]:paper[3], paper[0]:paper[0] + band_px] *= ramp[None, :, None]
+    shadow = cv2.GaussianBlur(np.clip(shadow, 0, 255).astype(np.uint8), (0, 0), 0.8)
+    assert printed_band_width_mm(to_lab(shadow), quad, "left", cover_lab, px_per_mm) is None
+
+
+def test_numbering_on_uniform_label_rule():
+    """사진 위 흰 라벨에 찍힌 넘버링은 둘레가 고른 밝은 바탕이고, 포스트잇이 한쪽을 가리면 고른 바탕이 아니다."""
+    from types import SimpleNamespace
+
+    from auto_image_editor.paper_detector import to_lab
+    from auto_image_editor.pipeline import numbering_on_uniform_background
+
+    px_per_mm = 150 / 25.4
+    image = np.full((600, 600, 3), 60, dtype=np.uint8)  # 어두운 사진
+    cv2.rectangle(image, (380, 440), (560, 540), (245, 245, 242), -1)  # 흰 라벨
+    stamp = np.array([[420, 470], [520, 470], [520, 505], [420, 505]], dtype=np.float64)
+    cv2.rectangle(image, (425, 474), (515, 500), (30, 30, 30), -1)  # 넘버링 잉크
+    detection = SimpleNamespace(quad=np.array([[10.0, 10.0], [590.0, 10.0], [590.0, 590.0], [10.0, 590.0]]), corrected_lab=lambda bgr: to_lab(bgr))
+    assert numbering_on_uniform_background(image, stamp, detection, px_per_mm)
+    cv2.rectangle(image, (505, 440), (570, 540), (110, 236, 250), -1)  # 노란 포스트잇이 오른쪽을 가림 (BGR)
+    assert not numbering_on_uniform_background(image, stamp, detection, px_per_mm)
