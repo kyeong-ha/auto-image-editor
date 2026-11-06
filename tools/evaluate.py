@@ -451,6 +451,12 @@ def feature_names(options: dict, truth: dict) -> str:
     # CASE: 봉투 (서류봉투·돈봉투, 덮개가 펼쳐졌는지)
     if options.get("envelope"):
         names.append("envelope_" + options["envelope"] + ("+flap_open" if options.get("envelope_flap_open") else ""))
+    # CASE: 덮개 색이 크게 바뀌는 그라데이션 (2026-11-06 새 케이스)
+    if options.get("cover_gradient_style"):
+        names.append("cover_grad:" + options["cover_gradient_style"])
+    # CASE: 심하게 울퉁불퉁한 변 (2026-11-06 새 케이스)
+    if options.get("rough_sides"):
+        names.append(f"rough:{','.join(options['rough_sides'])}:{options.get('rough_amplitude_mm', 0):.1f}mm")
     # CASE: 300dpi가 아닌 스캔
     if options.get("scan_dpi", 300) != 300:
         names.append(f"dpi{options['scan_dpi']}")

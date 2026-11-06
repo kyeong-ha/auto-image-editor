@@ -317,3 +317,41 @@ def test_open_envelope_reference_keeps_whole_flap():
     rectangle = upright_bounding_rectangle(polygon, truth["paper_angle_deg"]).astype(np.float32)
     assert len(rectangle) == 4
     assert min(cv2.pointPolygonTest(rectangle, (float(x), float(y)), True) for x, y in polygon) >= -1.0
+
+
+def test_rough_edges_and_cover_gradient_options():
+    """새 케이스 설정 (2026-11-06): 울퉁불퉁한 변은 고른 변만 안쪽으로 1.5~5mm 남짓 들쭉날쭉하고, 고르지 않은 변은 곧다.
+    덮개 그라데이션은 덮개 밝기를 크게 바꾼다 (기본값은 그대로)."""
+    from tools.make_synthetic import add_cover_gradient, add_rough_edges, make_background, make_paper_polygon, mm_to_px
+
+    options = SampleOptions(cut_sides=["top"])
+    add_rough_edges(options, random.Random(3))
+    assert 2 <= len(options.rough_sides) <= 3 and "top" not in options.rough_sides
+    assert 1.5 <= options.rough_amplitude_mm <= 5.0
+    width, height = mm_to_px(150), mm_to_px(200)
+    polygon = make_paper_polygon(width, height, options, random.Random(4))
+    assert polygon[:, 0].min() >= -1e-6 and polygon[:, 0].max() <= width + 1e-6
+    assert polygon[:, 1].min() >= -1e-6 and polygon[:, 1].max() <= height + 1e-6
+    # 변마다 (변까지 깊이, 변을 따라간 위치 비율)
+    sides = {
+        "top": (polygon[:, 1], polygon[:, 0] / width), "bottom": (height - polygon[:, 1], polygon[:, 0] / width),
+        "left": (polygon[:, 0], polygon[:, 1] / height), "right": (width - polygon[:, 0], polygon[:, 1] / height),
+    }
+    for side, (depth, along) in sides.items():
+        middle = (depth < mm_to_px(8)) & (along > 0.1) & (along < 0.9)  # 그 변 가운데 80%의 점들
+        # CASE: 울퉁불퉁한 변 → 가장 들어간 곳이 물결 깊이만큼 (잔 들쭉날쭉 최대 1.5mm 더함), 가장 튀어나온 곳은 변에 닿음
+        if side in options.rough_sides:
+            deepest_mm = float(depth[middle].max()) / mm_to_px(1.0)
+            assert options.rough_amplitude_mm * 0.6 <= deepest_mm <= options.rough_amplitude_mm + 1.6
+            assert float(depth[middle].min()) / mm_to_px(1.0) < 0.8
+        # CASE: 곧은 변 (이미지 끝에 걸린 위 변 포함) → 꼭짓점 사이에 점이 없다
+        else:
+            assert not middle.any()
+
+    plain, _ = make_background(400, 300, SampleOptions(), random.Random(5))
+    graded_options = SampleOptions()
+    add_cover_gradient(0, graded_options, random.Random(6))
+    assert graded_options.cover_gradient_style == "linear"
+    graded, _ = make_background(400, 300, graded_options, random.Random(5))
+    spread = lambda image: float(np.ptp(image.reshape(-1, 3).mean(axis=1)))
+    assert spread(graded) > spread(plain) + 20

@@ -90,6 +90,8 @@ python -m tools.make_synthetic --out 봉투폴더 --count 60 --seed 502 --envelo
 python -m tools.make_synthetic --out 흰종이폴더 --count 140 --seed 801 --white-shadow # 흰 덮개 위 흰 종이 + 한 변 그림자
 python -m tools.make_synthetic --out 새상황폴더 --count 500 --seed 107 --varied       # 한글·표·그림·그래프·서식·접히거나 찢어진 모서리 섞음
 python -m tools.make_synthetic --out 넓은폴더 --count 1200 --seed 901 --broad        # 옅은 색 종이·복사본 띠·좁은 여백·두 단·덮개 연 스캔·150dpi·사진 등
+python -m tools.make_synthetic --out 그라데이션폴더 --count 300 --seed 911 --cover-gradient  # 덮개 색이 크게 바뀌는 그라데이션 (다른 옵션에 더할 수 있음)
+python -m tools.make_synthetic --out 울퉁불퉁폴더 --count 300 --seed 914 --rough-edges    # 두 변 이상이 심하게(1.5~5mm) 울퉁불퉁 (다른 옵션에 더할 수 있음)
 python -m tools.evaluate --data 합성폴더 --report 보고서.md --failures 실패폴더
 python -m tools.make_pretest_set --out 사전테스트                           # 상황별 89장 + 정답표
 python -m tools.make_picture_set --out 그림진단                           # 그림·사진 문서 진단 세트 262장 (묶음 폴더별로 채점)
