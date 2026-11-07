@@ -1,10 +1,10 @@
-# 외곽 모형 2단계 그림자 평가 (2026-11-02)
-# - 지금까지 쓴 모든 합성 세트를 만들어, 같은 이미지를 지금 방식(기준)과 외곽 모형 켬(--outline-model)으로 각각 채점하고
+# 2차 탐색 모델 2단계 그림자 평가 (2026-11-02)
+# - 지금까지 쓴 모든 합성 세트를 만들어, 같은 이미지를 1차 탐색 모델(기준)과 2차 탐색 모델 켬(--outline-model)으로 각각 채점하고
 #   파일마다 견준다. 통과 기준: 기준에서 통과한(완료로 맞게 처리한) 파일이 하나도 나빠지지 않고, 완료 중 문제가 새로 생기지 않음.
 # - 세트마다 작업을 나눠 동시에 돌리고, 마지막 작업이 모든 결과표를 모아 합계를 찍는다.
 #   결과는 실행 기록의 로그와 결과물(보고서·CSV만)에 남긴다. 기준은 --no-outline-model, 바꾼 설정은 --outline-model. 이미지는 올리지 않는다 (합성 이미지라도 저장 용량 절약).
 # - 다시 돌릴 때는 아래 RUN 번호를 바꿔 이 파일을 올린다.
-name: 외곽 모형 그림자 평가 (전체 세트)
+name: 2차 탐색 모델 그림자 평가 (전체 세트)
 
 on:
   push:
@@ -74,13 +74,13 @@ jobs:
           fi
           ls data/${{ matrix.name }}/*.jpg | wc -l
 
-      - name: 채점 (지금 방식)
+      - name: 채점 (1차 탐색 모델)
         run: |
           mkdir -p report
           python -m tools.evaluate --data data/${{ matrix.name }} --report report/${{ matrix.name }}_base.md --workers 4 --no-outline-model > /dev/null
           sed -n 1,25p report/${{ matrix.name }}_base.md
 
-      - name: 채점 (외곽 모형 켬)
+      - name: 채점 (2차 탐색 모델 켬)
         run: |
           python -m tools.evaluate --data data/${{ matrix.name }} --report report/${{ matrix.name }}_outline.md --workers 4 --outline-model > /dev/null
           sed -n 1,25p report/${{ matrix.name }}_outline.md
@@ -118,7 +118,7 @@ jobs:
           python -m tools.make_synthetic --out data\win_hard_109 --count 100 --seed 109 --hard
           python -m tools.make_synthetic --out data\win_mino_110 --count 50 --seed 110 --mino
 
-      - name: 채점 (지금 방식, 외곽 모형 켬)
+      - name: 채점 (1차 탐색 모델, 2차 탐색 모델 켬)
         run: |
           New-Item -ItemType Directory -Force -Path report | Out-Null
           foreach ($set in "win_varied_108", "win_hard_109", "win_mino_110") {
