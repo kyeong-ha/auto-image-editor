@@ -268,3 +268,56 @@ def test_neighbor_band_reaches_moved_corner():
     top_band[30:49, 100:351] = 255
     unchanged = slide_band_to_moved_corners(top_band, old_quad, "top", {"bottom": 20.0}, polygon_to_mask(new_quad, shape))
     assert np.array_equal(unchanged, cv2.bitwise_and(top_band, cv2.bitwise_not(polygon_to_mask(new_quad, shape))))
+
+
+def test_rough_edge_is_measured_and_told_apart():
+    """심하게 울퉁불퉁한 변은 실제 종이 끝을 따라 재어 울퉁불퉁하다고 보고, 곧은 변·홈 하나·종이 끝 가까이의 무늬는
+    울퉁불퉁하다고 보지 않는다 (2026-11-07, 직접 만든 이미지)."""
+    from auto_image_editor.paper_detector import to_lab
+    from auto_image_editor.rough_edges import measure_paper_edge, outward_normal, rough_profile
+
+    px_per_mm = 150 / 25.4
+    width, height = 1100, 1300
+    left, right, top, bottom = 150, 950, 150, 1150
+    columns = np.arange(left, right)
+    wave = (np.sin(columns / (40 * px_per_mm) * 2 * np.pi) + 0.6 * np.sin(columns / (23 * px_per_mm) * 2 * np.pi + 1.0))
+    depth_px = ((wave - wave.min()) / np.ptp(wave) * 4.0 * px_per_mm).astype(int)  # 위 변이 0~4mm 들어감
+    image = np.full((height, width, 3), (120, 125, 130), dtype=np.uint8)
+    image[top:bottom, left:right] = (240, 240, 236)
+    for offset, column in enumerate(columns):
+        image[top:top + depth_px[offset], column] = (120, 125, 130)
+    image[bottom - 60:bottom - 40, left + 300:left + 360] = (120, 125, 130)  # 아래 변 가까이 덮개 색 얼룩 하나 (홈처럼)
+    for x in range(left + 20, right - 20, 30):  # 왼쪽 변 안쪽 8.5mm에 빨간 점 줄 (돈봉투 마름모 무늬처럼)
+        cv2.circle(image, (left + int(8.5 * px_per_mm), top + 40 + (x - left)), 6, (40, 40, 200), -1)
+    image = cv2.GaussianBlur(image, (0, 0), 0.8)
+    lab = to_lab(image)
+    middle = top + 2.0 * px_per_mm  # 찾은 위 변: 울퉁불퉁한 끝의 가운데쯤 곧은 선
+    quad = np.array([[left, middle], [right, middle], [right, bottom], [left, bottom]], dtype=np.float64)
+    center = quad.mean(axis=0)
+    results = {}
+    for name, (first, second) in {"top": (0, 1), "right": (1, 2), "bottom": (2, 3), "left": (3, 0)}.items():
+        normal = outward_normal(quad[first], quad[second], center)
+        _, edges = measure_paper_edge(lab, quad[first], quad[second], normal, px_per_mm)
+        results[name] = rough_profile(edges)
+    assert results["top"] is not None
+    assert 3.0 <= float(np.ptp(np.percentile(results["top"], [5, 95]))) <= 4.5
+    assert results["right"] is None and results["bottom"] is None and results["left"] is None
+
+
+def test_gradient_cover_band_is_seen_as_cover_at_corners():
+    """덮개가 위로 갈수록 밝아져 종이 색에 가까워짐: 찾은 종이 위 변 바깥 띠는 모서리에서 이웃 변 바깥 덮개와 이어지므로 덮개다.
+    같은 자리가 종이(위 변이 종이 안의 선)이면 이웃 변 바깥 덮개와 이어지지 않는다 (2026-11-07, 직접 만든 이미지)."""
+    from auto_image_editor.outline_detection import band_continues_cover_at_corners
+    from auto_image_editor.paper_detector import to_lab
+
+    px_per_mm = 150 / 25.4
+    height, width = 1200, 1000
+    ramp = np.linspace(232, 120, height, dtype=np.float32)[:, None, None]  # 위쪽 덮개는 거의 흰색
+    image = np.repeat(np.repeat(ramp, width, axis=1), 3, axis=2)
+    image[300:1100, 150:850] = (244, 242, 236)  # 종이
+    lab = to_lab(np.clip(image, 0, 255).astype(np.uint8))
+    paper = np.median(lab[500:900, 300:700].reshape(-1, 3), axis=0)
+    quad = np.array([[150, 300], [850, 300], [850, 1100], [150, 1100]], dtype=np.float64)
+    assert band_continues_cover_at_corners(lab, quad, "top", paper, px_per_mm)
+    inner = np.array([[150, 500], [850, 500], [850, 1100], [150, 1100]], dtype=np.float64)  # 위 변이 종이 안쪽 선
+    assert not band_continues_cover_at_corners(lab, inner, "top", paper, px_per_mm)

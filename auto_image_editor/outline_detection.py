@@ -65,6 +65,13 @@ BAND_PAPER_RANGE_MM = (3.0, 10.0)
 BAND_COVER_RANGE_MM = (2.0, 6.0)
 # 색을 재는 영역의 최소 픽셀 수
 BAND_MIN_PIXELS = 30
+# 두 외곽 사이 띠가 덮개인지 모서리에서 확인 (2026-11-07, 덮개 색 그라데이션): 띠의 모서리 쪽 끝(변 바깥 2~6mm, 모서리에서 변을 따라 3~10mm)과
+# 이웃 변 바로 바깥(같은 모서리)이 이만큼(ΔE) 안으로 같고, 띠가 종이보다 그 덮개에 이 비율만큼 더 가까우면 덮개가 모서리를 돌아 이어지는 것이다.
+# 덮개 색이 이미지 위치에 따라 크게 바뀌면(그라데이션) 띠 전체의 색만으로는 종이와 구별되지 않았다 (밝아진 덮개를 종이로 보고 덮개 14~120mm를 남긴 채 완료)
+CORNER_PATCH_OUT_MM = (2.0, 6.0)
+CORNER_PATCH_ALONG_MM = (3.0, 10.0)
+CORNER_COVER_MATCH_DELTA_E = 5.0
+CORNER_COVER_MATCH_RATIO = 0.6
 # 안쪽 사각형 판정 (지금 방식이 종이 안의 큰 그림·표를 문서로 찾음): 외곽 모형이 세 변 이상에서 지금 방식보다 1mm 넘게 바깥이고
 # (나머지 변은 1mm 안으로 같음. 그림이 그 변의 종이 끝까지 닿은 경우), 다른 변마다 지금 방식 변 바로 바깥 띠(0.5~3mm)의 픽셀 중
 # 이 비율 넘게 '외곽 모형 변 바로 안쪽(1~4mm)의 종이 색'이고 덮개 색인 픽셀은 이 비율 이하면, 지금 방식 변 너머로 같은 종이가
@@ -349,6 +356,56 @@ def band_verdict(band: np.ndarray, paper: np.ndarray, cover: np.ndarray | None) 
     if to_cover <= BAND_MATCH_DELTA_E and to_cover <= BAND_MATCH_RATIO * to_paper:
         return "cover"
     return "unknown"
+
+
+def outward_normal(start: np.ndarray, end: np.ndarray, center: np.ndarray) -> np.ndarray:
+    """start → end 변의 사각형 바깥쪽 단위 법선."""
+    direction = (end - start) / max(np.linalg.norm(end - start), 1e-9)
+    normal = np.array([direction[1], -direction[0]])
+    return normal if normal @ ((start + end) / 2 - center) > 0 else -normal
+
+
+def corner_patch(corner: np.ndarray, along: np.ndarray, outward: np.ndarray, px_per_mm: float, shape: tuple) -> np.ndarray:
+    """모서리에서 변을 따라 CORNER_PATCH_ALONG_MM, 변 바깥으로 CORNER_PATCH_OUT_MM 떨어진 작은 사각형 마스크 (이미지 밖은 빠짐)."""
+    near, far = (value * px_per_mm for value in CORNER_PATCH_ALONG_MM)
+    inner, outer = (value * px_per_mm for value in CORNER_PATCH_OUT_MM)
+    polygon = np.array([corner + along * near + outward * inner, corner + along * far + outward * inner,
+                        corner + along * far + outward * outer, corner + along * near + outward * outer])
+    return polygon_to_mask(polygon, shape) > 0
+
+
+def band_continues_cover_at_corners(lab: np.ndarray, quad: np.ndarray, side: str, paper: np.ndarray, px_per_mm: float) -> bool:
+    """변(side) 바로 바깥 띠가 두 모서리에서 이웃 변 바로 바깥의 덮개와 같은 색으로 이어지는지 (띠가 덮개인지).
+
+    모서리마다 띠의 모서리 쪽 끝과 이웃 변 바깥(같은 모서리)의 색을 견준다. 잴 수 있는 모서리(두 곳 모두 이미지 안)가 하나 이상이고,
+    잰 모서리 모두에서 두 곳이 CORNER_COVER_MATCH_DELTA_E 안으로 같고 띠가 종이(paper)보다 그 덮개에 더 가까워야 한다.
+    띠가 종이이면(같은 종이가 변 너머로 이어짐) 이웃 변 바깥 덮개와 색이 달라 이어지지 않는다.
+    """
+    shape = lab.shape[:2]
+    center = quad.mean(axis=0)
+    first, second = CORNERS_OF_SIDE[side]
+    side_out = outward_normal(quad[first], quad[second], center)
+    measured = 0
+    for corner_index, other_index in ((first, second), (second, first)):
+        corner = quad[corner_index]
+        along = (quad[other_index] - corner) / max(np.linalg.norm(quad[other_index] - corner), 1e-9)
+        neighbor = next(name for name, ends in CORNERS_OF_SIDE.items() if name != side and corner_index in ends)
+        neighbor_other = [index for index in CORNERS_OF_SIDE[neighbor] if index != corner_index][0]
+        neighbor_along = (quad[neighbor_other] - corner) / max(np.linalg.norm(quad[neighbor_other] - corner), 1e-9)
+        neighbor_out = outward_normal(quad[corner_index], quad[neighbor_other], center)
+        band_patch = corner_patch(corner, along, side_out, px_per_mm, shape)
+        cover_patch = corner_patch(corner, neighbor_along, neighbor_out, px_per_mm, shape)
+        # CASE: 이 모서리의 띠나 이웃 덮개가 이미지 밖이라 잴 수 없음 → 다른 모서리로
+        if band_patch.sum() < BAND_MIN_PIXELS or cover_patch.sum() < BAND_MIN_PIXELS:
+            continue
+        measured += 1
+        band_color = np.median(lab[band_patch], axis=0)
+        to_cover = float(np.linalg.norm(band_color - np.median(lab[cover_patch], axis=0)))
+        to_paper = float(np.linalg.norm(band_color - paper))
+        # CASE: 이 모서리에서 띠가 이웃 덮개와 다르거나 종이 쪽에 더 가까움 → 덮개로 이어진다고 볼 수 없다
+        if to_cover > CORNER_COVER_MATCH_DELTA_E or to_cover > CORNER_COVER_MATCH_RATIO * to_paper:
+            return False
+    return measured > 0
 
 
 def invisible_sides_with_text_beyond(fit: OutlineFit, work_bgr: np.ndarray, px_per_mm: float) -> list:
@@ -642,6 +699,11 @@ def compare_with_base(outline: PaperDetection, base: PaperDetection, work_bgr: n
         if band_mask.sum() >= BAND_MIN_PIXELS and paper_mask.sum() >= BAND_MIN_PIXELS:
             cover = np.median(lab[cover_mask], axis=0) if cover_mask.sum() >= BAND_MIN_PIXELS else None
             verdict = band_verdict(np.median(lab[band_mask], axis=0), np.median(lab[paper_mask], axis=0), cover)
+        # CASE: 외곽 모형 변이 안쪽인데 띠 색만으로는 덮개라고 할 수 없음 → 모서리에서 띠가 이웃 변 바깥 덮개로 이어지는지 본다
+        # (덮개 색 그라데이션으로 밝아진 덮개가 종이 색에 가까워진 경우)
+        if verdict not in ("shadow", "cover") and not outline_outer and paper_mask.sum() >= BAND_MIN_PIXELS:
+            if band_continues_cover_at_corners(lab, outline_quad, name, np.median(lab[paper_mask], axis=0), px_per_mm):
+                verdict = "cover"
         inner_right = verdict in ("shadow", "cover")
         # 지금 방식이 겹친 문서를 의심했으면 바깥 띠가 종이 색이어도 다른 종이일 수 있어 바깥 변이 맞다고 보지 않는다
         outer_right = verdict == "paper" and not base.overlap_suspected

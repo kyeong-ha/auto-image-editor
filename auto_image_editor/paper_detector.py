@@ -128,6 +128,8 @@ class PaperDetection:
     paper_color_from_edge: bool = False
     # 종이 모양·네 변을 외곽 모형(outline_model)으로 찾았는지 (확실하다고 나온 사각형을 썼음)
     outline_fitted: bool = False
+    # 실제 종이 끝을 따라 종이 모양을 바꾼 심하게 울퉁불퉁한 변 이름들 (rough_edges.follow_rough_edges)
+    rough_sides: tuple = ()
 
     def corrected_lab(self, work_bgr: np.ndarray) -> np.ndarray:
         """작업 이미지(BGR)를 Lab으로 바꾸고, 고르지 않은 조명을 문서 찾기 때와 같게 평평하게 고친다."""

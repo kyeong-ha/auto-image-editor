@@ -27,6 +27,7 @@ from .angle_selector import AngleDecision
 from .content_detector import detect_content_points
 from .crop_planner import CropPlan, RotatedFrame, make_rotated_frame, plan_crop
 from .edge_bands import extend_over_printed_bands
+from .rough_edges import follow_rough_edges
 from .geometry import compose_affine, invert_affine, rotation_about, transform_points, translation
 from .image_io import LoadedImage, read_image
 from .numbering_reader import NumberingReader, NumberingResult, bottom_right_area, find_numbering
@@ -290,6 +291,9 @@ def fill_missing_corners(detection: PaperDetection, paper_angle_deg: float, px_p
         flap_side = float(depth_map[part].max()) >= FLAP_SIDE_MIN_DEPTH_MM and is_triangle_like(
             upright[depth_map[ys, xs] >= MISSING_CORNER_MIN_DEPTH_MM])
         corner_valid = all(detection.sides.get(side) is not None and detection.sides[side].valid for side in corner_sides[nearest_corner])
+        # CASE: 그 꼭짓점에서 만나는 변이 울퉁불퉁한 변 → 빈 곳은 종이 끝이 들어간 곳이라 채우지 않는다 (요구사항 2026-11-07: 덮개를 줄인다)
+        if any(side in detection.rough_sides for side in corner_sides[nearest_corner]):
+            continue
         # CASE: 그 꼭짓점에서 만나는 두 변 중 하나라도 곧은 변으로 찾지 못함 (문서가 이미지 끝에 걸려 그 변을 이미지 끝으로 대신한 경우 등)
         #       → 꼭짓점 위치를 믿을 수 없고, 빈 곳이 이미지 끝과 종이 사이의 여백일 수 있어 채우지 않는다.
         #       단, 뾰족한 덮개 옆 빈 곳이고 그 꼭짓점이 이미지 안쪽(이미지 끝에서 2mm 넘게)이면 덮개 끝을 변으로 쓴 것이라 채운다
@@ -571,6 +575,12 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     if moved_bands:
         moved_text = ", ".join(f"{angle_selector.SIDE_NAMES_KO[side]} {distance:.1f}mm" for side, distance in moved_bands.items())
         result.notes.append(f"종이 끝의 어두운 띠(복사본 띠 등)를 종이로 보아 남김 ({moved_text})")
+    # 심하게 울퉁불퉁한 변은 종이 모양이 실제 종이 끝을 따르게 해, 자르기가 덮개는 줄이고 내용은 남기게 한다 (요구사항 2026-11-07)
+    detection, rough_sides = follow_rough_edges(detection, work_bgr, work_px_per_mm)
+    # CASE: 울퉁불퉁한 변이 있음 → 결과 '참고'에 남긴다
+    if rough_sides:
+        rough_text = ", ".join(f"{angle_selector.SIDE_NAMES_KO[side]} {depth:.1f}mm" for side, depth in rough_sides.items())
+        result.notes.append(f"울퉁불퉁한 종이 끝을 따라 덮개를 줄여 자름 ({rough_text})")
 
     # 4. 기울기 기준 정하기
     # CASE: 외곽 모형으로 외곽을 찾음 → 그 기울기 (더 나란한 두 변의 평균)
