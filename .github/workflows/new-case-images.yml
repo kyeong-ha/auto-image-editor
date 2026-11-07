@@ -1,0 +1,68 @@
+# 새 케이스(덮개 색 그라데이션·심하게 울퉁불퉁한 변) 합성 이미지를 Windows에서 시험할 수 있게 결과물(Artifacts)로 올린다 (2026-11-07)
+# - 로컬 Linux에서 1,200장으로 시험한 세트(시드 911~916)와 같은 시드·번호로, 세트마다 12장(문제 사례와 맞는 사례)을 다시 만든다.
+#   글꼴(DejaVu·문천역 정흑체)이 로컬 생성 환경과 같아 같은 이미지가 나온다 (로그의 md5로 확인).
+# - Artifacts 저장 용량(무료 한도 500MB)을 넘지 않도록 72장(약 116MB)만 올리고 7일 보관한다.
+# - 모두 합성 이미지다. 실제 스캔 이미지는 사용하지 않는다.
+name: 새 케이스 시험 이미지 (Windows 시험용)
+
+on:
+  push:
+    branches: [wip/model-v2]
+    paths: [".github/workflows/new-case-images.yml"]
+  workflow_dispatch:
+
+jobs:
+  new-case-images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: 글꼴과 라이브러리 설치
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q fonts-dejavu-core fonts-dejavu-extra fonts-wqy-zenhei
+          python -m pip install -r requirements-dev.txt
+
+      - name: 새 케이스 이미지 만들기 (세트마다 12장)
+        run: |
+          # 세트 이름, 시드, 옵션, 이미지 번호들을 받아 그 번호의 이미지만 만든다 (번호마다 난수가 따로라 같은 이미지가 나온다)
+          make_set() {
+            name=$1; seed=$2; mode=$3; shift 3
+            for index in "$@"; do
+              python -m tools.make_synthetic --out new-cases/$name --count 1 --start $index --seed $seed $mode > /dev/null
+            done
+          }
+          make_set grad_normal_911 911 "--cover-gradient" 0 1 2 3 4 8 9 22 39 62 121 253
+          make_set grad_hard_912 912 "--hard --cover-gradient" 0 1 2 3 8 9 11 21 24 25 41 44
+          make_set grad_mino_913 913 "--mino --cover-gradient" 0 1 2 3 4 5 6 12 34 41 44 61
+          make_set rough_normal_914 914 "--rough-edges" 0 1 2 3 4 5 6 11 12 13 20 22
+          make_set rough_hard_915 915 "--hard --rough-edges" 0 1 2 3 4 5 8 10 11 13 22 23
+          make_set grad_rough_916 916 "--cover-gradient --rough-edges" 0 1 2 3 4 5 8 10 11 12 28 30
+          cd new-cases && find . -name "*.jpg" | sort | xargs md5sum
+
+      - name: 설명 파일
+        run: |
+          cat > new-cases/README.txt <<'TXT'
+          새 케이스 시험 이미지 (합성, 2026-11-07)
+          - grad_*  : 덮개(여백) 색이 크게 바뀌는 그라데이션 (한 방향 밝기 / 다른 색으로 / 원형 / 종이 색에 가까워짐)
+          - rough_* : 문서의 2~4개 변이 심하게(1.5~5mm) 울퉁불퉁함
+          - grad_rough : 둘 다
+          - normal: 보통 문서, hard: 어려운 상황 겹침, mino: 미농지
+          세트마다 12장: 지금 main 코드가 틀리는 사례(완료인데 틀림·검수필요)와 맞는 사례를 섞었다.
+          sample_XXX.json 은 정답(종이 모양·글자·넘버링 위치)이다. 프로그램으로 폴더를 처리해 결과를 보면 된다.
+          TXT
+
+      - name: 결과물 올리기
+        uses: actions/upload-artifact@v4
+        with:
+          name: new-case-images
+          path: new-cases
+          retention-days: 7
