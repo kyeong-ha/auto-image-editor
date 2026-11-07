@@ -1,9 +1,9 @@
-"""글자(내용) 찾기 보조 함수 테스트: 외딴 점 지우기, 비스듬한 직선 커널."""
+"""글자(내용) 찾기 보조 함수 테스트: 외딴 점 지우기, 비스듬한 직선 커널, 종이 끝 테두리 띠 잉크 지우기, 밝은 가장자리 띠 제외."""
 
 import cv2
 import numpy as np
 
-from auto_image_editor.content_detector import make_line_kernel, remove_isolated_specks
+from auto_image_editor.content_detector import detect_content_points, make_line_kernel, remove_edge_rim_ink, remove_isolated_specks
 
 PX_PER_MM = 150 / 25.4
 SPECK_AREA_PX = 0.3 * PX_PER_MM ** 2
@@ -74,3 +74,61 @@ def test_line_kernel_handles_vertical_direction():
     line = np.zeros((60, 60), dtype=np.uint8)
     cv2.line(line, (30, 0), (31, 59), 255, 1)
     assert cv2.countNonZero(cv2.morphologyEx(line, cv2.MORPH_OPEN, kernel)) > 0
+
+
+def paper_with_cover(height: int = 400, width: int = 300, margin: int = 40) -> np.ndarray:
+    """가운데 직사각형 종이(255)와 둘레 덮개(0)로 된 종이 마스크를 만든다."""
+    paper = np.zeros((height, width), dtype=np.uint8)
+    paper[margin:height - margin, margin:width - margin] = 255
+    return paper
+
+
+def test_ink_only_along_paper_edge_is_removed():
+    """종이 끝을 따라 이어진 변색 띠(종이 끝에서 2.5mm 안에만 있음)는 글자로 보지 않는다."""
+    paper = paper_with_cover()
+    ink = np.zeros_like(paper)
+    ink[43:47, 60:240] = 255  # 위 변을 따라 이어진 가는 띠 (종이 끝에서 0.5~1.2mm)
+    ink[150:170, 120:180] = 255  # 가운데 글자
+    result = remove_edge_rim_ink(ink, paper, PX_PER_MM)
+    assert result[43:47, 60:240].sum() == 0
+    assert result[150:170, 120:180].all()
+
+
+def test_rim_ink_next_to_inner_content_is_kept():
+    """종이 끝까지 닿은 괘선은 안쪽 부분 가까이(1mm 안)의 띠 부분이 남아 종이 끝까지의 내용으로 지켜진다."""
+    paper = paper_with_cover()
+    ink = np.zeros_like(paper)
+    ink[100:300, 44:47] = 255  # 왼쪽 변을 따라 이어진 띠 (종이 끝에서 0.7~1.2mm)
+    ink[200:203, 44:200] = 255  # 종이 끝에서 안쪽으로 들어가는 괘선
+    result = remove_edge_rim_ink(ink, paper, PX_PER_MM)
+    assert result[200:203, 44:200].all()  # 괘선은 종이 끝까지 그대로
+    assert result[100:150, 44:47].sum() == 0  # 괘선에서 먼 띠는 지워짐
+
+
+def test_image_border_is_not_treated_as_paper_edge():
+    """이미지 끝에 걸린 종이에서 이미지 테두리 가까이의 글자는 종이 끝 띠로 보지 않는다."""
+    paper = np.zeros((400, 300), dtype=np.uint8)
+    paper[40:360, 0:260] = 255  # 왼쪽이 이미지 끝에 걸린 종이
+    ink = np.zeros_like(paper)
+    ink[150:170, 2:6] = 255  # 이미지 테두리 바로 옆 글자 조각
+    result = remove_edge_rim_ink(ink, paper, PX_PER_MM)
+    assert result[150:170, 2:6].all()
+
+
+def test_lighter_band_than_paper_is_not_read_as_shadow():
+    """종이보다 밝은 가장자리 띠(배접지·라벨) 안의 글자는 내용으로 보지 않고, 종이보다 어두운 띠(그림자) 안의 글자는 내용으로 본다."""
+    height, width = 400, 300
+    paper = paper_with_cover(height, width, margin=60)
+    band = np.zeros_like(paper)
+    band[60:340, 245:258] = 255  # 오른쪽 변 바로 바깥 2mm 띠
+    for band_value, expect_band_text in ((235, False), (120, True)):
+        image = np.full((height, width, 3), 90, dtype=np.uint8)  # 덮개
+        image[paper > 0] = 190  # 종이
+        image[band > 0] = band_value  # 띠: 배접지(밝음) 또는 그림자(어두움)
+        image[100:300, 80:160] = 190
+        image[150:160, 100:140] = 30  # 종이 가운데 글자
+        image[200:212, 249:255] = 20  # 띠 안의 글자 조각
+        component = cv2.bitwise_or(paper, band)
+        points = detect_content_points(image, paper, {"right": band}, 0.0, PX_PER_MM, component)
+        reaches_band = points[:, 0].max() > 246
+        assert reaches_band == expect_band_text, f"띠 밝기 {band_value}"

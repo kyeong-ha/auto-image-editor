@@ -8,6 +8,9 @@
 - 종이 바로 바깥 띠(종이 위까지 걸친 그림자 등) 안의 글자는, 변을 따라 길게 이어지는 그림자와 구별하기 위해
   변 기울기대로 비스듬히 놓은 긴 직선 커널로 찾는다.
 - 종이 결·찢어진 보풀·얼룩 같은 작고 외딴 점은 글자로 보지 않는다 (여백을 남기는 원인).
+- 종이 끝 테두리 띠(2.5mm)에만 있는 잉크(변색된 종이 끝·물결 진 끝·닳은 끝)는 글자로 보지 않는다.
+  더 안쪽 잉크에서 1mm 안에 있는 띠 잉크(종이 끝까지 닿은 괘선, 종이 끝 가까이 놓인 글자의 획)는 남긴다 (2026-11-07 실제 스캔 시험).
+- 종이보다 뚜렷이 밝은 가장자리 띠(배접지·대지·라벨)는 종이 위 그림자가 아니므로 그 띠의 잉크는 글자로 보지 않는다.
 - 그림·사진처럼 넓게 칠해진 영역은 가는 획이 아니라 블랙햇으로 잡히지 않으므로, 종이 색과 크게 다른 넓은 영역도 내용으로 본다
   (종이 끝까지 닿은 그림이 종이 끝을 살짝 잘라 내는 자르기 때문에 잘리지 않도록. 2026-11-01).
 - 결과는 원본 작업 좌표의 볼록 껍질 점들이다. 어떤 각도로 돌려도 글자를 감싸는 상자는
@@ -15,6 +18,8 @@
 """
 
 from __future__ import annotations
+
+import math
 
 import cv2
 import numpy as np
@@ -33,6 +38,8 @@ COLOR_PAPER_CAP = 10
 BAND_INK_COVER_GAP_MM = 0.3
 # 단, 종이 안쪽 잉크와 이 거리(mm) 안으로 이어지면 종이 끝까지 이어진 내용(끝이 잘린 표 선·글자)으로 보고 남긴다
 BAND_INK_LINK_MM = 0.5
+# 가장자리 띠의 밝기 중앙값이 종이보다 이만큼(0~255) 넘게 밝으면 그림자가 아니라 배접지·대지·라벨 등으로 본다 (그림자는 종이보다 어둡다)
+BAND_LIGHTER_THAN_PAPER = 10.0
 
 # 작고 외딴 점: 이보다 작고(mm²) 주변 SPECK_GAP_MM 안에 점이 아닌 잉크가 없으면 글자로 보지 않는다
 SPECK_MAX_AREA_MM2 = 0.3
@@ -95,6 +102,58 @@ def remove_isolated_specks(
 
 # 울퉁불퉁한 변의 종이 끝 띠에서 종이 밖(덮개)에 이 거리(mm) 안으로 닿은 잉크 덩어리는 종이 이빨로 보고 지운다
 ROUGH_INK_COVER_GAP_MM = 0.5
+
+# 종이 끝 테두리 띠: 종이 끝에서 이 거리(mm) 안의 잉크는 종이 끝의 결(변색된 테두리·물결 진 끝·닳은 끝)로 본다
+# (실제 오래된 종이는 끝이 1~2mm 폭으로 어둡게 변색되거나 조금씩 물결 져 있어, 종이 끝을 따라 가는 잉크처럼 잡힌다. 2026-11-07 실제 스캔 시험:
+#  1.5mm로는 2mm 폭 변색 띠가 남아 2.5mm로 정함)
+EDGE_RIM_MM = 2.5
+# 단, 띠 밖(더 안쪽) 잉크와 이 거리(mm) 안에 있는 띠 잉크는 그 내용의 일부(종이 끝 가까이 놓인 글자의 떨어진 획)로 보고 남긴다
+EDGE_RIM_LINK_MM = 1.0
+
+
+def remove_edge_rim_ink(ink: np.ndarray, paper_mask: np.ndarray, px_per_mm: float) -> np.ndarray:
+    """종이 끝 테두리 띠(종이 끝에서 EDGE_RIM_MM 안)의 잉크 중, 더 안쪽 잉크에서 이어져 나오지 않은 픽셀을 지운다.
+
+    띠 잉크를 남기는 경우는 둘이다.
+    - 더 안쪽 잉크에서 종이 끝 쪽으로만(종이 끝까지 거리가 줄어드는 쪽으로만) 이어져 나온 픽셀:
+      종이 끝까지 곧게(또는 비스듬히) 닿은 괘선·글자 획은 끝까지 남는다.
+      종이 끝과 나란히 달리는 변색 띠는 같은 거리로만 이어지므로, 괘선과 붙어 있어도 붙은 곳 말고는 지워진다.
+    - 더 안쪽 잉크에서 곧은 거리로 EDGE_RIM_LINK_MM 안의 픽셀: 종이 끝 가까이 놓인 글자의 떨어진 획
+    종이 끝은 종이 영역의 바깥 경계만 본다 (종이 안의 구멍 둘레나 이미지 끝에 걸린 종이의 이미지 테두리는 종이 끝이 아니다).
+    """
+    # CASE: 잉크가 없음 → 그대로
+    if not ink.any():
+        return ink
+    # 종이 안의 구멍(그림·검정 영역 등)을 메워 바깥 경계만 남긴다
+    outer_paper = np.zeros_like(paper_mask)
+    contours, _ = cv2.findContours((paper_mask > 0).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cv2.drawContours(outer_paper, contours, -1, 255, thickness=cv2.FILLED)
+    # 종이 끝에서 떨어진 거리 (이미지 테두리는 종이 끝으로 치지 않는다: 거리 변환은 이미지 안의 0 픽셀만 기준으로 삼는다)
+    distance = cv2.distanceTransform((outer_paper > 0).astype(np.uint8), cv2.DIST_L2, 5)
+    rim_px = EDGE_RIM_MM * px_per_mm
+    rim = distance <= rim_px
+    rim_ink = rim & (ink > 0)
+    # CASE: 종이 끝 띠에 잉크가 없음 → 그대로
+    if not rim_ink.any():
+        return ink
+    deep_ink = ((ink > 0) & ~rim).astype(np.uint8) * 255
+    # 안쪽 잉크에서 종이 끝 쪽으로만 이어 간다: 거리 1픽셀 층마다 바깥쪽으로 한 층씩, 바로 안쪽 층에서 이어진 픽셀만 더한다
+    # (같은 층 안에서 옆으로 퍼지지 않으므로 종이 끝과 나란한 띠는 따라가지 않는다)
+    reached = deep_ink.copy()
+    step_kernel = np.ones((3, 3), np.uint8)
+    levels = np.floor(distance).astype(np.int32)
+    for level in range(int(math.floor(rim_px)), -1, -1):
+        layer_ink = rim_ink & (levels == level)
+        # CASE: 이 층에 잉크가 없음 → 다음 층
+        if not layer_ink.any():
+            continue
+        reached[layer_ink & (cv2.dilate(reached, step_kernel) > 0)] = 255
+    # 안쪽 잉크에서 곧은 거리로 EDGE_RIM_LINK_MM 안
+    link_size = max(3, int(round(EDGE_RIM_LINK_MM * px_per_mm)) * 2 + 1)
+    deep_near = cv2.dilate(deep_ink, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (link_size, link_size))) > 0
+    result = ink.copy()
+    result[rim_ink & ~deep_near & (reached == 0)] = 0
+    return result
 
 
 def remove_ink_touching(ink: np.ndarray, forbidden: np.ndarray, rescue: np.ndarray | None = None) -> np.ndarray:
@@ -208,6 +267,8 @@ def detect_content_points(
         touch_size = max(3, int(round(ROUGH_INK_COVER_GAP_MM * px_per_mm)) * 2 + 1)
         cover_near = cv2.dilate((paper_mask == 0).astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (touch_size, touch_size)))
         ink_original = remove_ink_touching(ink_original, cv2.bitwise_and(cover_near, rough_zone))
+    # 종이 끝 테두리 띠 안에만 있는 잉크(변색된 종이 끝·물결 진 끝·닳은 끝)는 글자로 보지 않는다
+    ink_original = remove_edge_rim_ink(ink_original, paper_mask, px_per_mm)
     ink = cv2.warpAffine(ink_original, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
 
     # 덩어리 바깥(여백)과 그 둘레 0.3mm: 가장자리 띠에서 여기에 닿은 잉크는 글자가 아니다.
@@ -223,7 +284,11 @@ def detect_content_points(
 
     # 종이 바로 바깥 띠(그림자 등) 안의 글자: 그림자는 변을 따라 길게 이어지므로 변 방향 긴 커널로 닫으면 그림자는 남고 글자만 빠진다
     height, width = gray.shape
+    paper_gray = float(np.median(gray[paper_inner > 0])) if paper_inner.any() else None
     for side, band_mask in edge_band_masks.items():
+        # CASE: 띠가 종이보다 뚜렷이 밝음 → 종이 위에 걸친 그림자가 아니다 (배접지·대지·라벨 등). 이 띠의 잉크는 글자로 보지 않는다
+        if paper_gray is not None and band_mask.any() and float(np.median(gray[band_mask > 0])) > paper_gray + BAND_LIGHTER_THAN_PAPER:
+            continue
         # 종이 영역을 줄인 폭만큼 띠를 안쪽으로 넓혀, 그림자 경계에 걸친 글자 끝도 놓치지 않게 한다
         band_original = cv2.dilate(band_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_size * 2 + 1, erode_size * 2 + 1)))
         band_rows = np.where(band_original.any(axis=1))[0]
