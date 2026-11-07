@@ -321,3 +321,23 @@ def test_gradient_cover_band_is_seen_as_cover_at_corners():
     assert band_continues_cover_at_corners(lab, quad, "top", paper, px_per_mm)
     inner = np.array([[150, 500], [850, 500], [850, 1100], [150, 1100]], dtype=np.float64)  # 위 변이 종이 안쪽 선
     assert not band_continues_cover_at_corners(lab, inner, "top", paper, px_per_mm)
+
+
+def test_paper_teeth_on_light_cover_are_not_content():
+    """밝은 덮개 사이로 튀어나온 갈색 종이 이빨은 울퉁불퉁한 종이 끝 띠 안에서 덮개에 닿아 글자로 보지 않고,
+    종이 끝 가까이(덮개에 닿지 않음)의 글자는 글자로 본다 (2026-11-07, 직접 만든 이미지)."""
+    from auto_image_editor.content_detector import detect_content_points
+
+    px_per_mm = 150 / 25.4
+    image = np.full((600, 600, 3), (225, 228, 230), dtype=np.uint8)  # 밝은 회색 덮개
+    paper = np.zeros((600, 600), dtype=np.uint8)
+    paper[100:500, 100:450] = 255
+    for y in range(110, 490, 12):  # 오른쪽 변에 폭 1mm 남짓 이빨이 2~3mm 튀어나옴
+        paper[y:y + 6, 450:450 + 12 + (y % 5)] = 255
+    image[paper > 0] = (70, 110, 150)  # 갈색 종이 (BGR)
+    cv2.rectangle(image, (380, 300), (436, 312), (20, 20, 20), -1)  # 종이 끝 2mm 안쪽 글자
+    cv2.rectangle(image, (150, 150), (300, 162), (20, 20, 20), -1)  # 본문 글자
+    zone = np.zeros_like(paper)
+    zone[90:510, 430:480] = 255  # 오른쪽 변의 종이 끝 띠
+    points = detect_content_points(image, paper, {}, 0.0, px_per_mm, rough_zone=zone)
+    assert len(points) and 430 <= points[:, 0].max() < 445

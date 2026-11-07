@@ -93,6 +93,10 @@ def remove_isolated_specks(
     return result
 
 
+# 울퉁불퉁한 변의 종이 끝 띠에서 종이 밖(덮개)에 이 거리(mm) 안으로 닿은 잉크 덩어리는 종이 이빨로 보고 지운다
+ROUGH_INK_COVER_GAP_MM = 0.5
+
+
 def remove_ink_touching(ink: np.ndarray, forbidden: np.ndarray, rescue: np.ndarray | None = None) -> np.ndarray:
     """forbidden 영역에 한 픽셀이라도 닿은 잉크 덩어리를 통째로 지운다.
 
@@ -154,12 +158,15 @@ def detect_content_points(
     component_mask: np.ndarray | None = None,
     paper_lab: np.ndarray | None = None,
     work_lab: np.ndarray | None = None,
+    rough_zone: np.ndarray | None = None,
 ) -> np.ndarray:
     """문서 안 글자들을 감싸는 볼록 껍질 점들(원본 작업 좌표)을 돌려준다. 글자가 없으면 빈 배열.
 
     작업 이미지를 돌리지 않고 기울어진 원래 모습 그대로에서 잉크를 찾고, 잉크 표시만 바로 세운 좌표로 옮긴다.
     component_mask: 여백과 다른 색으로 잡힌 덩어리 (종이 + 그림자 등). 있으면 가장자리 띠 잉크 중 덩어리 바깥(여백)에 닿은 것을 뺀다
     paper_lab, work_lab: 종이 색과 작업 이미지의 Lab (조명을 평평하게 고친 것). 둘 다 있으면 넓게 칠해진 그림·사진 영역도 내용으로 본다
+    rough_zone: 울퉁불퉁한 변의 종이 끝 띠. 있으면 이 띠 안에서 종이 밖(덮개)에 0.5mm 안으로 닿은 잉크 덩어리를 지운다
+    (밝은 덮개 사이로 튀어나온 어두운 종이 이빨이 글자처럼 보인다. 종이 끝 가까이의 글자는 덮개에 닿지 않아 남는다)
     """
     frame = make_rotated_frame(paper_mask.shape, paper_angle_deg)
     inverse_linear = np.linalg.inv(frame.matrix[:, :2])
@@ -196,6 +203,11 @@ def detect_content_points(
         color_blackhat = cv2.morphologyEx(capped, cv2.MORPH_BLACKHAT, ink_kernel)[pad:-pad, pad:-pad]
         dark |= color_blackhat.max(axis=2) > COLOR_INK_THRESHOLD
     ink_original = (dark & (paper_inner > 0)).astype(np.uint8) * 255
+    # CASE: 울퉁불퉁한 변이 있음 → 그 종이 끝 띠 안에서 덮개에 닿은 잉크 덩어리(종이 이빨)는 글자가 아니다
+    if rough_zone is not None:
+        touch_size = max(3, int(round(ROUGH_INK_COVER_GAP_MM * px_per_mm)) * 2 + 1)
+        cover_near = cv2.dilate((paper_mask == 0).astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (touch_size, touch_size)))
+        ink_original = remove_ink_touching(ink_original, cv2.bitwise_and(cover_near, rough_zone))
     ink = cv2.warpAffine(ink_original, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
 
     # 덩어리 바깥(여백)과 그 둘레 0.3mm: 가장자리 띠에서 여기에 닿은 잉크는 글자가 아니다.

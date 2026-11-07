@@ -27,7 +27,7 @@ from .angle_selector import AngleDecision
 from .content_detector import detect_content_points
 from .crop_planner import CropPlan, RotatedFrame, make_rotated_frame, plan_crop
 from .edge_bands import extend_over_printed_bands
-from .rough_edges import content_search_mask, follow_rough_edges
+from .rough_edges import follow_rough_edges
 from .geometry import compose_affine, invert_affine, rotation_about, transform_points, translation
 from .image_io import LoadedImage, read_image
 from .numbering_reader import NumberingReader, NumberingResult, bottom_right_area, find_numbering
@@ -606,10 +606,10 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     numbering = read_numbering(reader, full_bgr, mapping, detection.paper_mask, decision.angle_deg, work_px_per_mm, settings) or numbering
 
     # 6. 글자 영역
-    # 울퉁불퉁한 변의 종이 끝 띠 안에서는 종이를 조금 더 깎은 곳에서 찾는다 (덮개 사이로 튀어나온 가는 종이 이빨을 글자로 보지 않게)
+    # 울퉁불퉁한 변의 종이 끝 띠에서는 덮개에 닿은 잉크(덮개 사이로 튀어나온 가는 종이 이빨)를 글자로 보지 않는다
     content_points = detect_content_points(
-        work_bgr, content_search_mask(detection, work_px_per_mm), detection.edge_band_masks, decision.angle_deg, work_px_per_mm, detection.component_mask,
-        detection.paper_lab, detection.corrected_lab(work_bgr),
+        work_bgr, detection.paper_mask, detection.edge_band_masks, decision.angle_deg, work_px_per_mm, detection.component_mask,
+        detection.paper_lab, detection.corrected_lab(work_bgr), detection.rough_zone_mask,
     )
 
     # 7. 자를 영역

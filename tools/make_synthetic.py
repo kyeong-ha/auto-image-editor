@@ -786,6 +786,34 @@ def box_corners(box: tuple) -> list:
     return [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
 
 
+def visible_word_boxes(word_boxes: list, alpha: np.ndarray) -> list:
+    """글자 상자를 종이 모양(alpha) 안에 보이는 부분을 감싸는 상자로 줄인다. 보이는 부분이 없는 상자는 뺀다 (울퉁불퉁한 변용, 2026-11-07).
+
+    글자는 종이 이미지에 그린 뒤 종이 모양으로 잘라 내므로, 종이 끝이 들어간 곳에 걸린 글자의 종이 밖 부분은 스캔에 없다.
+    """
+    height, width = alpha.shape[:2]
+    visible = []
+    for box in word_boxes:
+        corners = np.asarray(box, dtype=np.float64)
+        x0, y0 = np.floor(corners.min(axis=0)).astype(int)
+        x1, y1 = np.ceil(corners.max(axis=0)).astype(int)
+        x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, width), min(y1, height)
+        # CASE: 상자가 종이 이미지 밖 → 뺀다
+        if x1 <= x0 or y1 <= y0:
+            continue
+        inside = alpha[y0:y1, x0:x1] > 0
+        # CASE: 상자 전체가 종이 안 → 그대로
+        if inside.all():
+            visible.append(box)
+            continue
+        rows = np.where(inside.any(axis=1))[0]
+        columns = np.where(inside.any(axis=0))[0]
+        # CASE: 보이는 부분이 있음 → 그 부분을 감싸는 상자 (없으면 뺀다)
+        if len(rows) and len(columns):
+            visible.append(box_corners((x0 + columns[0], y0 + rows[0], x0 + columns[-1] + 1, y0 + rows[-1] + 1)))
+    return visible
+
+
 def make_stamp_text(rng: random.Random) -> str:
     """넘버링 문자열을 만든다 (숫자 3~5자리, 가끔 -숫자 1자리)."""
     digit_count = rng.choice([3, 4, 4, 5])
@@ -1700,6 +1728,9 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
         center_x, center_y = stamp_box.mean(axis=0)
         numbering_hard = stamp_hidden or bool(x0 <= center_x <= x1 and y0 <= center_y <= y1)
 
+    # CASE: 울퉁불퉁한 변이 있음 → 들어간 곳에 걸린 글자는 종이 밖 부분이 보이지 않으므로, 정답 글자 상자를 보이는 부분으로 줄인다
+    if options.rough_sides:
+        word_boxes = visible_word_boxes(word_boxes, alpha)
     return PaperLayout(
         image=paper,
         alpha=fuzzy_alpha,

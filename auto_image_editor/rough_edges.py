@@ -50,9 +50,9 @@ ROUGH_MAX_OFFSET_MM = 7.0
 ROUGH_ZONE_INNER_MM = 1.0
 ROUGH_ZONE_OUTER_MM = 1.5
 ROUGH_ZONE_SEED_MM = 0.75
-# 글자 찾기에서는 종이 끝 띠 안 종이를 이만큼(mm) 더 깎는다: 덮개 사이로 튀어나온 가는 종이 이빨(폭 0.5~3mm)이
-# 덮개보다 어두우면(밝은 덮개 위 갈색 종이) 글자처럼 보여, 자르기가 덮개를 남겼다
-ROUGH_CONTENT_ERODE_MM = 1.5
+# 덮개 색 픽셀은 이 폭(mm)보다 가는 부분을 지운 뒤 바깥 덮개와 이어지는지 본다 (검은 덮개 가까이의 글자 획(0.2~0.4mm)이
+# 덮개 색으로 보여 덮개와 이어지면 글자가 종이에서 빠져 잘렸다. 가는 덮개 틈은 종이로 남지만, 거기 닿은 잉크는 글자 찾기에서 지운다)
+ROUGH_COVER_MIN_WIDTH_MM = 0.6
 
 
 def outward_normal(start: np.ndarray, end: np.ndarray, center: np.ndarray) -> np.ndarray:
@@ -182,6 +182,8 @@ def cover_in_zone(lab: np.ndarray, quad: np.ndarray, side: str, normal: np.ndarr
     cover_like = np.linalg.norm(colors - local_cover, axis=1) < np.linalg.norm(colors - paper, axis=1)
     candidate = np.zeros(shape, dtype=np.uint8)
     candidate[rows[cover_like], columns[cover_like]] = 255
+    thin_size = max(3, int(round(ROUGH_COVER_MIN_WIDTH_MM * px_per_mm)) | 1)
+    candidate = cv2.morphologyEx(candidate, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (thin_size, thin_size)))
     distance_out = (points - start) @ normal  # 변에서 바깥으로 떨어진 거리 (px)
     seed = np.zeros(shape, dtype=bool)
     near_outer = distance_out >= outer - ROUGH_ZONE_SEED_MM * px_per_mm
@@ -250,13 +252,3 @@ def follow_rough_edges(detection: PaperDetection, work_bgr: np.ndarray, px_per_m
         rough_zone_mask=zones,
     ), rough
 
-
-def content_search_mask(detection: PaperDetection, px_per_mm: float) -> np.ndarray:
-    """글자를 찾을 종이 영역: 울퉁불퉁한 변의 종이 끝 띠 안에서는 종이를 ROUGH_CONTENT_ERODE_MM 더 깎는다. 그런 변이 없으면 종이 모양 그대로."""
-    # CASE: 울퉁불퉁한 변이 없음
-    if detection.rough_zone_mask is None:
-        return detection.paper_mask
-    size = max(3, int(round(ROUGH_CONTENT_ERODE_MM * px_per_mm)) * 2 + 1)
-    eroded = cv2.erode(detection.paper_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size)))
-    zone = detection.rough_zone_mask
-    return cv2.bitwise_or(cv2.bitwise_and(detection.paper_mask, cv2.bitwise_not(zone)), cv2.bitwise_and(eroded, zone))
