@@ -1,6 +1,6 @@
-"""문서 외곽 모형 맞추기(outline_model) 검사 (2026-11-01 1단계, 11-02 빠른 판·전체 세트 그림자 평가에서 찾은 문제).
+"""2차 탐색 모델(second_search_model, 문서 외곽 맞추기) 검사 (2026-11-01 1단계, 11-02 빠른 판·전체 세트 그림자 평가에서 찾은 문제).
 
-지금 방식(paper_detector)이 외곽을 잘못 찾던 경우를 새 모형이 찾는지, 평범한 문서도 그대로 맞히는지 본다.
+1차 탐색 모델(first_search_model)이 외곽을 잘못 찾던 경우를 2차 탐색 모델이 찾는지, 평범한 문서도 그대로 맞히는지 본다.
 이미지는 실행할 때 만들고 저장소에 올리지 않는다.
 """
 
@@ -14,16 +14,16 @@ import pytest
 from auto_image_editor.crop_planner import make_rotated_frame
 from auto_image_editor.geometry import Line
 from auto_image_editor.image_io import read_image
-from auto_image_editor.outline_detection import band_verdict
-from auto_image_editor.outline_model import SideFit, fit_outline, lone_tilted_side, same_paper_outside, shadow_of
-from auto_image_editor.paper_detector import polygon_to_mask
+from auto_image_editor.search_model_choice import band_verdict
+from auto_image_editor.second_search_model import SideFit, run_second_search, lone_tilted_side, same_paper_outside, shadow_of
+from auto_image_editor.first_search_model import polygon_to_mask
 from auto_image_editor.pipeline import ScaleMapping, make_work_image
-from tools.evaluate_outline import side_extremes, signed_errors, truth_outline
+from tools.evaluate_search_models import side_extremes, signed_errors, truth_outline
 from tools.make_synthetic import SampleOptions, generate_sample, make_mino, random_hard_options, random_options, save_sample
 
 
 def outline_errors(options: SampleOptions, seed: int, tmp_path) -> tuple:
-    """합성 이미지를 만들어 새 모형으로 외곽을 맞추고, 정답과 변마다의 오차(mm)와 맞춘 결과를 돌려준다."""
+    """합성 이미지를 만들어 2차 탐색 모델로 외곽을 맞추고, 정답과 변마다의 오차(mm)와 맞춘 결과를 돌려준다."""
     image, truth = generate_sample(options, seed=seed)
     path = tmp_path / "sample.jpg"
     save_sample(image, truth, path, 92)
@@ -32,7 +32,7 @@ def outline_errors(options: SampleOptions, seed: int, tmp_path) -> tuple:
     work = make_work_image(loaded.bgr, loaded.dpi, 150)
     mapping = ScaleMapping(loaded.bgr.shape, work.shape)
     px_per_mm = loaded.dpi / 25.4 / mapping.factor
-    fit = fit_outline(work, px_per_mm)
+    fit = run_second_search(work, px_per_mm)
     # CASE: 사각형을 못 찾음 → 오차를 잴 수 없음
     if fit.quad is None:
         return None, fit
@@ -92,7 +92,7 @@ def options_from_set(set_seed: int, index: int, hard: bool = False, mino: bool =
     (93, 149, True, True),
 ], ids=["색있는덮개_바깥그림자", "검은덮개_스캐너띠", "미농지_조명으로갈린덮개", "미농지_작은종이_조명"])
 def test_outline_regressions_from_full_sets(set_seed, index, hard, mino, tmp_path):
-    """전체 세트 그림자 평가(2026-11-02)에서 지금 방식은 맞히고 외곽 모형이 틀렸던 문서: 확실하다고 낸다면 네 변 모두 정답과 1mm 안.
+    """전체 세트 그림자 평가(2026-11-02)에서 1차 탐색 모델은 맞히고 2차 탐색 모델이 틀렸던 문서: 확실하다고 낸다면 네 변 모두 정답과 1mm 안.
     - 색이 있는 덮개 위 다른 색 종이의 바깥 그림자: 그림자를 종이로 넣지 않는다 (덮개에 진 그림자도 그림자로 본다)
     - 검은 덮개 + 조금 밝은 스캐너 띠: 띠 색을 덮개로 보고 검은 덮개를 종이로 본 사각형을 쓰지 않는다
     - 미농지 + 조명으로 두 가지로 갈린 덮개 색: 밝은 쪽 덮개를 종이로 보고 이미지 끝까지 종이라고 한 사각형을 쓰지 않는다
@@ -100,7 +100,7 @@ def test_outline_regressions_from_full_sets(set_seed, index, hard, mino, tmp_pat
     """
     options, seed = options_from_set(set_seed, index, hard, mino)
     errors, fit = outline_errors(options, seed, tmp_path)
-    # CASE: 확실하지 않음 → 처리 흐름은 지금 방식을 쓰므로 괜찮다
+    # CASE: 확실하지 않음 → 처리 흐름은 1차 탐색 모델을 쓰므로 괜찮다
     if not fit.confident:
         return
     assert max(abs(value) for value in errors.values()) <= 1.0, errors
@@ -168,7 +168,7 @@ def test_band_between_two_outlines():
 
 def test_enclosed_by_paper_rule():
     """종이 여백에 둘러싸인 '종이 색이 아닌 영역'(그림)은 둘러싸였다고 보고, 외곽 끝까지 이어진 영역(덮개·틈)은 아니라고 본다."""
-    from auto_image_editor.outline_detection import enclosed_by_paper
+    from auto_image_editor.search_model_choice import enclosed_by_paper
 
     px_per_mm = 6.0
     lab = np.zeros((300, 300, 3), dtype=np.float32)
@@ -189,8 +189,8 @@ def test_printed_line_boundary_rule():
     (생성기 이미지는 운영체제 글꼴에 따라 달라져, 그리지 않고 직접 만든 이미지로 본다)"""
     from types import SimpleNamespace
 
-    from auto_image_editor.outline_detection import printed_line_boundary_sides
-    from auto_image_editor.paper_detector import to_lab
+    from auto_image_editor.search_model_choice import printed_line_boundary_sides
+    from auto_image_editor.first_search_model import to_lab
 
     px_per_mm = 150 / 25.4
     image = np.full((1300, 1000, 3), 244, dtype=np.uint8)  # 흰 덮개와 흰 종이 (거의 같은 색)
@@ -223,7 +223,7 @@ def test_printed_band_at_paper_edge_is_kept():
     """복사본처럼 종이 끝 안쪽이 고르게 진한 띠는 종이로 보아 띠 바깥 끝까지의 거리를 돌려주고,
     종이 끝에서 멀어질수록 옅어지는 그림자 띠는 그렇게 보지 않는다 (직접 만든 이미지)."""
     from auto_image_editor.edge_bands import printed_band_width_mm
-    from auto_image_editor.paper_detector import to_lab
+    from auto_image_editor.first_search_model import to_lab
 
     px_per_mm = 150 / 25.4
     cover = (160, 160, 158)
@@ -268,3 +268,76 @@ def test_neighbor_band_reaches_moved_corner():
     top_band[30:49, 100:351] = 255
     unchanged = slide_band_to_moved_corners(top_band, old_quad, "top", {"bottom": 20.0}, polygon_to_mask(new_quad, shape))
     assert np.array_equal(unchanged, cv2.bitwise_and(top_band, cv2.bitwise_not(polygon_to_mask(new_quad, shape))))
+
+
+def test_rough_edge_is_measured_and_told_apart():
+    """심하게 울퉁불퉁한 변은 실제 종이 끝을 따라 재어 울퉁불퉁하다고 보고, 곧은 변·홈 하나·종이 끝 가까이의 무늬는
+    울퉁불퉁하다고 보지 않는다 (2026-11-07, 직접 만든 이미지)."""
+    from auto_image_editor.first_search_model import to_lab
+    from auto_image_editor.rough_edges import measure_paper_edge, outward_normal, rough_profile
+
+    px_per_mm = 150 / 25.4
+    width, height = 1100, 1300
+    left, right, top, bottom = 150, 950, 150, 1150
+    columns = np.arange(left, right)
+    wave = (np.sin(columns / (40 * px_per_mm) * 2 * np.pi) + 0.6 * np.sin(columns / (23 * px_per_mm) * 2 * np.pi + 1.0))
+    depth_px = ((wave - wave.min()) / np.ptp(wave) * 4.0 * px_per_mm).astype(int)  # 위 변이 0~4mm 들어감
+    image = np.full((height, width, 3), (120, 125, 130), dtype=np.uint8)
+    image[top:bottom, left:right] = (240, 240, 236)
+    for offset, column in enumerate(columns):
+        image[top:top + depth_px[offset], column] = (120, 125, 130)
+    image[bottom - 60:bottom - 40, left + 300:left + 360] = (120, 125, 130)  # 아래 변 가까이 덮개 색 얼룩 하나 (홈처럼)
+    for x in range(left + 20, right - 20, 30):  # 왼쪽 변 안쪽 8.5mm에 빨간 점 줄 (돈봉투 마름모 무늬처럼)
+        cv2.circle(image, (left + int(8.5 * px_per_mm), top + 40 + (x - left)), 6, (40, 40, 200), -1)
+    image = cv2.GaussianBlur(image, (0, 0), 0.8)
+    lab = to_lab(image)
+    middle = top + 2.0 * px_per_mm  # 찾은 위 변: 울퉁불퉁한 끝의 가운데쯤 곧은 선
+    quad = np.array([[left, middle], [right, middle], [right, bottom], [left, bottom]], dtype=np.float64)
+    center = quad.mean(axis=0)
+    results = {}
+    for name, (first, second) in {"top": (0, 1), "right": (1, 2), "bottom": (2, 3), "left": (3, 0)}.items():
+        normal = outward_normal(quad[first], quad[second], center)
+        _, edges, _, _ = measure_paper_edge(lab, quad[first], quad[second], normal, px_per_mm)
+        results[name] = rough_profile(edges)
+    assert results["top"] is not None
+    assert 3.0 <= float(np.ptp(np.percentile(results["top"], [5, 95]))) <= 4.5
+    assert results["right"] is None and results["bottom"] is None and results["left"] is None
+
+
+def test_gradient_cover_band_is_seen_as_cover_at_corners():
+    """덮개가 위로 갈수록 밝아져 종이 색에 가까워짐: 찾은 종이 위 변 바깥 띠는 모서리에서 이웃 변 바깥 덮개와 이어지므로 덮개다.
+    같은 자리가 종이(위 변이 종이 안의 선)이면 이웃 변 바깥 덮개와 이어지지 않는다 (2026-11-07, 직접 만든 이미지)."""
+    from auto_image_editor.search_model_choice import band_continues_cover_at_corners
+    from auto_image_editor.first_search_model import to_lab
+
+    px_per_mm = 150 / 25.4
+    height, width = 1200, 1000
+    ramp = np.linspace(232, 120, height, dtype=np.float32)[:, None, None]  # 위쪽 덮개는 거의 흰색
+    image = np.repeat(np.repeat(ramp, width, axis=1), 3, axis=2)
+    image[300:1100, 150:850] = (244, 242, 236)  # 종이
+    lab = to_lab(np.clip(image, 0, 255).astype(np.uint8))
+    paper = np.median(lab[500:900, 300:700].reshape(-1, 3), axis=0)
+    quad = np.array([[150, 300], [850, 300], [850, 1100], [150, 1100]], dtype=np.float64)
+    assert band_continues_cover_at_corners(lab, quad, "top", paper, px_per_mm)
+    inner = np.array([[150, 500], [850, 500], [850, 1100], [150, 1100]], dtype=np.float64)  # 위 변이 종이 안쪽 선
+    assert not band_continues_cover_at_corners(lab, inner, "top", paper, px_per_mm)
+
+
+def test_paper_teeth_on_light_cover_are_not_content():
+    """밝은 덮개 사이로 튀어나온 갈색 종이 이빨은 울퉁불퉁한 종이 끝 띠 안에서 덮개에 닿아 글자로 보지 않고,
+    종이 끝 가까이(덮개에 닿지 않음)의 글자는 글자로 본다 (2026-11-07, 직접 만든 이미지)."""
+    from auto_image_editor.content_detector import detect_content_points
+
+    px_per_mm = 150 / 25.4
+    image = np.full((600, 600, 3), (225, 228, 230), dtype=np.uint8)  # 밝은 회색 덮개
+    paper = np.zeros((600, 600), dtype=np.uint8)
+    paper[100:500, 100:450] = 255
+    for y in range(110, 490, 12):  # 오른쪽 변에 폭 1mm 남짓 이빨이 2~3mm 튀어나옴
+        paper[y:y + 6, 450:450 + 12 + (y % 5)] = 255
+    image[paper > 0] = (70, 110, 150)  # 갈색 종이 (BGR)
+    cv2.rectangle(image, (380, 300), (436, 312), (20, 20, 20), -1)  # 종이 끝 2mm 안쪽 글자
+    cv2.rectangle(image, (150, 150), (300, 162), (20, 20, 20), -1)  # 본문 글자
+    zone = np.zeros_like(paper)
+    zone[90:510, 430:480] = 255  # 오른쪽 변의 종이 끝 띠
+    points = detect_content_points(image, paper, {}, 0.0, px_per_mm, rough_zone=zone)
+    assert len(points) and 430 <= points[:, 0].max() < 445

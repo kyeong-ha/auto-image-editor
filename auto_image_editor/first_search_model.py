@@ -1,4 +1,4 @@
-"""문서(종이) 영역 찾기.
+"""1차 탐색 모델: 문서(종이) 영역 찾기 (처리 흐름에서 늘 먼저 돈다. 2차 탐색 모델은 second_search_model.py).
 
 처리 순서:
 1. 여백(스캐너 덮개) 색 알아내기
@@ -126,8 +126,12 @@ class PaperDetection:
     shadow_anchor_note: str = ""
     # 그림·표 등이 종이 대부분을 차지해, 종이 색을 종이 끝 안쪽 띠에서 쟀는지
     paper_color_from_edge: bool = False
-    # 종이 모양·네 변을 외곽 모형(outline_model)으로 찾았는지 (확실하다고 나온 사각형을 썼음)
-    outline_fitted: bool = False
+    # 종이 모양·네 변을 2차 탐색 모델(second_search_model)로 찾았는지 (확실하다고 나온 사각형을 썼음)
+    found_by_second_search: bool = False
+    # 실제 종이 끝을 따라 종이 모양을 바꾼 심하게 울퉁불퉁한 변 이름들 (rough_edges.follow_rough_edges)
+    rough_sides: tuple = ()
+    # 울퉁불퉁한 변의 종이 끝 띠 (rough_edges.follow_rough_edges). 글자 찾기에서 이 띠 안 종이를 더 깎는다
+    rough_zone_mask: np.ndarray | None = None
 
     def corrected_lab(self, work_bgr: np.ndarray) -> np.ndarray:
         """작업 이미지(BGR)를 Lab으로 바꾸고, 고르지 않은 조명을 문서 찾기 때와 같게 평평하게 고친다."""
@@ -1375,7 +1379,7 @@ def paper_lab_from_bands(work_lab: np.ndarray, interior_lab: np.ndarray, sides: 
     return edge_lab, True
 
 
-def detect_paper(work_bgr: np.ndarray, px_per_mm: float, shadow_min_width_mm: float, shadow_anchor_below_score: float = 0.0) -> PaperDetection:
+def run_first_search(work_bgr: np.ndarray, px_per_mm: float, shadow_min_width_mm: float, shadow_anchor_below_score: float = 0.0) -> PaperDetection:
     """작업 이미지에서 종이를 찾는다.
 
     shadow_anchor_below_score: 종이·여백 색 차이 점수가 이보다 작으면(색으로는 종이를 가려내기 어려움) 한 변 그림자(경계선)를

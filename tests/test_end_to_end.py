@@ -4,6 +4,7 @@ import random
 
 import pytest
 
+from auto_image_editor.angle_selector import BASIS_SECOND_SEARCH
 from auto_image_editor.geometry import transform_points
 from auto_image_editor.image_io import read_image
 from auto_image_editor.numbering_reader import NumberingReader
@@ -90,8 +91,8 @@ def test_overlapping_documents_go_to_review(tmp_path, reader):
 def test_overlap_reaching_image_edge_goes_to_review(tmp_path, reader):
     """같은 색 두 번째 종이가 이미지 끝(스캐너 띠)까지 이어진 겹친 문서는 검수 대상이다 (2026-11-02 전체 세트 평가, hard 61번 세트 267번).
 
-    외곽 모형은 두 종이를 이미지 끝 변 하나로 둘러싼 사각형을 낼 수 있다. 색 차이가 충분한데 지금 방식이 확실하지 않으면
-    (이미지 끝에 많이 닿음) 외곽 모형의 이미지 끝 변은 덮개로 확인할 수 없어 지금 방식을 쓴다.
+    2차 탐색 모델은 두 종이를 이미지 끝 변 하나로 둘러싼 사각형을 낼 수 있다. 색 차이가 충분한데 1차 탐색 모델이 확실하지 않으면
+    (이미지 끝에 많이 닿음) 2차 탐색 모델의 이미지 끝 변은 덮개로 확인할 수 없어 1차 탐색 모델을 쓴다.
     """
     seed = 61 * 100000 + 267
     options = random_hard_options(267, random.Random(seed))
@@ -118,8 +119,8 @@ def words_inside_output(result, truth) -> bool:
 
 
 def test_large_picture_document_is_cropped_to_paper(tmp_path, reader):
-    """그림이 종이 대부분을 차지하고 위·왼쪽이 이미지 끝에 걸린 문서(새 세트 varied 107번 세트 274번): 지금 방식은 그림 테두리를
-    문서로 찾지만, 외곽 모형이 종이 외곽을 찾고 '지금 방식 변 너머로 같은 종이가 이어짐'을 확인해 종이 전체로 자른다 (2026-11-02)."""
+    """그림이 종이 대부분을 차지하고 위·왼쪽이 이미지 끝에 걸린 문서(새 세트 varied 107번 세트 274번): 1차 탐색 모델은 그림 테두리를
+    문서로 찾지만, 2차 탐색 모델이 종이 외곽을 찾고 '1차 탐색 모델의 변 너머로 같은 종이가 이어짐'을 확인해 종이 전체로 자른다 (2026-11-02)."""
     seed = 107 * 100000 + 274
     options = random_varied_options(274, random.Random(seed))
     image, truth = generate_sample(options, seed=seed)
@@ -132,8 +133,8 @@ def test_large_picture_document_is_cropped_to_paper(tmp_path, reader):
 
 
 def test_picture_with_sky_like_cover_is_cropped_to_paper(tmp_path, reader):
-    """그림 위쪽 하늘이 덮개와 같은 회색인 그림 문서(varied 107번 세트 114번, 2026-11-03 진단 세트 A): 지금 방식은 하늘 아래 산 부분만
-    문서로 찾지만, 하늘이 종이 여백에 둘러싸여 덮개일 수 없음을 확인해 외곽 모형의 종이 전체로 자른다."""
+    """그림 위쪽 하늘이 덮개와 같은 회색인 그림 문서(varied 107번 세트 114번, 2026-11-03 진단 세트 A): 1차 탐색 모델은 하늘 아래 산 부분만
+    문서로 찾지만, 하늘이 종이 여백에 둘러싸여 덮개일 수 없음을 확인해 2차 탐색 모델의 종이 전체로 자른다."""
     seed = 107 * 100000 + 114
     options = random_varied_options(114, random.Random(seed))
     image, truth = generate_sample(options, seed=seed)
@@ -147,7 +148,7 @@ def test_picture_with_sky_like_cover_is_cropped_to_paper(tmp_path, reader):
 
 def test_similar_mino_with_text_beyond_side_is_not_cut(tmp_path, reader):
     """덮개와 색이 거의 같은 미농지가 위·왼쪽 이미지 끝에 걸리고 맨 위 글자 줄 아래가 비어 있는 문서(hard_mino 72번 세트 144번):
-    완료로 낸다면 글자가 잘리지 않아야 한다 (덮개와 구별되지 않는 변 너머에 글자가 있으면 외곽 모형을 쓰지 않는다)."""
+    완료로 낸다면 글자가 잘리지 않아야 한다 (덮개와 구별되지 않는 변 너머에 글자가 있으면 2차 탐색 모델을 쓰지 않는다)."""
     seed = 72 * 100000 + 144
     rng = random.Random(seed)
     options = make_mino(random_hard_options(144, rng), rng)
@@ -180,13 +181,14 @@ def white_on_white_sample(shadow_side: str | None, seed: int) -> tuple:
 
 
 def test_white_paper_on_white_cover_found_by_one_side_shadow(tmp_path, reader):
-    """흰 덮개 위 흰 종이(그림자 없는 세 변은 눈으로 안 보임)도 외곽 모형 또는 한 변 그림자(경계선)를 기준으로 찾아 완료로 처리한다."""
+    """흰 덮개 위 흰 종이(그림자 없는 세 변은 눈으로 안 보임)도 2차 탐색 모델 또는 한 변 그림자(경계선)를 기준으로 찾아 완료로 처리한다."""
     image, truth, seed = white_on_white_sample("left", 4100)
     path = tmp_path / "흰종이_흰덮개.jpg"
     save_sample(image, truth, path, 92)
     result = process_loaded(read_image(path, 300), Settings(), reader, path)
     assert result.status == STATUS_DONE, (seed, result.reasons, result.notes)
-    assert any("그림자(경계선)를 기준으로" in note or "외곽 모형" in note for note in result.notes), result.notes
+    # 2차 탐색 모델로 찾았거나(기울기 기준 '2차 탐색 모델'), 한 변 그림자(경계선)를 기준으로 찾았다
+    assert result.angle_basis == BASIS_SECOND_SEARCH or any("그림자(경계선)를 기준으로" in note for note in result.notes), (result.angle_basis, result.notes)
     assert abs(result.paper_angle_deg - truth["paper_angle_deg"]) <= 1.0
     assert result.numbering == truth["numbering"]["text"]
     width, height = result.geometry["output_size"]
@@ -202,7 +204,7 @@ def test_white_paper_on_white_cover_found_by_one_side_shadow(tmp_path, reader):
 
 def test_white_paper_on_white_cover_without_shadow_never_done_wrong(tmp_path, reader):
     """그림자도 없고 색도 거의 같으면 사람 눈으로는 문서 외곽을 알 수 없다: 검수 대상이거나,
-    외곽 모형이 외곽을 찾아 완료로 냈다면 결과가 실제 종이 크기와 1.5mm 안으로 같고 넘버링이 맞아야 한다."""
+    2차 탐색 모델이 외곽을 찾아 완료로 냈다면 결과가 실제 종이 크기와 1.5mm 안으로 같고 넘버링이 맞아야 한다."""
     image, truth, seed = white_on_white_sample(None, 4200)
     path = tmp_path / "흰종이_흰덮개_그림자없음.jpg"
     save_sample(image, truth, path, 92)

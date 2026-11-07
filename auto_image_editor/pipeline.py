@@ -1,8 +1,12 @@
 """파일 1장 처리 흐름.
 
 0. 불러오기 (DPI 확인, 문서 찾기용 축소 이미지 만들기)
-1~3. 문서 찾기: 여백 색 → 문서 영역 → 네 변과 경계선(그림자)
-   (설정 use_outline_model: 외곽 모형으로도 찾아 확실하면 그 외곽·기울기를 쓴다)
+1~3. 문서 찾기
+   - 1차 탐색 모델 (first_search_model.run_first_search, 늘 먼저 돈다): 여백(덮개) 색을 알아내 그와 다른 색 영역을 종이로 가려낸 뒤,
+     그 테두리를 네 변으로 나눠 직선을 맞추고 경계선(그림자)을 판정한다
+   - 2차 탐색 모델 (second_search_model.run_second_search, 설정 use_second_search_model): 색으로 먼저 가려내지 않고 '곧은 변 네 개로 둘러싸인
+     사각형'을 이미지 전체의 밝기·색 계단으로 직접 맞춘다. 확실하고 1차 결과보다 낫다고 확인되면(choose_search_model)
+     그 외곽·기울기로 1차 결과를 바꾼다
 4. 기울기 기준 정하기: 경계선 → 평행한 두 변 → 수직인 두 변 → 넘버링 → 가장 긴 변
 5. 넘버링 찾고 읽기
 6. 글자 영역 찾기
@@ -16,7 +20,7 @@ from __future__ import annotations
 import math
 import time
 import traceback
-from dataclasses import dataclass, field
+from dataclasses import replace, dataclass, field
 from pathlib import Path
 
 import cv2
@@ -27,15 +31,12 @@ from .angle_selector import AngleDecision
 from .content_detector import detect_content_points
 from .crop_planner import CropPlan, RotatedFrame, make_rotated_frame, plan_crop
 from .edge_bands import extend_over_printed_bands
+from .rough_edges import follow_rough_edges
 from .geometry import compose_affine, invert_affine, rotation_about, transform_points, translation
 from .image_io import LoadedImage, read_image
 from .numbering_reader import NumberingReader, NumberingResult, bottom_right_area, find_numbering
-from .outline_detection import (
-    PRINTED_LINE_MIN_SIDES, base_outline_sure, compare_with_base, detection_from_outline, invisible_sides_with_text_beyond,
-    outlines_agree, printed_line_boundary_sides, sides_with_paper_beyond_corner,
-)
-from .outline_model import fit_outline
-from .paper_detector import PaperDetection, detect_paper
+from .search_model_choice import PRINTED_LINE_MIN_SIDES, choose_search_model, outlines_agree, printed_line_boundary_sides
+from .first_search_model import PaperDetection, run_first_search
 from .settings import STATUS_DONE, STATUS_ERROR, STATUS_REVIEW, Settings
 
 
@@ -184,7 +185,7 @@ def numbering_surroundings_off_paper(
     종이 바깥(여백)은 빼고 보므로 종이 끝 가까이 찍힌 정상 도장에는 영향이 없다.
     조명이 고르지 않았으면 문서 찾기 때와 같게 평평하게 고친 색으로 비교한다.
     """
-    from .paper_detector import polygon_to_mask
+    from .first_search_model import polygon_to_mask
 
     shape = work_bgr.shape[:2]
     paper_quad = detection.quad
@@ -252,7 +253,7 @@ def fill_missing_corners(detection: PaperDetection, paper_angle_deg: float, px_p
     종이 전체를 남긴 채 자른다 (없어진 모서리 자리는 여백으로 남는다).
     돌려주는 값: (채운 종이 마스크, 채운 모서리 수)
     """
-    from .paper_detector import polygon_to_mask
+    from .first_search_model import polygon_to_mask
 
     paper = detection.paper_mask
     quad = np.asarray(detection.quad, dtype=np.float64)
@@ -290,6 +291,9 @@ def fill_missing_corners(detection: PaperDetection, paper_angle_deg: float, px_p
         flap_side = float(depth_map[part].max()) >= FLAP_SIDE_MIN_DEPTH_MM and is_triangle_like(
             upright[depth_map[ys, xs] >= MISSING_CORNER_MIN_DEPTH_MM])
         corner_valid = all(detection.sides.get(side) is not None and detection.sides[side].valid for side in corner_sides[nearest_corner])
+        # CASE: 그 꼭짓점에서 만나는 변이 울퉁불퉁한 변 → 빈 곳은 종이 끝이 들어간 곳이라 채우지 않는다 (요구사항 2026-11-07: 덮개를 줄인다)
+        if any(side in detection.rough_sides for side in corner_sides[nearest_corner]):
+            continue
         # CASE: 그 꼭짓점에서 만나는 두 변 중 하나라도 곧은 변으로 찾지 못함 (문서가 이미지 끝에 걸려 그 변을 이미지 끝으로 대신한 경우 등)
         #       → 꼭짓점 위치를 믿을 수 없고, 빈 곳이 이미지 끝과 종이 사이의 여백일 수 있어 채우지 않는다.
         #       단, 뾰족한 덮개 옆 빈 곳이고 그 꼭짓점이 이미지 안쪽(이미지 끝에서 2mm 넘게)이면 덮개 끝을 변으로 쓴 것이라 채운다
@@ -462,9 +466,9 @@ def decide_status(
     if deviating and not detection.overlap_suspected:
         reasons.append(f"문서 변 각도가 서로 크게 다름 ({', '.join(deviating)} 변) - 겹친 문서 또는 심한 사다리꼴 의심")
     # CASE: 종이와 여백 색이 거의 같음 (미농지 등) → 문서 외곽을 믿기 어려움
-    # (그림자 경계선을 기준으로, 또는 외곽 모형으로 네 변을 확실히 찾았으면 외곽을 믿을 수 있어 사유로 보지 않는다)
+    # (그림자 경계선을 기준으로, 또는 2차 탐색 모델로 네 변을 확실히 찾았으면 외곽을 믿을 수 있어 사유로 보지 않는다)
     if (detection.background.low_contrast and detection.background.paper_score < settings.low_contrast_review_score
-            and not detection.shadow_anchored and not detection.outline_fitted):
+            and not detection.shadow_anchored and not detection.found_by_second_search):
         reasons.append(f"종이와 여백 색이 거의 같아 문서 외곽이 불확실함 (색 차이 점수 {detection.background.paper_score:.1f})")
     # CASE: 종이 끝이 거의 안 보이는 문서에서 세 변 이상의 경계선이 인쇄된 테두리 선으로 보임 → 진짜 종이 끝은 더 바깥일 수 있다
     if printed_line_sides and len(printed_line_sides) >= PRINTED_LINE_MIN_SIDES:
@@ -495,50 +499,6 @@ def decide_status(
     result.status = STATUS_REVIEW if reasons else STATUS_DONE
 
 
-def choose_outline_detection(detection: PaperDetection, work_bgr: np.ndarray, work_px_per_mm: float, settings: Settings) -> tuple:
-    """외곽 모형으로 외곽을 맞추고, 지금 방식 결과(detection) 대신 쓸지 정한다. 돌려주는 값: (외곽 모형 결과, 쓸 문서 찾기 결과 또는 None, 참고 문구)
-
-    쓰지 않는 경우 (None):
-    - 외곽 모형이 확실하지 않음
-    - 종이가 덮개와 구별되지 않는 외곽 모형 변 너머에 글자가 있음 (같은 종이가 이어짐)
-    - 이웃 변의 종이 끝이 모서리 너머까지 이어지는 외곽 모형 변이 있음 (종이가 그 변 너머까지 있음)
-    - 종이·여백 색 차이는 충분한데 지금 방식이 확실하지 않고 외곽 모형에 이미지 끝 변이 있음 (덮개로 확인하지 못한 변)
-    - 지금 방식도 확실하고, 두 외곽이 같거나 외곽 모형이 틀린 변이 있음 (compare_with_base)
-    참고 문구는 외곽이 달라서 지금 방식을 썼을 때만 붙는다.
-    """
-    outline = fit_outline(work_bgr, work_px_per_mm)
-    outline_detection = detection_from_outline(outline, detection, work_bgr, work_px_per_mm) if outline.confident else None
-    # CASE: 확실한 사각형이 없음
-    if outline_detection is None:
-        return outline, None, ""
-    base_decision = angle_selector.choose_angle_from_sides(detection.sides, settings)
-    base_angle_reliable = base_decision is not None and base_decision.reliable and base_decision.basis in (
-        angle_selector.BASIS_SHADOW, angle_selector.BASIS_PARALLEL, angle_selector.BASIS_ADJACENT)
-    base_sure = base_outline_sure(detection, base_angle_reliable, settings.low_contrast_review_score)
-    # CASE: 종이가 덮개와 구별되지 않는 외곽 모형 변 너머에 글자가 있음 → 같은 종이가 이어지는 것이라 지금 방식을 쓴다
-    if invisible_sides_with_text_beyond(outline, work_bgr, work_px_per_mm):
-        return outline, None, ""
-    # CASE: 이웃 변의 종이 끝이 모서리 너머까지 이어지는 변이 있음 → 종이가 그 변 너머까지 있어(조명으로 어두워진 여백을 덮개로 봄 등)
-    # 외곽 모형이 종이를 잘라 낸 것이라 지금 방식을 쓴다
-    if sides_with_paper_beyond_corner(outline, detection, work_bgr, work_px_per_mm):
-        return outline, None, ""
-    # CASE: 종이·여백 색 차이는 충분한데 지금 방식이 확실하지 않고(이미지 끝에 많이 닿음, 곧은 변으로 기울기를 못 정함 등)
-    # 외곽 모형에 이미지 끝 변이 있음 → 덮개로 확인하지 못한 변이 있어 지금 방식을 쓴다
-    # (이미지 끝에 걸린 같은 색의 다른 종이까지 한 사각형으로 보는 겹친 문서. 지금 방식은 이런 문서를 검수 대상으로 보낸다)
-    if (not base_sure and detection.background.paper_score >= settings.low_contrast_review_score
-            and any(side.kind == "image_edge" for side in outline.sides.values())):
-        return outline, None, ""
-    # CASE: 지금 방식의 외곽도 그 자체로 확실함 → 두 외곽을 변마다 견주어, 같거나 외곽 모형이 틀린 변이 있으면 지금 방식을 쓴다
-    # (외곽 모형은 지금 방식이 확실하지 않을 때와, 지금 방식이 그림자·덮개를 품거나 종이를 잘라 냈거나 종이 안의 그림을 문서로 찾은
-    #  것이 확인될 때만 쓴다)
-    if base_sure:
-        use_outline, comparison_note = compare_with_base(outline_detection, detection, work_bgr, work_px_per_mm)
-        # CASE: 지금 방식 결과를 씀
-        if not use_outline:
-            return outline, None, comparison_note
-    return outline, outline_detection, ""
-
-
 def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingReader, source_path: Path) -> ProcessResult:
     """불러온 이미지 1장을 처리한다."""
     started = time.perf_counter()
@@ -551,31 +511,34 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
 
     # 1~3. 문서 찾기
     # 종이·여백 색 차이가 검수 기준보다 작으면(흰 덮개 위 흰 종이 등) 한 변 그림자(경계선)를 기준으로도 찾아 본다
-    detection = detect_paper(work_bgr, work_px_per_mm, settings.shadow_min_width_mm, settings.low_contrast_review_score)
-    outline_decision = None
-    previous_detection = detection  # 지금 방식으로 찾은 결과 (외곽 모형 결과로 바꿔도 접히거나 찢어진 모서리 수를 알리는 데 쓴다)
-    # CASE: 외곽 모형도 쓰도록 설정함 → 쓸 수 있는 확실한 사각형이 나오면 그 외곽(종이 모양·네 변)과 기울기를 쓴다
-    if settings.use_outline_model:
-        outline, outline_detection, comparison_note = choose_outline_detection(detection, work_bgr, work_px_per_mm, settings)
-        # CASE: 외곽이 달라서 지금 방식을 씀 → 결과 '참고'에 남긴다
-        if comparison_note:
-            result.notes.append(comparison_note)
-        # CASE: 외곽 모형으로 문서 찾기 결과를 만들었음
-        if outline_detection is not None:
-            detection = outline_detection
-            weakest = min(side.support for side in outline.sides.values())
-            outline_decision = AngleDecision(outline.angle_deg, angle_selector.BASIS_OUTLINE, f"네 변 지지율 최소 {weakest:.2f}", True)
+    detection = run_first_search(work_bgr, work_px_per_mm, settings.shadow_min_width_mm, settings.low_contrast_review_score)
+    second_decision = None
+    first_detection = detection  # 1차 탐색 모델로 찾은 결과 (2차 탐색 모델 결과로 바꿔도 접히거나 찢어진 모서리 수를 알리는 데 쓴다)
+    # CASE: 2차 탐색 모델도 쓰도록 설정함 → 쓸 수 있는 확실한 사각형이 나오면 그 외곽(종이 모양·네 변)과 기울기를 쓴다
+    if settings.use_second_search_model:
+        second_fit, second_detection = choose_search_model(detection, work_bgr, work_px_per_mm, settings)
+        # CASE: 2차 탐색 모델로 문서 찾기 결과를 만들었음
+        if second_detection is not None:
+            detection = second_detection
+            weakest = min(side.support for side in second_fit.sides.values())
+            second_decision = AngleDecision(second_fit.angle_deg, angle_selector.BASIS_SECOND_SEARCH, f"네 변 지지율 최소 {weakest:.2f}", True)
     # 종이 끝의 인쇄된 어두운 띠(복사본 띠 등)는 그림자가 아니라 종이로 보아, 변을 띠 바깥 끝으로 옮긴다
     detection, moved_bands = extend_over_printed_bands(detection, work_bgr, work_px_per_mm)
     # CASE: 옮긴 변이 있음 → 결과 '참고'에 남긴다
     if moved_bands:
         moved_text = ", ".join(f"{angle_selector.SIDE_NAMES_KO[side]} {distance:.1f}mm" for side, distance in moved_bands.items())
         result.notes.append(f"종이 끝의 어두운 띠(복사본 띠 등)를 종이로 보아 남김 ({moved_text})")
+    # 심하게 울퉁불퉁한 변은 종이 모양이 실제 종이 끝을 따르게 해, 자르기가 덮개는 줄이고 내용은 남기게 한다 (요구사항 2026-11-07)
+    detection, rough_sides = follow_rough_edges(detection, work_bgr, work_px_per_mm)
+    # CASE: 울퉁불퉁한 변이 있음 → 결과 '참고'에 남긴다
+    if rough_sides:
+        rough_text = ", ".join(f"{angle_selector.SIDE_NAMES_KO[side]} {depth:.1f}mm" for side, depth in rough_sides.items())
+        result.notes.append(f"울퉁불퉁한 종이 끝을 따라 덮개를 줄여 자름 ({rough_text})")
 
     # 4. 기울기 기준 정하기
-    # CASE: 외곽 모형으로 외곽을 찾음 → 그 기울기 (더 나란한 두 변의 평균)
-    if outline_decision is not None:
-        decision = outline_decision
+    # CASE: 2차 탐색 모델로 외곽을 찾음 → 그 기울기 (더 나란한 두 변의 평균)
+    if second_decision is not None:
+        decision = second_decision
     else:
         decision = angle_selector.choose_angle_from_sides(detection.sides, settings)
     numbering = None
@@ -596,24 +559,25 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     numbering = read_numbering(reader, full_bgr, mapping, detection.paper_mask, decision.angle_deg, work_px_per_mm, settings) or numbering
 
     # 6. 글자 영역
+    # 울퉁불퉁한 변의 종이 끝 띠에서는 덮개에 닿은 잉크(덮개 사이로 튀어나온 가는 종이 이빨)를 글자로 보지 않는다
     content_points = detect_content_points(
         work_bgr, detection.paper_mask, detection.edge_band_masks, decision.angle_deg, work_px_per_mm, detection.component_mask,
-        detection.paper_lab, detection.corrected_lab(work_bgr),
+        detection.paper_lab, detection.corrected_lab(work_bgr), detection.rough_zone_mask,
     )
 
     # 7. 자를 영역
     # 문서 변(그림자·평행한 두 변·수직인 두 변)으로 기울기를 정했을 때만 찾은 외곽을 믿고, 문서 모양 때문에 남는 여백을 따로 다룬다
     outline_trusted = detection.shape_reliable and decision.basis in (
-        angle_selector.BASIS_SHADOW, angle_selector.BASIS_PARALLEL, angle_selector.BASIS_ADJACENT, angle_selector.BASIS_OUTLINE
+        angle_selector.BASIS_SHADOW, angle_selector.BASIS_PARALLEL, angle_selector.BASIS_ADJACENT, angle_selector.BASIS_SECOND_SEARCH
     )
     crop_paper_mask = detection.paper_mask
     # CASE: 외곽을 믿을 수 있음 → 접히거나 찢어져 없어진 모서리는 종이로 채워 계산한다 (빈 종이를 잘라 내지 않도록)
     if outline_trusted:
         crop_paper_mask, filled_corners = fill_missing_corners(detection, decision.angle_deg, work_px_per_mm)
-        # CASE: 외곽 모형으로 찾았고 지금 방식도 같은 외곽을 찾음 → 외곽 모형의 종이 모양은 이미 사각형 전체라 채울 곳이 없으므로,
-        # 지금 방식이 찾은 빈 모서리 수로 알린다 (자르기에는 외곽 모형의 사각형을 쓴다)
-        if detection.outline_fitted and outlines_agree(previous_detection, detection):
-            _, filled_corners = fill_missing_corners(previous_detection, decision.angle_deg, work_px_per_mm)
+        # CASE: 2차 탐색 모델로 찾았고 1차 탐색 모델도 같은 외곽을 찾음 → 2차 탐색 모델의 종이 모양은 이미 사각형 전체라 채울 곳이 없으므로,
+        # 1차 탐색 모델이 찾은 빈 모서리 수로 알린다 (자르기에는 2차 탐색 모델의 사각형을 쓴다)
+        if detection.found_by_second_search and outlines_agree(first_detection, detection):
+            _, filled_corners = fill_missing_corners(replace(first_detection, rough_sides=detection.rough_sides), decision.angle_deg, work_px_per_mm)
         # CASE: 채운 모서리가 있음 → 결과 '참고'에 남긴다
         if filled_corners:
             result.notes.append(f"접히거나 찢어진 모서리 {filled_corners}곳: 종이 전체를 남기고 그 자리 여백은 그대로 둠")
@@ -724,9 +688,6 @@ def add_notes(result: ProcessResult, detection: PaperDetection, plan: CropPlan) 
     # CASE: 그림자를 찾은 경우
     if shadow_sides:
         result.notes.append(f"경계선(그림자) 발견: {', '.join(shadow_sides)} 변")
-    # CASE: 외곽 모형으로 문서 외곽을 찾은 경우
-    if detection.outline_fitted:
-        result.notes.append("외곽 모형(곧은 변 네 개로 둘러싸인 사각형)으로 문서 외곽을 찾음")
     # CASE: 종이·여백 색이 거의 같아 그림자 경계선을 기준으로 네 변을 찾은 경우
     if detection.shadow_anchored:
         result.notes.append("종이와 여백 색이 거의 같아 그림자(경계선)를 기준으로 문서 외곽을 찾음")

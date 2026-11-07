@@ -7,8 +7,11 @@
 *.[tT][iI][fF][fF]
 *.[bB][mM][pP]
 *.[pP][dD][fF]
-# 예외: 문서용 전후 비교 그림 (합성 이미지로만 만든 것)
+# 예외: 문서용 그림 (합성 이미지·그래프로만 만든 것. tools/make_before_after.py, make_doc_figures.py, make_doc_charts.py)
 !docs/images/before_after_*.jpg
+!docs/images/steps_*.jpg
+!docs/images/cases_*.jpg
+!docs/images/chart_*.png
 
 # 처리 결과·로그
 결과_*/

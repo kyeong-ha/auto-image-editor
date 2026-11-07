@@ -4,10 +4,14 @@
 # - Artifacts 저장 용량(무료 한도 500MB)이 차지 않도록 결과물은 main 빌드는 7일, 다른 브랜치 빌드는 1일만 보관한다.
 #   용량이 차서 결과물을 올리지 못해도 빌드는 실패로 치지 않는다 (테스트·exe 확인·사전 테스트 채점은 그 전에 끝남).
 # - 실제 스캔 이미지는 사용하지 않는다.
+# - 언제 도는가 (2026-11-07부터, Actions 사용 시간 절약):
+#   1) main 브랜치에 올릴 때 자동으로
+#   2) 그 밖의 브랜치는 Actions 화면 → 'Windows 실행 파일 빌드' → [Run workflow]에서 브랜치를 골라 직접 실행할 때만
 name: Windows 실행 파일 빌드
 
 on:
   push:
+    branches: [main]
   workflow_dispatch:
 
 jobs:

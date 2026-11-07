@@ -10,7 +10,7 @@ import pytest
 from auto_image_editor.geometry import transform_points
 from auto_image_editor.image_io import read_image
 from auto_image_editor.numbering_reader import NumberingReader
-from auto_image_editor.paper_detector import estimate_paper_lab
+from auto_image_editor.first_search_model import estimate_paper_lab
 from auto_image_editor.pipeline import process_loaded
 from auto_image_editor.settings import STATUS_DONE, Settings
 from tools.make_synthetic import SampleOptions, generate_sample, save_sample
@@ -165,7 +165,7 @@ def test_open_envelope_flap_sides_are_filled():
         cv2.fillPoly(mask, [envelope], 255)
         quad = np.array([[150, flap_tip_y], [750, flap_tip_y], [750, 900], [150, 900]], dtype=np.float64)
         sides = {name: SimpleNamespace(valid=name != "top") for name in ("top", "right", "bottom", "left")}
-        return SimpleNamespace(paper_mask=mask, quad=quad, sides=sides)
+        return SimpleNamespace(paper_mask=mask, quad=quad, sides=sides, rough_sides=())
 
     # 덮개 끝이 이미지 안쪽 (위 끝에서 50px ≈ 8.5mm) → 양옆 두 빈 곳을 채운다
     filled, count = fill_missing_corners(detection_for(50, 350), 0.0, PX_PER_MM)
@@ -182,5 +182,5 @@ def test_open_envelope_flap_sides_are_filled():
     mask[100:700, 650:750] = 0
     quad = np.array([[150, 100], [750, 100], [750, 900], [150, 900]], dtype=np.float64)
     sides = {name: SimpleNamespace(valid=True) for name in ("top", "right", "bottom", "left")}
-    _, count = fill_missing_corners(SimpleNamespace(paper_mask=mask, quad=quad, sides=sides), 0.0, PX_PER_MM)
+    _, count = fill_missing_corners(SimpleNamespace(paper_mask=mask, quad=quad, sides=sides, rough_sides=()), 0.0, PX_PER_MM)
     assert count == 0

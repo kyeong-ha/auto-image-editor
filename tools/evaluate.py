@@ -32,7 +32,7 @@ from auto_image_editor.crop_planner import plan_crop_at_angle
 from auto_image_editor.geometry import invert_affine, transform_points
 from auto_image_editor.image_io import read_image
 from auto_image_editor.numbering_reader import NumberingReader
-from auto_image_editor.paper_detector import polygon_to_mask
+from auto_image_editor.first_search_model import polygon_to_mask
 from auto_image_editor.pipeline import ScaleMapping, make_work_image, margin_depth_mm, process_loaded
 from auto_image_editor.review_image import make_review_image
 from auto_image_editor.settings import STATUS_DONE, STATUS_REVIEW, Settings
@@ -41,7 +41,7 @@ ANGLE_TOLERANCE_DEG = 1.0
 TIGHTNESS_TOLERANCE_MM = 1.5
 PAPER_CUT_LIMIT_MM = 3.0  # 내용이 잘리지 않는다면 종이는 이만큼까지만 잘라도 된다 (참고 지표)
 # 종이와 여백 색 차이가 이보다 작고 그림자·경계선도 없으면 사람 눈으로도 문서 외곽을 알 수 없다
-# (검수필요가 정답. 완료로 냈다면 자르기·넘버링 등 모든 검사가 맞아야 정답: 2026-11-02 외곽 모형이 이런 문서도 정확히 찾는다)
+# (검수필요가 정답. 완료로 냈다면 자르기·넘버링 등 모든 검사가 맞아야 정답: 2026-11-02 2차 탐색 모델이 이런 문서도 정확히 찾는다)
 INVISIBLE_OUTLINE_DELTA_E = 2.0
 # 참고 지표 (2026-11-03): 종이 끝까지 닿은 내용(종이 끝까지 인쇄된 사진·그림, 종이 끝에서 잘린 글줄)은 종이 끝에서 이 거리(mm) 안에 닿은
 # 상자로 보고, 이 깊이(mm)까지 잘린 것은 '종이 끝 흐린 띠 안의 잘림'으로 따로 센다. 통과 판정(pass)은 바꾸지 않고 pass_edge에만 쓴다
@@ -263,15 +263,15 @@ def truth_path_for(image_path: Path) -> Path:
     return image_path.parent / "truth_json" / f"{image_path.stem}.json"
 
 
-def evaluate_one(image_path: str, failure_dir: str | None, use_outline_model: bool | None = None) -> dict:
+def evaluate_one(image_path: str, failure_dir: str | None, use_second_search_model: bool | None = None) -> dict:
     """합성 이미지 1장을 처리하고 정답과 비교한다.
 
-    use_outline_model: 외곽 모형을 쓸지 (설정 use_outline_model). None이면 설정 기본값 그대로
+    use_second_search_model: 2차 탐색 모델을 쓸지 (설정 use_second_search_model). None이면 설정 기본값 그대로
     """
     settings = Settings()
-    # CASE: 외곽 모형 사용 여부를 정해 줌 → 설정 기본값 대신 그 값
-    if use_outline_model is not None:
-        settings.use_outline_model = use_outline_model
+    # CASE: 2차 탐색 모델 사용 여부를 정해 줌 → 설정 기본값 대신 그 값
+    if use_second_search_model is not None:
+        settings.use_second_search_model = use_second_search_model
     path = Path(image_path)
     truth = json.loads(truth_path_for(path).read_text(encoding="utf-8"))
     loaded = read_image(path, settings.default_dpi)
@@ -451,6 +451,12 @@ def feature_names(options: dict, truth: dict) -> str:
     # CASE: 봉투 (서류봉투·돈봉투, 덮개가 펼쳐졌는지)
     if options.get("envelope"):
         names.append("envelope_" + options["envelope"] + ("+flap_open" if options.get("envelope_flap_open") else ""))
+    # CASE: 덮개 색이 크게 바뀌는 그라데이션 (2026-11-06 새 케이스)
+    if options.get("cover_gradient_style"):
+        names.append("cover_grad:" + options["cover_gradient_style"])
+    # CASE: 심하게 울퉁불퉁한 변 (2026-11-06 새 케이스)
+    if options.get("rough_sides"):
+        names.append(f"rough:{','.join(options['rough_sides'])}:{options.get('rough_amplitude_mm', 0):.1f}mm")
     # CASE: 300dpi가 아닌 스캔
     if options.get("scan_dpi", 300) != 300:
         names.append(f"dpi{options['scan_dpi']}")
@@ -630,10 +636,10 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     parser.add_argument("--only", nargs="*", default=None, help="특정 파일만 (예: sample_003.jpg)")
     parser.add_argument("--from-csv", default=None, help="이미 측정한 결과(CSV)로 보고서만 다시 쓴다")
-    parser.add_argument("--outline-model", dest="outline_model", action="store_const", const=True, default=None,
-                        help="외곽 모형도 써서 처리한다 (설정 use_outline_model 켜기)")
-    parser.add_argument("--no-outline-model", dest="outline_model", action="store_const", const=False,
-                        help="외곽 모형을 쓰지 않는다 (이전 방식만, 설정 use_outline_model 끄기)")
+    parser.add_argument("--second-search-model", dest="second_search_model", action="store_const", const=True, default=None,
+                        help="2차 탐색 모델도 써서 처리한다 (설정 use_second_search_model 켜기)")
+    parser.add_argument("--no-second-search-model", dest="second_search_model", action="store_const", const=False,
+                        help="2차 탐색 모델을 쓰지 않는다 (1차 탐색 모델만, 설정 use_second_search_model 끄기)")
     args = parser.parse_args()
 
     # CASE: 측정은 다시 하지 않고 기존 결과표로 보고서만 다시 쓴다
@@ -652,7 +658,7 @@ def main() -> None:
 
     with ProcessPoolExecutor(max_workers=args.workers) as executor:
         records = list(executor.map(evaluate_one, [str(path) for path in images], [args.failures] * len(images),
-                                    [args.outline_model] * len(images)))
+                                    [args.second_search_model] * len(images)))
 
     write_report(records, Path(args.report))
     csv_path = Path(args.report).with_suffix(".csv")

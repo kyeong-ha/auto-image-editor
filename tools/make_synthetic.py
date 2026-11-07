@@ -228,6 +228,12 @@ class SampleOptions:
     copy_edges: tuple = ()  # 복사본처럼 종이 끝 안쪽 1~6mm가 어두운 띠인 변들 (top / bottom / left / right)
     tight_margins: bool = False  # 본문 여백이 3~8mm로 좁음
     lid_open: bool = False  # 덮개를 열고 스캔해 종이 밖이 검고, 이미지 가장자리로 갈수록 더 어두움
+    # 새 케이스 (--cover-gradient, --rough-edges, 2026-11-06). 기본값이면 아무것도 하지 않고 난수 흐름도 그대로다
+    # 덮개 색이 크게 바뀌는 그라데이션: linear(한 방향으로 밝기가 크게 바뀜) / two_color(다른 덮개 색으로 바뀜)
+    # / radial(한 곳이 밝거나 어둡고 둘레로 갈수록 바뀜) / toward_paper(한쪽으로 갈수록 종이 색에 가까워짐)
+    cover_gradient_style: str = ""
+    rough_sides: tuple = ()  # 심하게 울퉁불퉁한 변들 (top / right / bottom / left)
+    rough_amplitude_mm: float = 0.0  # 울퉁불퉁한 깊이 (가장 튀어나온 곳과 가장 들어간 곳의 차이, mm)
 
 
 @dataclass
@@ -332,6 +338,38 @@ def make_paper_polygon(width: float, height: float, options: SampleOptions, rng:
                         depth *= rng.uniform(0.6, 1.0)
                     point = side_start + along_unit * (nick_start + nick_width * ratio) + inward * depth
                     points.append(point.tolist())
+        return np.array(points, dtype=np.float64)
+
+    # CASE 4-1: 심하게 울퉁불퉁한 변 (2026-11-06 새 케이스) → 그 변에 1mm마다 점을 놓고, 긴 물결(주기 25~90mm 세 개를 겹침)과
+    # 잔 들쭉날쭉을 더해 안쪽으로 0~rough_amplitude_mm만큼 들어가게 한다 (바깥으로 나가면 종이 이미지 밖으로 나가므로 안쪽으로만).
+    # 모서리 4mm 안에서는 깊이를 줄여 꼭짓점은 직사각형 꼭짓점에 둔다
+    if options.rough_sides:
+        side_names = ("top", "right", "bottom", "left")
+        amplitude = mm_to_px(options.rough_amplitude_mm)
+        points = []
+        for index in range(4):
+            start = np.array(corners[index], dtype=np.float64)
+            end = np.array(corners[(index + 1) % 4], dtype=np.float64)
+            # CASE: 울퉁불퉁하지 않은 변 → 꼭짓점만 넣는다 (곧은 변)
+            if side_names[index] not in options.rough_sides:
+                points.append(start.tolist())
+                continue
+            along = end - start
+            length = float(np.linalg.norm(along))
+            unit = along / length
+            inward = np.array([-unit[1], unit[0]])  # 시계 방향으로 도는 변의 안쪽 방향
+            positions = np.linspace(0.0, length, max(int(length / mm_to_px(1.0)), 20), endpoint=False)
+            profile = np.zeros_like(positions)
+            for _ in range(3):
+                wavelength = mm_to_px(rng.uniform(25, 90))
+                profile += rng.uniform(0.4, 1.0) * np.sin(2 * np.pi * positions / wavelength + rng.uniform(0, 2 * np.pi))
+            profile = (profile - profile.min()) / max(float(profile.max() - profile.min()), 1e-9)
+            jag_px = mm_to_px(rng.uniform(0.2, 1.5))
+            jag = np.array([rng.uniform(0, 1) for _ in range(len(positions))]) * jag_px
+            taper = np.clip(np.minimum(positions, length - positions) / mm_to_px(4.0), 0.0, 1.0)
+            depth = (amplitude * profile + jag) * taper
+            for position, inset in zip(positions, depth):
+                points.append((start + unit * position + inward * inset).tolist())
         return np.array(points, dtype=np.float64)
 
     # CASE 5: 종이가 평평하지 않아 변이 살짝 휜 직사각형 → 변마다 점을 촘촘히 놓고 가운데가 안쪽으로 0.3~1mm 휘게 한다
@@ -748,6 +786,34 @@ def box_corners(box: tuple) -> list:
     return [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
 
 
+def visible_word_boxes(word_boxes: list, alpha: np.ndarray) -> list:
+    """글자 상자를 종이 모양(alpha) 안에 보이는 부분을 감싸는 상자로 줄인다. 보이는 부분이 없는 상자는 뺀다 (울퉁불퉁한 변용, 2026-11-07).
+
+    글자는 종이 이미지에 그린 뒤 종이 모양으로 잘라 내므로, 종이 끝이 들어간 곳에 걸린 글자의 종이 밖 부분은 스캔에 없다.
+    """
+    height, width = alpha.shape[:2]
+    visible = []
+    for box in word_boxes:
+        corners = np.asarray(box, dtype=np.float64)
+        x0, y0 = np.floor(corners.min(axis=0)).astype(int)
+        x1, y1 = np.ceil(corners.max(axis=0)).astype(int)
+        x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, width), min(y1, height)
+        # CASE: 상자가 종이 이미지 밖 → 뺀다
+        if x1 <= x0 or y1 <= y0:
+            continue
+        inside = alpha[y0:y1, x0:x1] > 0
+        # CASE: 상자 전체가 종이 안 → 그대로
+        if inside.all():
+            visible.append(box)
+            continue
+        rows = np.where(inside.any(axis=1))[0]
+        columns = np.where(inside.any(axis=0))[0]
+        # CASE: 보이는 부분이 있음 → 그 부분을 감싸는 상자 (없으면 뺀다)
+        if len(rows) and len(columns):
+            visible.append(box_corners((x0 + columns[0], y0 + rows[0], x0 + columns[-1] + 1, y0 + rows[-1] + 1)))
+    return visible
+
+
 def make_stamp_text(rng: random.Random) -> str:
     """넘버링 문자열을 만든다 (숫자 3~5자리, 가끔 -숫자 1자리)."""
     digit_count = rng.choice([3, 4, 4, 5])
@@ -867,6 +933,13 @@ def choose_stamp_center(
 
     margin_x = mm_to_px(rng.uniform(6, 18)) + stamp_w / 2
     margin_y = mm_to_px(rng.uniform(5, 15)) + stamp_h / 2
+    # CASE: 도장 쪽 변이 울퉁불퉁함 → 들어간 깊이만큼 더 안쪽에 찍는다 (도장이 덮개에 걸치지 않게. 난수는 쓰지 않는다)
+    if options.rough_sides:
+        extra = mm_to_px(options.rough_amplitude_mm + 1.5)
+        horizontal_side = "left" if options.stamp_position.endswith("left") else "right"
+        vertical_side = "top" if options.stamp_position.startswith("top") else "bottom"
+        margin_x += extra if horizontal_side in options.rough_sides and options.stamp_position != "bottom_center" else 0.0
+        margin_y += extra if vertical_side in options.rough_sides else 0.0
     positions = {
         "bottom_right": (width - margin_x, height - margin_y),
         "bottom_left": (margin_x, height - margin_y),
@@ -1231,7 +1304,7 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
     if options.shape in ("torn", "torn_small") and body_top == 0:
         intact_polygon = np.array([[0.0, 0.0], [width, 0.0], [width, height], [0.0, height]], dtype=np.float64)
     # CASE: 모서리가 앞으로 접힘 → 종이 모양에서 모서리 삼각형을 빼고, 접힌 뒷면 삼각형 자리와 접히기 전 외곽을 기억한다
-    if options.dog_ear and options.shape == "rect" and not options.wavy_edges:
+    if options.dog_ear and options.shape == "rect" and not options.wavy_edges and not options.rough_sides:
         intact_polygon = polygon
         polygon, flap = fold_corner(polygon, options, rng)
     alpha = polygon_mask(polygon, width, height)
@@ -1655,6 +1728,9 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
         center_x, center_y = stamp_box.mean(axis=0)
         numbering_hard = stamp_hidden or bool(x0 <= center_x <= x1 and y0 <= center_y <= y1)
 
+    # CASE: 울퉁불퉁한 변이 있음 → 들어간 곳에 걸린 글자는 종이 밖 부분이 보이지 않으므로, 정답 글자 상자를 보이는 부분으로 줄인다
+    if options.rough_sides:
+        word_boxes = visible_word_boxes(word_boxes, alpha)
     return PaperLayout(
         image=paper,
         alpha=fuzzy_alpha,
@@ -1696,7 +1772,51 @@ def make_background(width: int, height: int, options: SampleOptions, rng: random
         lid = center_value + (edge_value - center_value) * radius ** rng.uniform(0.8, 1.6)
         background = np.repeat(lid[..., None], 3, axis=2) + np.array([0.0, 0.0, rng.uniform(0, 4)], dtype=np.float32)
         base = np.median(background.reshape(-1, 3), axis=0)
+    # CASE: 덮개 색이 크게 바뀌는 그라데이션 (2026-11-06 새 케이스. 위 난수를 먼저 뽑아 다른 세트의 난수 흐름은 그대로)
+    if options.cover_gradient_style:
+        background = apply_cover_gradient(background, options, rng)
+        base = np.median(background.reshape(-1, 3), axis=0)
     return np.clip(background, 0, 255).astype(np.uint8), tuple(int(value) for value in base)
+
+
+def apply_cover_gradient(background: np.ndarray, options: SampleOptions, rng: random.Random) -> np.ndarray:
+    """덮개(여백) 이미지에 큰 색 그라데이션을 입힌다 (options.cover_gradient_style). background는 float RGB, 돌려주는 값도 float RGB.
+
+    toward_paper는 한쪽으로 갈수록 종이 색에 가까워지지만, 가장 가까운 곳도 종이와 ΔE 10 안팎은 다르게 둔다 (요구사항: 둘은 항상 다름).
+    """
+    height, width = background.shape[:2]
+    scale = float(max(height, width))
+    rows = (np.arange(height, dtype=np.float32)[:, None] - height / 2) / scale
+    columns = (np.arange(width, dtype=np.float32)[None, :] - width / 2) / scale
+    direction = rng.uniform(0, 2 * np.pi)
+    ramp = columns * np.float32(np.cos(direction)) + rows * np.float32(np.sin(direction))
+    ramp = (ramp - ramp.min()) / max(float(ramp.max() - ramp.min()), 1e-6)  # 0(한쪽 끝) ~ 1(반대쪽 끝)
+    mean_color = background.reshape(-1, 3).mean(axis=0)
+    style = options.cover_gradient_style
+    # CASE 1: 한 방향으로 밝기가 크게 바뀜 (어두운 쪽 ↔ 밝은 쪽 차이 30~70)
+    if style == "linear":
+        amount = rng.uniform(30, 70) * rng.choice([-1, 1])
+        return background + ((ramp - 0.5) * amount)[..., None]
+    # CASE 2: 다른 덮개 색으로 바뀜
+    if style == "two_color":
+        other_name = rng.choice([name for name in BACKGROUND_COLORS if name != options.background_color_name])
+        other = np.array(jitter_color(BACKGROUND_COLORS[other_name], rng, color_jitter_amount(other_name)), dtype=np.float32)
+        weight = ramp[..., None]
+        return background * (1 - weight) + (other + (background - mean_color)) * weight
+    # CASE 3: 한 곳이 밝거나 어둡고 둘레로 갈수록 바뀜
+    if style == "radial":
+        center_row, center_column = rng.uniform(-0.3, 0.3), rng.uniform(-0.3, 0.3)
+        radius = np.sqrt((rows - center_row) ** 2 + (columns - center_column) ** 2)
+        radius = radius / max(float(radius.max()), 1e-6)
+        amount = rng.uniform(30, 60) * rng.choice([-1, 1])
+        return background + ((0.5 - radius) * amount)[..., None]
+    # CASE 4: 한쪽으로 갈수록 종이 색에 가까워짐 (가장 가까운 곳도 ΔE 10 안팎은 다름)
+    paper = np.array(PAPER_COLORS[options.paper_color_name], dtype=np.float32)
+    original_distance = color_distance_lab(np.round(mean_color), PAPER_COLORS[options.paper_color_name])
+    mix = min(rng.uniform(0.5, 0.8), max(0.0, 1.0 - 10.0 / max(original_distance, 1e-6)))
+    target = mean_color * (1 - mix) + paper * mix
+    weight = (ramp ** rng.uniform(1.0, 2.0))[..., None]
+    return background + (target - mean_color) * weight
 
 
 def paper_background_delta_e(paper_rgb, background_rgb, paper_opacity: float) -> float:
@@ -2343,7 +2463,7 @@ def hard_scanner_strip(options: SampleOptions, rng: random.Random) -> None:
 
 def plain_rectangle(options: SampleOptions) -> bool:
     """찢어지거나 접히거나 휘지 않은 직사각형 종이인지 (곧은 그림자·경계선은 이런 종이에만 그린다)."""
-    return options.shape == "rect" and not options.dog_ear and not options.wavy_edges
+    return options.shape == "rect" and not options.dog_ear and not options.wavy_edges and not options.rough_sides
 
 
 def hard_dog_ear(options: SampleOptions, rng: random.Random) -> None:
@@ -2720,6 +2840,41 @@ def save_sample(image_rgb: np.ndarray, truth: dict, path: Path, jpeg_quality: in
     path.with_suffix(".json").write_text(json.dumps(truth, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
+COVER_GRADIENT_STYLES = ("linear", "two_color", "radial", "toward_paper")
+
+
+def add_cover_gradient(index: int, options: SampleOptions, rng: random.Random) -> None:
+    """덮개 색이 크게 바뀌는 그라데이션을 넣는다 (--cover-gradient). 네 가지를 번호 순서대로 돌린다.
+
+    덮개를 연 스캔(lid_open)은 덮개가 검게 바뀌므로 끈다.
+    """
+    options.cover_gradient_style = COVER_GRADIENT_STYLES[index % len(COVER_GRADIENT_STYLES)]
+    options.lid_open = False
+
+
+def add_rough_edges(options: SampleOptions, rng: random.Random) -> None:
+    """두 변 이상을 심하게 울퉁불퉁하게 한다 (--rough-edges, 깊이 1.5~5mm + 잔 들쭉날쭉 0.2~1.5mm).
+
+    종이를 직사각형으로 바꾸고, 곧은 변을 가정해 그리는 특징(그림자·접힌 모서리·휜 변·사다리꼴·찢어짐)과
+    종이 끝 1~3mm 글자·넘버링은 끈다. 이미지 끝에 걸린 변은 고르지 않는다.
+    """
+    options.shape = "rect"
+    options.wing_text = False
+    options.dog_ear = False
+    options.wavy_edges = False
+    options.shadow_side = None
+    options.shadow_side2 = None
+    options.shadow_on_paper = False
+    options.shadow_inside_mm = 0.0
+    options.outline_shadow = False
+    options.edge_text = False
+    options.stamp_near_edge = False
+    candidates = [side for side in ("top", "right", "bottom", "left") if side not in options.cut_sides]
+    count = rng.randint(2, len(candidates))
+    options.rough_sides = tuple(rng.sample(candidates, count))
+    options.rough_amplitude_mm = rng.uniform(1.5, 5.0)
+
+
 def main() -> None:
     """명령줄 인자를 받아 합성 이미지 세트를 만든다."""
     parser = argparse.ArgumentParser(description="합성 스캔 이미지 생성기")
@@ -2733,6 +2888,8 @@ def main() -> None:
     parser.add_argument("--white-shadow", action="store_true", help="흰 덮개 위 흰 종이 + 한 변 그림자 (다른 세트 옵션과 함께 쓰지 않음)")
     parser.add_argument("--varied", action="store_true", help="한글·표·그림·그래프·서식·접히거나 찢어진 모서리를 섞는다 (다른 세트 옵션과 함께 쓰지 않음)")
     parser.add_argument("--broad", action="store_true", help="옅은 색 종이·복사본 띠·좁은 여백·두 단·덮개 연 스캔·150dpi·사진 등 넓은 상황을 섞는다 (다른 세트 옵션과 함께 쓰지 않음)")
+    parser.add_argument("--cover-gradient", action="store_true", help="덮개 색이 크게 바뀌는 그라데이션을 넣는다 (다른 세트 옵션에 더함)")
+    parser.add_argument("--rough-edges", action="store_true", help="두 변 이상을 심하게 울퉁불퉁하게 한다 (다른 세트 옵션에 더함)")
     args = parser.parse_args()
 
     out_dir = Path(args.out)
@@ -2761,6 +2918,12 @@ def main() -> None:
         # CASE: 미농지 세트를 만드는 경우
         if args.mino:
             options = make_mino(options, rng)
+        # CASE: 덮개 색 그라데이션을 더함
+        if args.cover_gradient:
+            add_cover_gradient(index, options, rng)
+        # CASE: 울퉁불퉁한 변을 더함
+        if args.rough_edges:
+            add_rough_edges(options, rng)
         image, truth = generate_sample(options, sample_seed)
         save_sample(image, truth, out_dir / f"sample_{index:03d}.jpg", options.jpeg_quality)
         print(f"sample_{index:03d}.jpg", flush=True)

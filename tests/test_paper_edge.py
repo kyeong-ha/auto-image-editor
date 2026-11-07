@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from auto_image_editor.paper_detector import first_run, paper_start_from_inside, tapers_from_side
+from auto_image_editor.first_search_model import first_run, paper_start_from_inside, tapers_from_side
 
 
 def flags(text: str) -> np.ndarray:
