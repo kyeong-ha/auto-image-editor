@@ -106,7 +106,7 @@ def compare_folder(folder: Path, show_better: bool = False) -> int:
         after_path = before_path.with_name(before_path.name.replace("_base.csv", "_outline.csv"))
         # CASE: 짝이 되는 결과표가 없음 (작업이 중간에 실패함)
         if not after_path.exists():
-            print(f"[{before_path.stem}] 외곽 모형 결과표 없음")
+            print(f"[{before_path.stem}] 2차 탐색 모델 결과표 없음")
             continue
         regressions += compare(before_path, after_path, before_path.name.replace("_base.csv", ""), totals, show_better)
     # CASE: 견준 세트가 있음 → 합계

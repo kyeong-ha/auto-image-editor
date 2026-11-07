@@ -22,7 +22,7 @@ BASIS_ADJACENT = "수직인 두 변"
 BASIS_NUMBERING = "넘버링"
 BASIS_LONGEST = "가장 긴 변"
 BASIS_NONE = "기준 없음"
-BASIS_OUTLINE = "외곽 모형"
+BASIS_OUTLINE = "2차 탐색 모델"
 
 SIDE_NAMES_KO = {"top": "위", "bottom": "아래", "left": "왼쪽", "right": "오른쪽"}
 

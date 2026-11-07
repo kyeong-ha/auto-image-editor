@@ -41,7 +41,7 @@ ANGLE_TOLERANCE_DEG = 1.0
 TIGHTNESS_TOLERANCE_MM = 1.5
 PAPER_CUT_LIMIT_MM = 3.0  # 내용이 잘리지 않는다면 종이는 이만큼까지만 잘라도 된다 (참고 지표)
 # 종이와 여백 색 차이가 이보다 작고 그림자·경계선도 없으면 사람 눈으로도 문서 외곽을 알 수 없다
-# (검수필요가 정답. 완료로 냈다면 자르기·넘버링 등 모든 검사가 맞아야 정답: 2026-11-02 외곽 모형이 이런 문서도 정확히 찾는다)
+# (검수필요가 정답. 완료로 냈다면 자르기·넘버링 등 모든 검사가 맞아야 정답: 2026-11-02 2차 탐색 모델이 이런 문서도 정확히 찾는다)
 INVISIBLE_OUTLINE_DELTA_E = 2.0
 # 참고 지표 (2026-11-03): 종이 끝까지 닿은 내용(종이 끝까지 인쇄된 사진·그림, 종이 끝에서 잘린 글줄)은 종이 끝에서 이 거리(mm) 안에 닿은
 # 상자로 보고, 이 깊이(mm)까지 잘린 것은 '종이 끝 흐린 띠 안의 잘림'으로 따로 센다. 통과 판정(pass)은 바꾸지 않고 pass_edge에만 쓴다
@@ -266,10 +266,10 @@ def truth_path_for(image_path: Path) -> Path:
 def evaluate_one(image_path: str, failure_dir: str | None, use_outline_model: bool | None = None) -> dict:
     """합성 이미지 1장을 처리하고 정답과 비교한다.
 
-    use_outline_model: 외곽 모형을 쓸지 (설정 use_outline_model). None이면 설정 기본값 그대로
+    use_outline_model: 2차 탐색 모델을 쓸지 (설정 use_outline_model). None이면 설정 기본값 그대로
     """
     settings = Settings()
-    # CASE: 외곽 모형 사용 여부를 정해 줌 → 설정 기본값 대신 그 값
+    # CASE: 2차 탐색 모델 사용 여부를 정해 줌 → 설정 기본값 대신 그 값
     if use_outline_model is not None:
         settings.use_outline_model = use_outline_model
     path = Path(image_path)
@@ -637,9 +637,9 @@ def main() -> None:
     parser.add_argument("--only", nargs="*", default=None, help="특정 파일만 (예: sample_003.jpg)")
     parser.add_argument("--from-csv", default=None, help="이미 측정한 결과(CSV)로 보고서만 다시 쓴다")
     parser.add_argument("--outline-model", dest="outline_model", action="store_const", const=True, default=None,
-                        help="외곽 모형도 써서 처리한다 (설정 use_outline_model 켜기)")
+                        help="2차 탐색 모델도 써서 처리한다 (설정 use_outline_model 켜기)")
     parser.add_argument("--no-outline-model", dest="outline_model", action="store_const", const=False,
-                        help="외곽 모형을 쓰지 않는다 (이전 방식만, 설정 use_outline_model 끄기)")
+                        help="2차 탐색 모델을 쓰지 않는다 (1차 탐색 모델만, 설정 use_outline_model 끄기)")
     args = parser.parse_args()
 
     # CASE: 측정은 다시 하지 않고 기존 결과표로 보고서만 다시 쓴다

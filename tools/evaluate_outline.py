@@ -1,4 +1,4 @@
-"""문서 외곽 찾기만 따로 채점한다 (2026-11-01 1단계: 새 외곽 모형 맞추기와 지금의 문서 찾기 비교).
+"""문서 외곽 찾기만 따로 채점한다 (2026-11-01 1단계: 2차 탐색 모델(외곽 맞추기)과 1차 탐색 모델 비교).
 
 합성 이미지의 정답 종이 모양과, 두 방법이 찾은 종이 외곽을 정답 기울기로 바로 세운 좌표에서 변마다 비교한다.
 - 오차(mm): +는 찾은 변이 정답보다 바깥(여백이 남음), -는 안쪽(종이를 잘라 들어감)
@@ -90,7 +90,7 @@ def truth_outline(truth: dict, mapping: ScaleMapping, work_shape: tuple) -> tupl
 def evaluate_one(image_path: str, use_hint: bool = False) -> dict:
     """이미지 1장에서 두 방법의 외곽을 찾아 정답과 비교한다.
 
-    use_hint: 지금 방식이 찾은 기울기를 새 모형의 기울기 후보로 준다 (두 방법을 늘 함께 돌릴 때).
+    use_hint: 1차 탐색 모델이 찾은 기울기를 2차 탐색 모델의 기울기 후보로 준다 (두 방법을 늘 함께 돌릴 때).
     """
     path = Path(image_path)
     truth = json.loads(truth_path_for(path).read_text(encoding="utf-8"))
@@ -117,7 +117,7 @@ def evaluate_one(image_path: str, use_hint: bool = False) -> dict:
            and (whole_paper[side] < visible_paper[side] if side in ("top", "left") else whole_paper[side] > visible_paper[side])]
     record["cut_sides"] = "+".join(cut)
 
-    # 지금의 문서 찾기 (프로그램과 같은 설정)
+    # 1차 탐색 모델 (프로그램과 같은 설정)
     started = time.perf_counter()
     detection = detect_paper(work_bgr, px_per_mm, settings.shadow_min_width_mm, settings.low_contrast_review_score)
     decision = angle_selector.choose_angle_from_sides(detection.sides, settings)
@@ -127,7 +127,7 @@ def evaluate_one(image_path: str, use_hint: bool = False) -> dict:
     record["old_angle_error"] = round(angle_difference(old_angle, truth_angle), 2)
     record["old_basis"] = decision.basis if decision is not None else "none"
 
-    # 새 외곽 모형 맞추기
+    # 2차 탐색 모델(외곽 맞추기)
     started = time.perf_counter()
     fit = fit_outline(work_bgr, px_per_mm, hint_angles=(old_angle,) if use_hint else ())
     record["new_seconds"] = round(time.perf_counter() - started, 2)
@@ -160,7 +160,7 @@ def angle_difference(found: float, truth: float) -> float:
 def write_report(records: list, report_path: Path) -> None:
     """요약 보고서(마크다운)를 쓴다."""
     scored = [record for record in records if "skipped" not in record]
-    lines = ["# 외곽 찾기 비교 (지금 방식 old / 새 모형 new)", "", f"채점한 이미지: {len(scored)}장 (겹친 문서 {len(records) - len(scored)}장 제외)", ""]
+    lines = ["# 외곽 찾기 비교 (1차 탐색 모델 old / 2차 탐색 모델 new)", "", f"채점한 이미지: {len(scored)}장 (겹친 문서 {len(records) - len(scored)}장 제외)", ""]
     lines += ["| 기준 | old | new |", "|---|---|---|"]
     for limit in (GOOD_ERROR_MM, 2.0, 5.0):
         counts = []
@@ -172,7 +172,7 @@ def write_report(records: list, report_path: Path) -> None:
         lines.append(f"| 외곽 못 찾음 ({prefix_name}) | {missing if prefix == 'old' else ''} | {missing if prefix == 'new' else ''} |")
     confident = [record for record in scored if record["new_confident"]]
     confident_good = sum(1 for record in confident if record["new_max_abs"] is not None and record["new_max_abs"] <= GOOD_ERROR_MM)
-    lines += ["", f"새 모형이 '확실'이라고 한 이미지: {len(confident)}장, 그중 네 변 오차 {GOOD_ERROR_MM:g}mm 이하 {confident_good}장", ""]
+    lines += ["", f"2차 탐색 모델이 '확실'이라고 한 이미지: {len(confident)}장, 그중 네 변 오차 {GOOD_ERROR_MM:g}mm 이하 {confident_good}장", ""]
     lines += ["| 세트 | 파일 | 특징 | 걸린 변 | old 오차 (위/아래/왼/오) | new 오차 | new 확실 | new 지지율 |", "|---|---|---|---|---|---|---|---|"]
     for record in sorted(scored, key=lambda item: -(item["new_max_abs"] if item["new_max_abs"] is not None else 999)):
         old = "/".join("-" if record[f"old_{side}"] is None else f"{record[f'old_{side}']:+.1f}" for side in SIDE_NAMES)
@@ -190,7 +190,7 @@ def main() -> None:
     parser.add_argument("--csv", help="결과 표 (csv)")
     parser.add_argument("--report", help="요약 보고서 (md)")
     parser.add_argument("--workers", type=int, default=1)
-    parser.add_argument("--hint", action="store_true", help="지금 방식이 찾은 기울기를 새 모형의 기울기 후보로 준다")
+    parser.add_argument("--hint", action="store_true", help="1차 탐색 모델이 찾은 기울기를 2차 탐색 모델의 기울기 후보로 준다")
     arguments = parser.parse_args()
     paths = [str(Path(item)) for item in arguments.images]
     for folder in arguments.data:

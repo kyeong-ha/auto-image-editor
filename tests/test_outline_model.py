@@ -1,6 +1,6 @@
-"""문서 외곽 모형 맞추기(outline_model) 검사 (2026-11-01 1단계, 11-02 빠른 판·전체 세트 그림자 평가에서 찾은 문제).
+"""2차 탐색 모델(outline_model, 문서 외곽 맞추기) 검사 (2026-11-01 1단계, 11-02 빠른 판·전체 세트 그림자 평가에서 찾은 문제).
 
-지금 방식(paper_detector)이 외곽을 잘못 찾던 경우를 새 모형이 찾는지, 평범한 문서도 그대로 맞히는지 본다.
+1차 탐색 모델(paper_detector)이 외곽을 잘못 찾던 경우를 2차 탐색 모델이 찾는지, 평범한 문서도 그대로 맞히는지 본다.
 이미지는 실행할 때 만들고 저장소에 올리지 않는다.
 """
 
@@ -23,7 +23,7 @@ from tools.make_synthetic import SampleOptions, generate_sample, make_mino, rand
 
 
 def outline_errors(options: SampleOptions, seed: int, tmp_path) -> tuple:
-    """합성 이미지를 만들어 새 모형으로 외곽을 맞추고, 정답과 변마다의 오차(mm)와 맞춘 결과를 돌려준다."""
+    """합성 이미지를 만들어 2차 탐색 모델로 외곽을 맞추고, 정답과 변마다의 오차(mm)와 맞춘 결과를 돌려준다."""
     image, truth = generate_sample(options, seed=seed)
     path = tmp_path / "sample.jpg"
     save_sample(image, truth, path, 92)
@@ -92,7 +92,7 @@ def options_from_set(set_seed: int, index: int, hard: bool = False, mino: bool =
     (93, 149, True, True),
 ], ids=["색있는덮개_바깥그림자", "검은덮개_스캐너띠", "미농지_조명으로갈린덮개", "미농지_작은종이_조명"])
 def test_outline_regressions_from_full_sets(set_seed, index, hard, mino, tmp_path):
-    """전체 세트 그림자 평가(2026-11-02)에서 지금 방식은 맞히고 외곽 모형이 틀렸던 문서: 확실하다고 낸다면 네 변 모두 정답과 1mm 안.
+    """전체 세트 그림자 평가(2026-11-02)에서 1차 탐색 모델은 맞히고 2차 탐색 모델이 틀렸던 문서: 확실하다고 낸다면 네 변 모두 정답과 1mm 안.
     - 색이 있는 덮개 위 다른 색 종이의 바깥 그림자: 그림자를 종이로 넣지 않는다 (덮개에 진 그림자도 그림자로 본다)
     - 검은 덮개 + 조금 밝은 스캐너 띠: 띠 색을 덮개로 보고 검은 덮개를 종이로 본 사각형을 쓰지 않는다
     - 미농지 + 조명으로 두 가지로 갈린 덮개 색: 밝은 쪽 덮개를 종이로 보고 이미지 끝까지 종이라고 한 사각형을 쓰지 않는다
@@ -100,7 +100,7 @@ def test_outline_regressions_from_full_sets(set_seed, index, hard, mino, tmp_pat
     """
     options, seed = options_from_set(set_seed, index, hard, mino)
     errors, fit = outline_errors(options, seed, tmp_path)
-    # CASE: 확실하지 않음 → 처리 흐름은 지금 방식을 쓰므로 괜찮다
+    # CASE: 확실하지 않음 → 처리 흐름은 1차 탐색 모델을 쓰므로 괜찮다
     if not fit.confident:
         return
     assert max(abs(value) for value in errors.values()) <= 1.0, errors

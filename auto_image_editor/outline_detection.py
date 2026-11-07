@@ -1,13 +1,14 @@
-"""외곽 모형(outline_model)으로 찾은 사각형을 문서 찾기 결과(PaperDetection)로 바꾼다 (2026-11-02 3단계).
+"""2차 탐색 모델(outline_model)로 찾은 사각형을 문서 찾기 결과(PaperDetection)로 바꾼다 (2026-11-02 3단계).
+(아래에서 '2차 외곽'은 2차 탐색 모델이 찾은 외곽, '1차 탐색 모델의 외곽'은 paper_detector가 찾은 외곽이다)
 
-지금 방식(paper_detector)으로 찾은 결과에서 여백 색·조명 보정은 그대로 쓰고,
-종이 모양·네 변·종이 색·그림자 띠는 외곽 모형 결과로 바꾸고, 겹친 문서 판정은 새 외곽으로 다시 한다.
+1차 탐색 모델(paper_detector)로 찾은 결과에서 여백 색·조명 보정은 그대로 쓰고,
+종이 모양·네 변·종이 색·그림자 띠는 2차 탐색 모델 결과로 바꾸고, 겹친 문서 판정은 2차 외곽으로 다시 한다.
 - 종이 모양은 네 변(자를 선, 변 안쪽 그림자를 뺀 선)으로 만든 사각형 전체다. 접히거나 찢어진 모서리, 변의 홈도 종이로 본다
   (요구사항 2026-11-01: 종이 전체를 남기고 자른다).
 - 그림자가 있는 변은 그림자 띠(종이 위 그림자 + 종이 바깥 그림자)를 따로 남긴다. 띠 아래 글자를 찾고(자르지 않도록),
   남긴 그림자를 여백으로 세지 않는 데 쓴다.
-- 겹친 문서: 지금 방식이 찾은 외곽이 새 외곽과 거의 같으면 지금 방식의 판정을 그대로 쓰고(외곽선 모양으로 보는 검사들),
-  새 외곽 바깥의 덮개 아닌 큰 덩어리와 새 외곽 바깥의 글자도 본다. 지금 방식의 외곽이 틀렸으면(흰 덮개 위 흰 종이 등)
+- 겹친 문서: 1차 탐색 모델이 찾은 외곽이 2차 외곽과 거의 같으면 1차 탐색 모델의 판정을 그대로 쓰고(외곽선 모양으로 보는 검사들),
+  2차 외곽 바깥의 덮개 아닌 큰 덩어리와 2차 외곽 바깥의 글자도 본다. 1차 탐색 모델의 외곽이 틀렸으면(흰 덮개 위 흰 종이 등)
   그 외곽으로 한 판정은 진짜 종이의 글자·가장자리를 '문서 밖'으로 보므로 쓰지 않는다.
 """
 
@@ -34,7 +35,7 @@ from .paper_detector import (
     polygon_to_mask,
 )
 
-# 종이 바깥 그림자로 보는 덮개까지의 틈 (mm). 외곽 모형은 변에서 1mm부터 덮개를 찾으므로 그림자가 없어도 틈이 1mm 안팎이다
+# 종이 바깥 그림자로 보는 덮개까지의 틈 (mm). 2차 탐색 모델은 변에서 1mm부터 덮개를 찾으므로 그림자가 없어도 틈이 1mm 안팎이다
 OUTER_SHADOW_MIN_GAP_MM = OUTSIDE_COVER_START_MM[0] + 0.5
 # 종이 위 그림자로 보는 최소 폭 (mm)
 INNER_SHADOW_MIN_MM = 0.5
@@ -42,13 +43,13 @@ INNER_SHADOW_MIN_MM = 0.5
 SHADOW_BAND_EXTRA_MM = 0.5
 # 꼭짓점 순서(위왼쪽, 위오른쪽, 아래오른쪽, 아래왼쪽)에서 변마다 양 끝 꼭짓점 번호
 CORNERS_OF_SIDE = {"top": (0, 1), "right": (1, 2), "bottom": (2, 3), "left": (3, 0)}
-# 지금 방식의 외곽과 상관없이 그대로 쓰는 겹친 문서 판정 (다른 종이의 모양을 직접 본 것)
+# 1차 탐색 모델의 외곽과 상관없이 그대로 쓰는 겹친 문서 판정 (다른 종이의 모양을 직접 본 것)
 SHAPE_OVERLAP_KINDS = ("protrusion", "foreign_edge")
-# 지금 방식의 덮개 색이 외곽 모형의 덮개 색과 이 ΔE 안이면 지금 방식이 가려낸 '여백과 다른 색 덩어리'를 믿는다
+# 1차 탐색 모델의 덮개 색이 2차 탐색 모델의 덮개 색과 이 ΔE 안이면 1차 탐색 모델이 가려낸 '여백과 다른 색 덩어리'를 믿는다
 SAME_COVER_DELTA_E = 6.0
 # 두 외곽이 이만큼(겹친 넓이 / 합친 넓이) 같으면 같은 외곽으로 본다
 SAME_OUTLINE_IOU = 0.9
-# 떨어진 종이 조각: 새 외곽 바깥에 이 비율 넘게 있는 덩어리만 본다 (새 외곽 안의 덩어리는 같은 종이의 일부)
+# 떨어진 종이 조각: 2차 외곽 바깥에 이 비율 넘게 있는 덩어리만 본다 (2차 외곽 안의 덩어리는 같은 종이의 일부)
 SEPARATE_OUTSIDE_RATIO = 0.5
 # 두 외곽 견주기: 변 위치가 이만큼(mm) 넘게 다르면 두 변 사이 띠를 보고 어느 쪽이 맞는지 정한다
 SIDE_AGREE_MM = 1.0
@@ -71,10 +72,10 @@ CORNER_PATCH_OUT_MM = (2.0, 6.0)
 CORNER_PATCH_ALONG_MM = (3.0, 10.0)
 CORNER_COVER_MATCH_DELTA_E = 5.0
 CORNER_COVER_MATCH_RATIO = 0.6
-# 안쪽 사각형 판정 (지금 방식이 종이 안의 큰 그림·표를 문서로 찾음): 외곽 모형이 세 변 이상에서 지금 방식보다 1mm 넘게 바깥이고
-# (나머지 변은 1mm 안으로 같음. 그림이 그 변의 종이 끝까지 닿은 경우), 다른 변마다 지금 방식 변 바로 바깥 띠(0.5~3mm)의 픽셀 중
-# 이 비율 넘게 '외곽 모형 변 바로 안쪽(1~4mm)의 종이 색'이고 덮개 색인 픽셀은 이 비율 이하면, 지금 방식 변 너머로 같은 종이가
-# 이어지는 것이라 외곽 모형을 쓴다. 겹친 다른 종이는 보통 한두 변 쪽으로만 튀어나와 해당하지 않는다
+# 안쪽 사각형 판정 (1차 탐색 모델이 종이 안의 큰 그림·표를 문서로 찾음): 2차 탐색 모델이 세 변 이상에서 1차 탐색 모델보다 1mm 넘게 바깥이고
+# (나머지 변은 1mm 안으로 같음. 그림이 그 변의 종이 끝까지 닿은 경우), 다른 변마다 1차 탐색 모델의 변 바로 바깥 띠(0.5~3mm)의 픽셀 중
+# 이 비율 넘게 '2차 탐색 모델의 변 바로 안쪽(1~4mm)의 종이 색'이고 덮개 색인 픽셀은 이 비율 이하면, 1차 탐색 모델의 변 너머로 같은 종이가
+# 이어지는 것이라 2차 탐색 모델을 쓴다. 겹친 다른 종이는 보통 한두 변 쪽으로만 튀어나와 해당하지 않는다
 INNER_RECT_MIN_SIDES = 3
 INNER_RECT_OUTSIDE_MM = (0.5, 3.0)
 INNER_RECT_PAPER_MM = (1.0, 4.0)
@@ -83,7 +84,7 @@ INNER_RECT_MAX_COVER_SHARE = 0.05
 # 픽셀을 종이 색으로 보는 기준: 종이 색과 이 ΔE 안이고 덮개 색까지 거리의 BAND_MATCH_RATIO 이하
 INNER_RECT_PAPER_DELTA_E = 6.0
 # 안쪽 사각형 판정의 '종이 여백에 둘러싸인 그림' (2026-11-03): 같은 종이 띠가 확인된 변이 INNER_RECT_MIN_SIDES 이상이면, 나머지 다른 변은
-# 바로 바깥이 종이 색이 아니어도(그림 위쪽 하늘이 덮개와 같은 회색 등), 그 변 바로 바깥의 '종이 색이 아닌 영역'이 외곽 모형 사각형 끝
+# 바로 바깥이 종이 색이 아니어도(그림 위쪽 하늘이 덮개와 같은 회색 등), 그 변 바로 바깥의 '종이 색이 아닌 영역'이 2차 탐색 모델의 사각형 끝
 # (안쪽 1mm)까지 이어지지 않으면 같은 종이 안의 그림으로 본다. 덮개는 종이 뒤에 있어 종이 바깥과 이어지고, 그림자·겹친 다른 종이·
 # 두 문서 사이 빈틈도 외곽 끝까지 이어진다. 종이와 덮개 색이 이만큼(ΔE) 넘게 다를 때만 본다 (미농지 등은 종이 색 구분이 불안정)
 ENCLOSED_MIN_PAPER_COVER_DELTA_E = 8.0
@@ -97,7 +98,7 @@ PRINTED_LINE_BEYOND_SAME_L = 5.0
 PRINTED_LINE_INSIDE_MM = 5.0
 PRINTED_LINE_MIN_INK_PIXELS = 200
 PRINTED_LINE_MIN_SIDES = 3
-# 종이 끝이 모서리 너머로 이어지는 변 (2026-11-03, 미농지 + 덮개와 비슷한 색 + 고르지 않은 조명 + 이미지 끝에 걸린 변): 외곽 모형 변 S 옆의
+# 종이 끝이 모서리 너머로 이어지는 변 (2026-11-03, 미농지 + 덮개와 비슷한 색 + 고르지 않은 조명 + 이미지 끝에 걸린 변): 2차 탐색 모델의 변 S 옆의
 # 이웃 변 A를 모서리 너머(S 바깥)로 늘였을 때도 A의 안팎 색 차이가 이어지면, 종이가 S 너머까지 있는 것이라 S는 종이 끝이 아니다
 # (조명으로 어두워진 종이 여백을 덮개로 보고 글자 덩어리 끝을 변으로 잡은 경우. 진짜 모서리 너머는 덮개라 색 차이가 거의 없다).
 # A 위의 색 차이는 모서리에서 안쪽으로 이 구간(mm), 늘인 곳은 모서리 너머 이 구간(mm)에서 재고(늘인 곳은 이만큼(mm) 넘게 잴 수 있어야 함),
@@ -129,7 +130,7 @@ def outlines_agree(first: PaperDetection, second: PaperDetection) -> bool:
 def shadow_widths_mm(side_fit) -> tuple:
     """변 하나의 그림자 폭 (종이 바깥, 종이 위) (mm). 그림자가 없으면 0."""
     outer = 0.0
-    # CASE: 덮개까지 틈이 1.5mm 넘음 → 그 틈은 종이 바깥 그림자 (외곽 모형 변 검사에서 덮개를 어둡게 한 그림자임을 확인했다)
+    # CASE: 덮개까지 틈이 1.5mm 넘음 → 그 틈은 종이 바깥 그림자 (2차 탐색 모델의 변 검사에서 덮개를 어둡게 한 그림자임을 확인했다)
     if side_fit.outside_gap_mm is not None and side_fit.outside_gap_mm >= OUTER_SHADOW_MIN_GAP_MM:
         outer = float(side_fit.outside_gap_mm)
     inner = float(side_fit.inner_shadow_mm) if side_fit.inner_shadow_mm >= INNER_SHADOW_MIN_MM else 0.0
@@ -142,7 +143,7 @@ def inset_quad(lines: dict, center: np.ndarray, distance_px: float) -> np.ndarra
 
 
 def paper_lab_in_quad(lab: np.ndarray, quad: np.ndarray, lines: dict, px_per_mm: float) -> tuple:
-    """사각형 종이의 색을 지금 방식(estimate_paper_lab)과 같은 규칙으로 잰다. 돌려주는 값: (종이 색 Lab, 종이 끝 안쪽 띠 색을 썼는지)
+    """사각형 종이의 색을 1차 탐색 모델(estimate_paper_lab)과 같은 규칙으로 잰다. 돌려주는 값: (종이 색 Lab, 종이 끝 안쪽 띠 색을 썼는지)
 
     종이 모양이 사각형이므로 안쪽(5mm 안)과 종이 끝 안쪽 띠(2~12mm)를 큰 침식 연산 대신 안으로 줄인 사각형으로 바로 만든다.
     띠 픽셀은 가장 가까운 변으로 나눈다.
@@ -180,9 +181,9 @@ def paper_lab_in_quad(lab: np.ndarray, quad: np.ndarray, lines: dict, px_per_mm:
 
 
 def detection_from_outline(fit: OutlineFit, base: PaperDetection, work_bgr: np.ndarray, px_per_mm: float) -> PaperDetection | None:
-    """외곽 모형 결과(확실한 것)로 문서 찾기 결과를 만든다. 네 변으로 종이 모양을 만들 수 없으면 None.
+    """2차 탐색 모델 결과(확실한 것)로 문서 찾기 결과를 만든다. 네 변으로 종이 모양을 만들 수 없으면 None.
 
-    base: 지금 방식으로 찾은 결과 (여백 색·조명 보정은 그대로 쓰고, 겹친 문서 판정은 새 외곽과 견주어 다시 한다)
+    base: 1차 탐색 모델로 찾은 결과 (여백 색·조명 보정은 그대로 쓰고, 겹친 문서 판정은 2차 외곽과 견주어 다시 한다)
     """
     lines = {name: side.line for name, side in fit.sides.items()}
     quad = build_quad(lines)
@@ -191,7 +192,7 @@ def detection_from_outline(fit: OutlineFit, base: PaperDetection, work_bgr: np.n
         return None
     shape = work_bgr.shape[:2]
     paper_mask = polygon_to_mask(quad, shape)
-    # 종이 색: 지금 방식과 같게 살짝 흐린 이미지를 조명 보정해 잰다
+    # 종이 색: 1차 탐색 모델과 같게 살짝 흐린 이미지를 조명 보정해 잰다
     lab = base.corrected_lab(cv2.GaussianBlur(work_bgr, (0, 0), 1.0))
     paper_lab, paper_color_from_edge = paper_lab_in_quad(lab, quad, lines, px_per_mm)
 
@@ -263,34 +264,34 @@ def detection_from_outline(fit: OutlineFit, base: PaperDetection, work_bgr: np.n
 
 def outline_overlap(fit: OutlineFit, base: PaperDetection, quad: np.ndarray, sides: dict, work_bgr: np.ndarray,
                     paper_lab: np.ndarray, px_per_mm: float) -> tuple:
-    """새 외곽으로 겹친 문서를 판정한다. 돌려주는 값: (겹친 문서 의심, 설명)
+    """2차 외곽으로 겹친 문서를 판정한다. 돌려주는 값: (겹친 문서 의심, 설명)
 
-    1. 지금 방식이 다른 종이의 모양을 직접 본 판정 (튀어나온 영역, 네 변과 다른 직선 테두리), 또는 지금 방식의 외곽이
-       새 외곽과 거의 같을 때의 판정 (같은 외곽으로 한 판정이므로)
-    2. 지금 방식이 가려낸 '여백과 다른 색 덩어리'(조명 보정 포함)를 믿을 수 있으면 (지금 방식의 덮개 색이 외곽 모형의 덮개 색과
-       같음), 그 덩어리로 새 외곽에 대해 다시 본다: 새 외곽 바깥으로 크게 튀어나왔는지(포스트잇 같은 부착물은 뺀다),
-       새 외곽 바깥의 떨어진 큰 종이 조각(외곽 모형의 덮개 색에 더 가까운 덩어리는 뺀다).
-       지금 방식이 종이 색을 덮개 색으로 잘못 골랐으면 그 덩어리는 진짜 덮개라 쓰지 않는다.
-       (변이 끝난 뒤에도 이어지는지는 덩어리 윤곽이 변과 맞아야 하는 검사라, 그림자를 뺀 새 외곽의 변으로는 다시 보지 않는다)
-    3. 새 외곽 바깥의 글자 (여백과 색이 비슷한 다른 종이)
+    1. 1차 탐색 모델이 다른 종이의 모양을 직접 본 판정 (튀어나온 영역, 네 변과 다른 직선 테두리), 또는 1차 탐색 모델의 외곽이
+       2차 외곽과 거의 같을 때의 판정 (같은 외곽으로 한 판정이므로)
+    2. 1차 탐색 모델이 가려낸 '여백과 다른 색 덩어리'(조명 보정 포함)를 믿을 수 있으면 (1차 탐색 모델의 덮개 색이 2차 탐색 모델의 덮개 색과
+       같음), 그 덩어리로 2차 외곽에 대해 다시 본다: 2차 외곽 바깥으로 크게 튀어나왔는지(포스트잇 같은 부착물은 뺀다),
+       2차 외곽 바깥의 떨어진 큰 종이 조각(2차 탐색 모델의 덮개 색에 더 가까운 덩어리는 뺀다).
+       1차 탐색 모델이 종이 색을 덮개 색으로 잘못 골랐으면 그 덩어리는 진짜 덮개라 쓰지 않는다.
+       (변이 끝난 뒤에도 이어지는지는 덩어리 윤곽이 변과 맞아야 하는 검사라, 그림자를 뺀 2차 외곽의 변으로는 다시 보지 않는다)
+    3. 2차 외곽 바깥의 글자 (여백과 색이 비슷한 다른 종이)
     """
-    # CASE: 지금 방식이 겹친 문서로 판정했고, 다른 종이의 모양을 직접 봤거나 지금 방식의 외곽이 새 외곽과 거의 같음 → 그 판정을 쓴다
+    # CASE: 1차 탐색 모델이 겹친 문서로 판정했고, 다른 종이의 모양을 직접 봤거나 1차 탐색 모델의 외곽이 2차 외곽과 거의 같음 → 그 판정을 쓴다
     if base.overlap_suspected and (base.overlap_kind in SHAPE_OVERLAP_KINDS or outlines_agree(base, replace(base, quad=quad))):
         return True, base.overlap_detail
     lab = base.corrected_lab(cv2.GaussianBlur(work_bgr, (0, 0), 1.0))
     cover_lab = fit.evidence.cover_lab if fit.evidence is not None else None
-    # CASE: 지금 방식의 덮개 색이 외곽 모형의 덮개 색과 같음 → 지금 방식이 가려낸 덩어리로 새 외곽에 대해 다시 본다
+    # CASE: 1차 탐색 모델의 덮개 색이 2차 탐색 모델의 덮개 색과 같음 → 1차 탐색 모델이 가려낸 덩어리로 2차 외곽에 대해 다시 본다
     if cover_lab is None or np.linalg.norm(np.asarray(base.background.mean_lab) - cover_lab) <= SAME_COVER_DELTA_E:
         lines = {name: side_line.line for name, side_line in sides.items()}
         found, detail = detect_overlap(base.component_mask, sides, lines, lab, base.background, paper_lab, px_per_mm)
-        # CASE: 여백과 다른 색 덩어리가 새 외곽 바깥으로 크게 튀어나옴
+        # CASE: 여백과 다른 색 덩어리가 2차 외곽 바깥으로 크게 튀어나옴
         if found:
             return True, detail
-        # CASE: 지금 방식이 떨어진 덩어리를 남겼음 → 새 외곽 바깥의 종이 같은 것만 떨어진 종이 조각으로 본다
+        # CASE: 1차 탐색 모델이 떨어진 덩어리를 남겼음 → 2차 외곽 바깥의 종이 같은 것만 떨어진 종이 조각으로 본다
         if base.other_blobs_mask is not None and base.other_blobs_mask.any():
             new_mask = polygon_to_mask(quad, work_bgr.shape[:2]) > 0
             found, detail = detect_separate_paper(paper_blobs_outside(base.other_blobs_mask, new_mask, lab, paper_lab, cover_lab), px_per_mm)
-            # CASE: 새 외곽 바깥에 큰 종이 조각이 있음
+            # CASE: 2차 외곽 바깥에 큰 종이 조각이 있음
             if found:
                 return True, detail
     return detect_outside_text(work_bgr, quad, sides, px_per_mm)
@@ -307,7 +308,7 @@ def paper_blobs_outside(blobs: np.ndarray, paper: np.ndarray, lab: np.ndarray, p
         if float((blob & ~paper).sum()) <= SEPARATE_OUTSIDE_RATIO * float(blob.sum()):
             continue
         color = np.median(lab[blob], axis=0)
-        # CASE: 외곽 모형의 덮개 색에 더 가까움 → 덮개 (조명·얼룩으로 조금 다르게 보이는 곳)
+        # CASE: 2차 탐색 모델의 덮개 색에 더 가까움 → 덮개 (조명·얼룩으로 조금 다르게 보이는 곳)
         if cover_lab is not None and np.linalg.norm(color - cover_lab) < np.linalg.norm(color - paper_lab):
             continue
         kept[blob] = 255
@@ -315,7 +316,7 @@ def paper_blobs_outside(blobs: np.ndarray, paper: np.ndarray, lab: np.ndarray, p
 
 
 def base_outline_sure(base: PaperDetection, base_angle_reliable: bool, low_contrast_review_score: float) -> bool:
-    """지금 방식이 찾은 외곽을 그 자체로 믿을 수 있는지 (외곽 때문에 검수 대상이 될 사유가 없음).
+    """1차 탐색 모델이 찾은 외곽을 그 자체로 믿을 수 있는지 (외곽 때문에 검수 대상이 될 사유가 없음).
 
     종이 모양이 정상이고, 종이와 여백 색 차이 점수가 검수 기준 이상이며, 문서가 이미지 끝에 너무 많이 닿지 않았고,
     문서 변(그림자·평행한 두 변·수직인 두 변)으로 기울기를 정할 수 있을 때.
@@ -431,11 +432,11 @@ def invisible_sides_with_text_beyond(fit: OutlineFit, work_bgr: np.ndarray, px_p
 
 
 def base_inside_same_paper(outline_quad: np.ndarray, base_quad: np.ndarray, lab: np.ndarray, px_per_mm: float) -> bool:
-    """지금 방식의 사각형이 외곽 모형 사각형 안에 있고(세 변 이상이 1mm 넘게 안쪽, 나머지는 같음), 그 변들 바로 바깥이 같은 종이인지.
+    """1차 탐색 모델의 사각형이 2차 탐색 모델의 사각형 안에 있고(세 변 이상이 1mm 넘게 안쪽, 나머지는 같음), 그 변들 바로 바깥이 같은 종이인지.
 
-    변마다 '같은 종이'는 지금 방식 변 바로 바깥 띠(0.5~3mm) 픽셀의 80% 넘게가 외곽 모형 변 바로 안쪽(1~4mm)의 종이 색이고
-    덮개 색(외곽 모형 변 바깥 2~6mm, 이미지 끝 변은 다른 변들의 덮개 색)인 픽셀이 5% 이하일 때다.
-    진짜 종이 끝이면 바로 바깥은 덮개나 그림자다. 그림이 큰 문서에서 지금 방식이 그림 테두리를 변으로 잡으면 바로 바깥은 종이 여백이다.
+    변마다 '같은 종이'는 1차 탐색 모델의 변 바로 바깥 띠(0.5~3mm) 픽셀의 80% 넘게가 2차 탐색 모델의 변 바로 안쪽(1~4mm)의 종이 색이고
+    덮개 색(2차 탐색 모델의 변 바깥 2~6mm, 이미지 끝 변은 다른 변들의 덮개 색)인 픽셀이 5% 이하일 때다.
+    진짜 종이 끝이면 바로 바깥은 덮개나 그림자다. 그림이 큰 문서에서 1차 탐색 모델이 그림 테두리를 변으로 잡으면 바로 바깥은 종이 여백이다.
     """
     shape = lab.shape[:2]
     center = outline_quad.mean(axis=0)
@@ -451,7 +452,7 @@ def base_inside_same_paper(outline_quad: np.ndarray, base_quad: np.ndarray, lab:
         # CASE: 두 변이 같음 → 이 변은 보지 않는다
         if abs(offset) <= SIDE_AGREE_MM:
             continue
-        # CASE: 외곽 모형 변이 지금 방식보다 안쪽 → 안쪽 사각형이 아니다
+        # CASE: 2차 탐색 모델의 변이 1차 탐색 모델보다 안쪽 → 안쪽 사각형이 아니다
         if offset < 0:
             return False
         base_points = side_samples(base_quad, name)
@@ -464,7 +465,7 @@ def base_inside_same_paper(outline_quad: np.ndarray, base_quad: np.ndarray, lab:
         cover_color = np.median(lab[cover], axis=0) if cover.sum() >= BAND_MIN_PIXELS else None
         sides.append((outside, np.median(lab[paper], axis=0), cover_color))
     covers = [cover for _, _, cover in sides if cover is not None]
-    # CASE: 지금 방식보다 바깥인 변이 적음(겹친 다른 종이일 수 있음) 또는 덮개 색을 잰 변이 없음
+    # CASE: 1차 탐색 모델보다 바깥인 변이 적음(겹친 다른 종이일 수 있음) 또는 덮개 색을 잰 변이 없음
     if len(sides) < INNER_RECT_MIN_SIDES or not covers:
         return False
     same_paper_sides = 0
@@ -492,16 +493,16 @@ def base_inside_same_paper(outline_quad: np.ndarray, base_quad: np.ndarray, lab:
         # CASE: 종이와 덮개 색이 충분히 다르지 않음 → 종이 색이 아닌 영역을 믿고 가려낼 수 없다
         if np.linalg.norm(paper_color - cover_color) < ENCLOSED_MIN_PAPER_COVER_DELTA_E:
             return False
-        # CASE: 변 바로 바깥의 종이 색이 아닌 영역이 외곽 모형 끝까지 이어짐 (덮개·그림자·다른 종이)
+        # CASE: 변 바로 바깥의 종이 색이 아닌 영역이 2차 탐색 모델의 사각형 끝까지 이어짐 (덮개·그림자·다른 종이)
         if not enclosed_by_paper(outside, outline_quad, lab, paper_color, px_per_mm):
             return False
     return True
 
 
 def enclosed_by_paper(seed: np.ndarray, outline_quad: np.ndarray, lab: np.ndarray, paper_color: np.ndarray, px_per_mm: float) -> bool:
-    """seed(지금 방식 변 바로 바깥 띠)에서 시작한 '종이 색이 아닌 영역'이 외곽 모형 사각형 끝까지 이어지지 않는지 (종이 여백에 둘러싸였는지).
+    """seed(1차 탐색 모델의 변 바로 바깥 띠)에서 시작한 '종이 색이 아닌 영역'이 2차 탐색 모델의 사각형 끝까지 이어지지 않는지 (종이 여백에 둘러싸였는지).
 
-    종이 색이 아닌 픽셀(종이 색과 ΔE 6 넘게 다름)을 외곽 모형 사각형 안쪽(끝에서 1mm 들어온 곳까지)에서만 이어 보고,
+    종이 색이 아닌 픽셀(종이 색과 ΔE 6 넘게 다름)을 2차 탐색 모델의 사각형 안쪽(끝에서 1mm 들어온 곳까지)에서만 이어 보고,
     seed와 닿은 덩어리가 그 경계에 닿으면 덮개·그림자·다른 종이처럼 종이 바깥과 이어진 것이다.
     """
     shape = lab.shape[:2]
@@ -598,7 +599,7 @@ def edge_steps_along(lab: np.ndarray, start: np.ndarray, direction: np.ndarray, 
 
 
 def sides_with_paper_beyond_corner(fit: OutlineFit, base: PaperDetection, work_bgr: np.ndarray, px_per_mm: float) -> list:
-    """외곽 모형의 종이 끝 변(edge) 중, 이웃 변의 안팎 색 차이가 모서리 너머(이 변 바깥)까지 이어지는 변 이름들 (종이가 이 변 너머까지 있음)."""
+    """2차 탐색 모델의 종이 끝 변(edge) 중, 이웃 변의 안팎 색 차이가 모서리 너머(이 변 바깥)까지 이어지는 변 이름들 (종이가 이 변 너머까지 있음)."""
     # CASE: 사각형이 없음
     if fit.quad is None:
         return []
@@ -649,16 +650,16 @@ def inset_quad_by(quad: np.ndarray, distance_px: float) -> np.ndarray:
 
 
 def compare_with_base(outline: PaperDetection, base: PaperDetection, work_bgr: np.ndarray, px_per_mm: float) -> bool:
-    """외곽 모형의 외곽을 지금 방식의 외곽(그 자체로 믿을 수 있을 때)과 변마다 견준다. 돌려주는 값: 외곽 모형을 쓸지
+    """2차 탐색 모델의 외곽을 1차 탐색 모델의 외곽(그 자체로 믿을 수 있을 때)과 변마다 견준다. 돌려주는 값: 2차 탐색 모델을 쓸지
 
-    - 네 변이 모두 1mm 안으로 같으면 지금 방식을 쓴다 (같은 외곽이면 그림자 띠·모양 규칙 등 오래 검증한 지금 방식 결과 그대로)
+    - 네 변이 모두 1mm 안으로 같으면 1차 탐색 모델을 쓴다 (같은 외곽이면 그림자 띠·모양 규칙 등 오래 검증한 1차 탐색 모델 결과 그대로)
     - 변 위치가 1mm 넘게 다른 변은 두 변 사이 띠의 색을 본다.
       그림자이거나 덮개 색 → 안쪽 변이 맞다 (그림자·덮개는 결과에서 뺀다) / 종이 색 → 바깥 변이 맞다 (종이를 잘라 내지 않는다) /
-      알 수 없음 → 지금 방식이 맞다고 본다 (지금 방식은 확실했으므로)
-      지금 방식이 겹친 문서를 의심했으면, 외곽 모형이 바깥인 변의 종이 색 띠는 다른 종이일 수 있어 알 수 없음으로 본다
-    - 다른 변이 모두 외곽 모형 쪽이 맞을 때만 외곽 모형을 쓴다 (지금 방식이 그림자·덮개를 품었거나 종이를 잘라 낸 경우)
+      알 수 없음 → 1차 탐색 모델이 맞다고 본다 (1차 탐색 모델은 확실했으므로)
+      1차 탐색 모델이 겹친 문서를 의심했으면, 2차 탐색 모델이 바깥인 변의 종이 색 띠는 다른 종이일 수 있어 알 수 없음으로 본다
+    - 다른 변이 모두 2차 탐색 모델 쪽이 맞을 때만 2차 탐색 모델을 쓴다 (1차 탐색 모델이 그림자·덮개를 품었거나 종이를 잘라 낸 경우)
     """
-    # CASE: 지금 방식의 네 변 사각형이 없음 → 견줄 수 없어 외곽 모형을 쓴다
+    # CASE: 1차 탐색 모델의 네 변 사각형이 없음 → 견줄 수 없어 2차 탐색 모델을 쓴다
     if base.quad is None:
         return True
     shape = work_bgr.shape[:2]
@@ -666,8 +667,8 @@ def compare_with_base(outline: PaperDetection, base: PaperDetection, work_bgr: n
     outline_quad = np.asarray(outline.quad, dtype=np.float64)
     base_quad = np.asarray(base.quad, dtype=np.float64)
     center = outline_quad.mean(axis=0)
-    # CASE: 지금 방식이 종이 안의 큰 그림·표를 문서로 찾음 (네 변 너머로 같은 종이가 이어짐) → 외곽 모형
-    # (외곽 모형을 처음 만든 이유인 '그림이 큰 문서'. 다른 종이의 모양을 직접 본 겹친 문서 판정이 있으면 하지 않는다)
+    # CASE: 1차 탐색 모델이 종이 안의 큰 그림·표를 문서로 찾음 (네 변 너머로 같은 종이가 이어짐) → 2차 탐색 모델
+    # (2차 탐색 모델을 처음 만든 이유인 '그림이 큰 문서'. 다른 종이의 모양을 직접 본 겹친 문서 판정이 있으면 하지 않는다)
     if base.overlap_kind not in SHAPE_OVERLAP_KINDS and base_inside_same_paper(outline_quad, base_quad, lab, px_per_mm):
         return True
     outline_wrong = False
@@ -679,7 +680,7 @@ def compare_with_base(outline: PaperDetection, base: PaperDetection, work_bgr: n
         outward = points.mean(axis=0) - center
         normal = base_line.normal()
         normal = normal if normal @ outward > 0 else -normal
-        # 외곽 모형 변이 지금 방식 변보다 바깥이면 +
+        # 2차 탐색 모델의 변이 1차 탐색 모델의 변보다 바깥이면 +
         offset = float(np.median(((points - base_line.point) @ normal))) / px_per_mm
         # CASE: 두 변이 거의 같음
         if abs(offset) <= SIDE_AGREE_MM:
@@ -697,20 +698,20 @@ def compare_with_base(outline: PaperDetection, base: PaperDetection, work_bgr: n
         if band_mask.sum() >= BAND_MIN_PIXELS and paper_mask.sum() >= BAND_MIN_PIXELS:
             cover = np.median(lab[cover_mask], axis=0) if cover_mask.sum() >= BAND_MIN_PIXELS else None
             verdict = band_verdict(np.median(lab[band_mask], axis=0), np.median(lab[paper_mask], axis=0), cover)
-        # CASE: 외곽 모형 변이 안쪽인데 띠 색만으로는 덮개라고 할 수 없음 → 모서리에서 띠가 이웃 변 바깥 덮개로 이어지는지 본다
+        # CASE: 2차 탐색 모델의 변이 안쪽인데 띠 색만으로는 덮개라고 할 수 없음 → 모서리에서 띠가 이웃 변 바깥 덮개로 이어지는지 본다
         # (덮개 색 그라데이션으로 밝아진 덮개가 종이 색에 가까워진 경우)
         if verdict not in ("shadow", "cover") and not outline_outer and paper_mask.sum() >= BAND_MIN_PIXELS:
             if band_continues_cover_at_corners(lab, outline_quad, name, np.median(lab[paper_mask], axis=0), px_per_mm):
                 verdict = "cover"
         inner_right = verdict in ("shadow", "cover")
-        # 지금 방식이 겹친 문서를 의심했으면 바깥 띠가 종이 색이어도 다른 종이일 수 있어 바깥 변이 맞다고 보지 않는다
+        # 1차 탐색 모델이 겹친 문서를 의심했으면 바깥 띠가 종이 색이어도 다른 종이일 수 있어 바깥 변이 맞다고 보지 않는다
         outer_right = verdict == "paper" and not base.overlap_suspected
-        # CASE: 외곽 모형 쪽이 맞음 (안쪽이 맞고 외곽 모형이 안쪽, 또는 바깥이 맞고 외곽 모형이 바깥)
+        # CASE: 2차 탐색 모델 쪽이 맞음 (안쪽이 맞고 2차 탐색 모델이 안쪽, 또는 바깥이 맞고 2차 탐색 모델이 바깥)
         if (inner_right and not outline_outer) or (outer_right and outline_outer):
             continue
         outline_wrong = True
-    # CASE: 네 변이 모두 같음 → 지금 방식 그대로
+    # CASE: 네 변이 모두 같음 → 1차 탐색 모델 그대로
     if different == 0:
         return False
-    # 다른 변이 모두 외곽 모형 쪽이 맞을 때만 외곽 모형을 쓴다
+    # 다른 변이 모두 2차 탐색 모델 쪽이 맞을 때만 2차 탐색 모델을 쓴다
     return not outline_wrong
