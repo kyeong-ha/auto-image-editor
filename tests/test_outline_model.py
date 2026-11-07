@@ -297,7 +297,7 @@ def test_rough_edge_is_measured_and_told_apart():
     results = {}
     for name, (first, second) in {"top": (0, 1), "right": (1, 2), "bottom": (2, 3), "left": (3, 0)}.items():
         normal = outward_normal(quad[first], quad[second], center)
-        _, edges = measure_paper_edge(lab, quad[first], quad[second], normal, px_per_mm)
+        _, edges, _, _ = measure_paper_edge(lab, quad[first], quad[second], normal, px_per_mm)
         results[name] = rough_profile(edges)
     assert results["top"] is not None
     assert 3.0 <= float(np.ptp(np.percentile(results["top"], [5, 95]))) <= 4.5

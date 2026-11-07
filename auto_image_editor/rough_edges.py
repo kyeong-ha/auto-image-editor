@@ -5,7 +5,8 @@
 들어간 곳에는 덮개가 1.3~3mm 남았다.
 
 요구사항(2026-11-07 결정): 종이를 조금 잘라 덮개가 거의 안 보이게 하되, 잘라 낼 부분에 글자·표 등 내용이 있으면 자르지 않고 여백으로 둔다.
-→ 변을 따라 1mm마다 실제 종이 끝(덮개 색에서 종이 색으로 바뀌는 곳)을 재어, 그 변이 울퉁불퉁하면 종이 모양을 잰 끝을 따르게 바꾼다.
+→ 변을 따라 1mm마다 실제 종이 끝(덮개 색에서 종이 색으로 바뀌는 곳)을 재어 울퉁불퉁한 변인지 보고, 그런 변은 종이 끝 띠 안에서
+  픽셀마다 종이·덮개를 갈라(바깥 덮개와 이어진 덮개 색만 덮개) 종이 모양을 실제 종이 끝에 맞춘다.
   자르기 계산은 이 종이 모양으로 여백(덮개)은 줄이고 종이는 남기는 쪽을 고르며, 글자·넘버링은 원래대로 반드시 남긴다.
 """
 
@@ -43,6 +44,15 @@ ROUGH_MAX_JUMP_MM = 2.5
 ROUGH_MAX_JUMP_RATIO = 0.1
 # 잰 종이 끝이 찾은 변에서 이만큼(mm)보다 멀면 종이 끝이 아니다 (다른 물체·그림자)
 ROUGH_MAX_OFFSET_MM = 7.0
+# 종이 끝 띠(픽셀마다 종이·덮개를 가르는 곳): 가장 들어간 곳에서 이만큼(mm) 더 안쪽부터, 가장 튀어나온 곳에서 이만큼(mm) 더 바깥까지.
+# 바깥 끝에서 이만큼(mm) 안은 덮개로 보고, 거기와 이어진 덮개 색 픽셀만 덮개로 뺀다 (종이 안 글자는 덮개와 이어지지 않아 종이로 남는다).
+# 1mm 간격으로 잰 끝만 따르면 0.2~1.5mm 잔 들쭉날쭉 사이 덮개가 종이 안에 남아 글자처럼 보여, 자르기가 덮개를 남겼다
+ROUGH_ZONE_INNER_MM = 1.0
+ROUGH_ZONE_OUTER_MM = 1.5
+ROUGH_ZONE_SEED_MM = 0.75
+# 글자 찾기에서는 종이 끝 띠 안 종이를 이만큼(mm) 더 깎는다: 덮개 사이로 튀어나온 가는 종이 이빨(폭 0.5~3mm)이
+# 덮개보다 어두우면(밝은 덮개 위 갈색 종이) 글자처럼 보여, 자르기가 덮개를 남겼다
+ROUGH_CONTENT_ERODE_MM = 1.5
 
 
 def outward_normal(start: np.ndarray, end: np.ndarray, center: np.ndarray) -> np.ndarray:
@@ -55,7 +65,7 @@ def outward_normal(start: np.ndarray, end: np.ndarray, center: np.ndarray) -> np
 def measure_paper_edge(lab: np.ndarray, start: np.ndarray, end: np.ndarray, normal: np.ndarray, px_per_mm: float) -> tuple:
     """변(start → end)을 따라 1mm마다 실제 종이 끝이 변에서 얼마나 떨어져 있는지(mm, +면 바깥) 잰다.
 
-    돌려주는 값: (변 위 점들, 종이 끝 거리 배열(잴 수 없는 곳은 NaN))
+    돌려주는 값: (변 위 점들, 종이 끝 거리 배열(잴 수 없는 곳은 NaN), 자리마다 덮개 색(잴 수 없는 곳은 NaN), 종이 색(없으면 None))
     그 자리 안쪽 7~10mm를 종이 색, 바깥 5~8mm를 덮개 색으로 보고, 바깥에서 안쪽으로 오며 종이 색에 더 가까운 점이
     0.75mm 넘게 이어지는 첫 곳을 종이 끝으로 본다. 덮개 색이 이미지 위치에 따라 바뀌어도(그라데이션) 그 자리 색으로 견준다.
     """
@@ -69,6 +79,7 @@ def measure_paper_edge(lab: np.ndarray, start: np.ndarray, end: np.ndarray, norm
     cover_slice = (offsets >= ROUGH_COVER_RANGE_MM[0]) & (offsets <= ROUGH_COVER_RANGE_MM[1])
     run = max(int(round(ROUGH_PAPER_RUN_MM / ROUGH_STEP_MM)), 1)
     edges = np.full(count, np.nan)
+    covers = np.full((count, 3), np.nan)
     profiles = {}
     for index, point in enumerate(points):
         samples = point[None, :] + offsets[:, None] * px_per_mm * normal[None, :]
@@ -80,11 +91,12 @@ def measure_paper_edge(lab: np.ndarray, start: np.ndarray, end: np.ndarray, norm
         profiles[index] = lab[rows, columns].astype(np.float64)
     # CASE: 잴 수 있는 곳이 없음
     if not profiles:
-        return points, edges
+        return points, edges, covers, None
     # 종이 색은 변 전체에서 한 번 잰다 (종이 끝 가까이의 무늬·글자가 한 자리 값을 흔들지 않게. 종이 색은 덮개처럼 크게 바뀌지 않는다)
     paper = np.median(np.concatenate([colors[paper_slice] for colors in profiles.values()]), axis=0)
     for index, colors in profiles.items():
         cover = np.median(colors[cover_slice], axis=0)
+        covers[index] = cover
         # CASE: 그 자리의 종이와 덮개 색이 비슷함 → 종이 끝을 잴 수 없다
         if np.linalg.norm(paper - cover) < ROUGH_MIN_CONTRAST:
             continue
@@ -95,7 +107,7 @@ def measure_paper_edge(lab: np.ndarray, start: np.ndarray, end: np.ndarray, norm
             if position - run + 1 >= 0 and paper_like[position - run + 1:position + 1].all():
                 edges[index] = offsets[position] + ROUGH_STEP_MM / 2
                 break
-    return points, edges
+    return points, edges, covers, paper
 
 
 def rough_profile(edges: np.ndarray) -> np.ndarray | None:
@@ -141,13 +153,55 @@ def rough_profile(edges: np.ndarray) -> np.ndarray | None:
     return smoothed
 
 
+def cover_in_zone(lab: np.ndarray, quad: np.ndarray, side: str, normal: np.ndarray, profile: np.ndarray, covers: np.ndarray,
+                  paper: np.ndarray, px_per_mm: float) -> tuple:
+    """울퉁불퉁한 변의 종이 끝 띠에서 덮개인 픽셀을 가른다. 돌려주는 값: (띠 마스크, 덮개 마스크)
+
+    띠는 잰 끝 중 가장 들어간 곳 1mm 안쪽부터 가장 튀어나온 곳 1.5mm 바깥까지다. 픽셀마다 그 자리(변을 따라 가장 가까운 잰 곳)의
+    덮개 색과 변의 종이 색 중 가까운 쪽으로 가르고, 덮개 색 픽셀 중 띠 바깥 끝(0.75mm)과 이어진 것만 덮개로 본다.
+    """
+    shape = lab.shape[:2]
+    first, second = CORNERS_OF_SIDE[side]
+    start, end = quad[first], quad[second]
+    inner = (float(profile.min()) - ROUGH_ZONE_INNER_MM) * px_per_mm
+    outer = (float(profile.max()) + ROUGH_ZONE_OUTER_MM) * px_per_mm
+    zone = polygon_to_mask(np.array([start + normal * inner, end + normal * inner, end + normal * outer, start + normal * outer]), shape)
+    rows, columns = np.nonzero(zone)
+    cover = np.zeros(shape, dtype=np.uint8)
+    # CASE: 띠가 비었음
+    if len(rows) == 0:
+        return zone, cover
+    points = np.stack([columns, rows], axis=1).astype(np.float64)
+    along = end - start
+    length = float(np.linalg.norm(along))
+    fractions = (points - start) @ along / max(length * length, 1e-9)
+    sample_fractions = np.linspace(ROUGH_SAMPLE_RANGE[0], ROUGH_SAMPLE_RANGE[1], len(covers))
+    valid = np.isfinite(covers[:, 0])
+    local_cover = np.stack([np.interp(fractions, sample_fractions[valid], covers[valid, channel]) for channel in range(3)], axis=1)
+    colors = lab[rows, columns].astype(np.float64)
+    cover_like = np.linalg.norm(colors - local_cover, axis=1) < np.linalg.norm(colors - paper, axis=1)
+    candidate = np.zeros(shape, dtype=np.uint8)
+    candidate[rows[cover_like], columns[cover_like]] = 255
+    distance_out = (points - start) @ normal  # 변에서 바깥으로 떨어진 거리 (px)
+    seed = np.zeros(shape, dtype=bool)
+    near_outer = distance_out >= outer - ROUGH_ZONE_SEED_MM * px_per_mm
+    seed[rows[near_outer], columns[near_outer]] = True
+    count, labels = cv2.connectedComponents(candidate, connectivity=8)
+    touching = np.unique(labels[seed & (candidate > 0)])
+    touching = touching[touching > 0]
+    # CASE: 띠 바깥 끝과 이어진 덮개 색 덩어리가 있음 → 그것만 덮개
+    if len(touching):
+        cover[np.isin(labels, touching)] = 255
+    return zone, cover
+
+
 def follow_rough_edges(detection: PaperDetection, work_bgr: np.ndarray, px_per_mm: float) -> tuple:
     """찾은 변 중 심하게 울퉁불퉁한 변은 종이 모양이 실제 종이 끝을 따르게 바꾼다.
 
     돌려주는 값: (바꾼 문서 찾기 결과, 바꾼 변 이름 → 울퉁불퉁한 깊이(mm, 5~95% 폭)). 바꾼 변이 없으면 받은 결과 그대로.
     이미지 끝을 변으로 쓴 변(기울기 기준으로 쓰지 않는 변)은 보지 않는다. 네 변 사각형(quad)과 기울기는 그대로 둔다.
-    종이 모양은 '울퉁불퉁한 변을 잰 끝으로 바꾼 다각형' 안쪽만 종이로 남기고(들어간 곳은 덮개), 찾은 변보다 바깥으로
-    튀어나온 종이는 더한다. 다른 이유로 종이에서 뺀 곳(포스트잇·그림자 등)은 그대로 뺀다.
+    울퉁불퉁한 변의 종이 끝 띠 안에서는 픽셀마다 종이·덮개를 갈라(바깥 덮개와 이어진 덮개 색만 덮개) 종이 모양을 정하고,
+    띠 밖은 받은 종이 모양 그대로 둔다. 그 변은 그림자로 보지 않는다.
     """
     # CASE: 네 변 사각형이 없음
     if detection.quad is None:
@@ -155,7 +209,9 @@ def follow_rough_edges(detection: PaperDetection, work_bgr: np.ndarray, px_per_m
     quad = np.asarray(detection.quad, dtype=np.float64)
     center = quad.mean(axis=0)
     lab = detection.corrected_lab(cv2.GaussianBlur(work_bgr, (0, 0), 1.0))
-    side_points = {}
+    shape = work_bgr.shape[:2]
+    zones = np.zeros(shape, dtype=np.uint8)
+    covers_found = np.zeros(shape, dtype=np.uint8)
     rough = {}
     for side, (first, second) in CORNERS_OF_SIDE.items():
         side_line = detection.sides.get(side)
@@ -163,30 +219,44 @@ def follow_rough_edges(detection: PaperDetection, work_bgr: np.ndarray, px_per_m
         if side_line is None or not side_line.valid:
             continue
         normal = outward_normal(quad[first], quad[second], center)
-        points, edges = measure_paper_edge(lab, quad[first], quad[second], normal, px_per_mm)
+        _, edges, covers, paper = measure_paper_edge(lab, quad[first], quad[second], normal, px_per_mm)
         profile = rough_profile(edges)
-        # CASE: 울퉁불퉁한 변 → 잰 끝을 따라가는 점들
-        if profile is not None:
-            side_points[side] = points + profile[:, None] * px_per_mm * normal[None, :]
-            low, high = np.percentile(profile, [5, 95])
-            rough[side] = round(float(high - low), 1)
+        # CASE: 울퉁불퉁하지 않은 변 → 그대로
+        if profile is None or paper is None:
+            continue
+        zone, cover = cover_in_zone(lab, quad, side, normal, profile, covers, paper, px_per_mm)
+        zones = cv2.bitwise_or(zones, zone)
+        covers_found = cv2.bitwise_or(covers_found, cover)
+        low, high = np.percentile(profile, [5, 95])
+        rough[side] = round(float(high - low), 1)
     # CASE: 울퉁불퉁한 변이 없음
     if not rough:
         return detection, {}
-    outline = []
-    for side, (first, _) in CORNERS_OF_SIDE.items():
-        outline.append(quad[first])
-        # CASE: 울퉁불퉁한 변 → 꼭짓점 다음에 잰 끝 점들을 넣는다
-        if side in side_points:
-            outline.extend(side_points[side])
-    shape = work_bgr.shape[:2]
-    followed = polygon_to_mask(np.array(outline), shape)
-    quad_mask = polygon_to_mask(quad, shape)
-    beyond = cv2.bitwise_and(followed, cv2.bitwise_not(quad_mask))  # 찾은 변보다 바깥으로 튀어나온 종이
-    paper = cv2.bitwise_or(cv2.bitwise_and(detection.paper_mask, followed), beyond)
+    zone_paper = cv2.bitwise_and(zones, cv2.bitwise_not(covers_found))
+    paper = cv2.bitwise_or(cv2.bitwise_and(detection.paper_mask, cv2.bitwise_not(zones)), zone_paper)
+    # 울퉁불퉁한 변은 그림자로 보지 않는다: 어두운 덮개가 들어간 곳마다 보이면 그 변 안쪽이 그림자 띠로 잡히고,
+    # 띠 안 잔 들쭉날쭉이 글자로 보여 자르기가 덮개를 남겼다. 픽셀마다 가른 종이 끝이 그 띠를 대신한다
+    sides = dict(detection.sides)
+    for side in rough:
+        sides[side] = replace(sides[side], has_shadow=False, shadow_width_mm=0.0, shadow_outer_line=None)
     return replace(
         detection,
         paper_mask=paper,
-        component_mask=cv2.bitwise_or(detection.component_mask, beyond),
+        component_mask=cv2.bitwise_or(cv2.bitwise_and(detection.component_mask, cv2.bitwise_not(zones)), zone_paper),
+        sides=sides,
+        edge_band_masks={side: band for side, band in detection.edge_band_masks.items() if side not in rough},
+        transition_band_masks={side: band for side, band in detection.transition_band_masks.items() if side not in rough},
         rough_sides=tuple(rough),
+        rough_zone_mask=zones,
     ), rough
+
+
+def content_search_mask(detection: PaperDetection, px_per_mm: float) -> np.ndarray:
+    """글자를 찾을 종이 영역: 울퉁불퉁한 변의 종이 끝 띠 안에서는 종이를 ROUGH_CONTENT_ERODE_MM 더 깎는다. 그런 변이 없으면 종이 모양 그대로."""
+    # CASE: 울퉁불퉁한 변이 없음
+    if detection.rough_zone_mask is None:
+        return detection.paper_mask
+    size = max(3, int(round(ROUGH_CONTENT_ERODE_MM * px_per_mm)) * 2 + 1)
+    eroded = cv2.erode(detection.paper_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size)))
+    zone = detection.rough_zone_mask
+    return cv2.bitwise_or(cv2.bitwise_and(detection.paper_mask, cv2.bitwise_not(zone)), cv2.bitwise_and(eroded, zone))

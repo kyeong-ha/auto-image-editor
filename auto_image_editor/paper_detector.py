@@ -130,6 +130,8 @@ class PaperDetection:
     outline_fitted: bool = False
     # 실제 종이 끝을 따라 종이 모양을 바꾼 심하게 울퉁불퉁한 변 이름들 (rough_edges.follow_rough_edges)
     rough_sides: tuple = ()
+    # 울퉁불퉁한 변의 종이 끝 띠 (rough_edges.follow_rough_edges). 글자 찾기에서 이 띠 안 종이를 더 깎는다
+    rough_zone_mask: np.ndarray | None = None
 
     def corrected_lab(self, work_bgr: np.ndarray) -> np.ndarray:
         """작업 이미지(BGR)를 Lab으로 바꾸고, 고르지 않은 조명을 문서 찾기 때와 같게 평평하게 고친다."""

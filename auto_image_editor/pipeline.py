@@ -16,7 +16,7 @@ from __future__ import annotations
 import math
 import time
 import traceback
-from dataclasses import dataclass, field
+from dataclasses import replace, dataclass, field
 from pathlib import Path
 
 import cv2
@@ -27,7 +27,7 @@ from .angle_selector import AngleDecision
 from .content_detector import detect_content_points
 from .crop_planner import CropPlan, RotatedFrame, make_rotated_frame, plan_crop
 from .edge_bands import extend_over_printed_bands
-from .rough_edges import follow_rough_edges
+from .rough_edges import content_search_mask, follow_rough_edges
 from .geometry import compose_affine, invert_affine, rotation_about, transform_points, translation
 from .image_io import LoadedImage, read_image
 from .numbering_reader import NumberingReader, NumberingResult, bottom_right_area, find_numbering
@@ -606,8 +606,9 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     numbering = read_numbering(reader, full_bgr, mapping, detection.paper_mask, decision.angle_deg, work_px_per_mm, settings) or numbering
 
     # 6. 글자 영역
+    # 울퉁불퉁한 변의 종이 끝 띠 안에서는 종이를 조금 더 깎은 곳에서 찾는다 (덮개 사이로 튀어나온 가는 종이 이빨을 글자로 보지 않게)
     content_points = detect_content_points(
-        work_bgr, detection.paper_mask, detection.edge_band_masks, decision.angle_deg, work_px_per_mm, detection.component_mask,
+        work_bgr, content_search_mask(detection, work_px_per_mm), detection.edge_band_masks, decision.angle_deg, work_px_per_mm, detection.component_mask,
         detection.paper_lab, detection.corrected_lab(work_bgr),
     )
 
@@ -623,7 +624,7 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
         # CASE: 외곽 모형으로 찾았고 지금 방식도 같은 외곽을 찾음 → 외곽 모형의 종이 모양은 이미 사각형 전체라 채울 곳이 없으므로,
         # 지금 방식이 찾은 빈 모서리 수로 알린다 (자르기에는 외곽 모형의 사각형을 쓴다)
         if detection.outline_fitted and outlines_agree(previous_detection, detection):
-            _, filled_corners = fill_missing_corners(previous_detection, decision.angle_deg, work_px_per_mm)
+            _, filled_corners = fill_missing_corners(replace(previous_detection, rough_sides=detection.rough_sides), decision.angle_deg, work_px_per_mm)
         # CASE: 채운 모서리가 있음 → 결과 '참고'에 남긴다
         if filled_corners:
             result.notes.append(f"접히거나 찢어진 모서리 {filled_corners}곳: 종이 전체를 남기고 그 자리 여백은 그대로 둠")
