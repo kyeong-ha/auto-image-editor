@@ -4,6 +4,7 @@ import random
 
 import pytest
 
+from auto_image_editor.angle_selector import BASIS_OUTLINE
 from auto_image_editor.geometry import transform_points
 from auto_image_editor.image_io import read_image
 from auto_image_editor.numbering_reader import NumberingReader
@@ -186,7 +187,8 @@ def test_white_paper_on_white_cover_found_by_one_side_shadow(tmp_path, reader):
     save_sample(image, truth, path, 92)
     result = process_loaded(read_image(path, 300), Settings(), reader, path)
     assert result.status == STATUS_DONE, (seed, result.reasons, result.notes)
-    assert any("그림자(경계선)를 기준으로" in note or "외곽 모형" in note for note in result.notes), result.notes
+    # 외곽 모형으로 찾았거나(기울기 기준 '외곽 모형'), 한 변 그림자(경계선)를 기준으로 찾았다
+    assert result.angle_basis == BASIS_OUTLINE or any("그림자(경계선)를 기준으로" in note for note in result.notes), (result.angle_basis, result.notes)
     assert abs(result.paper_angle_deg - truth["paper_angle_deg"]) <= 1.0
     assert result.numbering == truth["numbering"]["text"]
     width, height = result.geometry["output_size"]

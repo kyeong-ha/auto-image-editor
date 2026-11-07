@@ -18,7 +18,6 @@ from dataclasses import replace
 import cv2
 import numpy as np
 
-from .angle_selector import SIDE_NAMES_KO
 from .geometry import Line, side_angle_deg
 from .outline_model import OUTSIDE_COVER_START_MM, OutlineFit, find_ink, shadow_of
 from .paper_detector import (
@@ -649,8 +648,8 @@ def inset_quad_by(quad: np.ndarray, distance_px: float) -> np.ndarray:
     return quad + direction / lengths * distance_px * np.sqrt(2.0)
 
 
-def compare_with_base(outline: PaperDetection, base: PaperDetection, work_bgr: np.ndarray, px_per_mm: float) -> tuple:
-    """외곽 모형의 외곽을 지금 방식의 외곽(그 자체로 믿을 수 있을 때)과 변마다 견준다. 돌려주는 값: (외곽 모형을 쓸지, 설명)
+def compare_with_base(outline: PaperDetection, base: PaperDetection, work_bgr: np.ndarray, px_per_mm: float) -> bool:
+    """외곽 모형의 외곽을 지금 방식의 외곽(그 자체로 믿을 수 있을 때)과 변마다 견준다. 돌려주는 값: 외곽 모형을 쓸지
 
     - 네 변이 모두 1mm 안으로 같으면 지금 방식을 쓴다 (같은 외곽이면 그림자 띠·모양 규칙 등 오래 검증한 지금 방식 결과 그대로)
     - 변 위치가 1mm 넘게 다른 변은 두 변 사이 띠의 색을 본다.
@@ -658,11 +657,10 @@ def compare_with_base(outline: PaperDetection, base: PaperDetection, work_bgr: n
       알 수 없음 → 지금 방식이 맞다고 본다 (지금 방식은 확실했으므로)
       지금 방식이 겹친 문서를 의심했으면, 외곽 모형이 바깥인 변의 종이 색 띠는 다른 종이일 수 있어 알 수 없음으로 본다
     - 다른 변이 모두 외곽 모형 쪽이 맞을 때만 외곽 모형을 쓴다 (지금 방식이 그림자·덮개를 품었거나 종이를 잘라 낸 경우)
-    설명은 지금 방식을 쓴 이유가 외곽이 달라서일 때만 붙인다.
     """
     # CASE: 지금 방식의 네 변 사각형이 없음 → 견줄 수 없어 외곽 모형을 쓴다
     if base.quad is None:
-        return True, ""
+        return True
     shape = work_bgr.shape[:2]
     lab = base.corrected_lab(cv2.GaussianBlur(work_bgr, (0, 0), 1.0))
     outline_quad = np.asarray(outline.quad, dtype=np.float64)
@@ -671,8 +669,8 @@ def compare_with_base(outline: PaperDetection, base: PaperDetection, work_bgr: n
     # CASE: 지금 방식이 종이 안의 큰 그림·표를 문서로 찾음 (네 변 너머로 같은 종이가 이어짐) → 외곽 모형
     # (외곽 모형을 처음 만든 이유인 '그림이 큰 문서'. 다른 종이의 모양을 직접 본 겹친 문서 판정이 있으면 하지 않는다)
     if base.overlap_kind not in SHAPE_OVERLAP_KINDS and base_inside_same_paper(outline_quad, base_quad, lab, px_per_mm):
-        return True, ""
-    wrong_sides = []
+        return True
+    outline_wrong = False
     different = 0
     for name in CORNERS_OF_SIDE:
         points = side_samples(outline_quad, name)
@@ -710,11 +708,9 @@ def compare_with_base(outline: PaperDetection, base: PaperDetection, work_bgr: n
         # CASE: 외곽 모형 쪽이 맞음 (안쪽이 맞고 외곽 모형이 안쪽, 또는 바깥이 맞고 외곽 모형이 바깥)
         if (inner_right and not outline_outer) or (outer_right and outline_outer):
             continue
-        wrong_sides.append(f"{SIDE_NAMES_KO[name]} {offset:+.1f}mm")
+        outline_wrong = True
     # CASE: 네 변이 모두 같음 → 지금 방식 그대로
     if different == 0:
-        return False, ""
-    # CASE: 다른 변이 모두 외곽 모형 쪽이 맞음
-    if not wrong_sides:
-        return True, ""
-    return False, "외곽 모형과 지금 방식의 외곽이 달라 지금 방식으로 찾은 외곽을 씀 (" + ", ".join(wrong_sides) + ")"
+        return False
+    # 다른 변이 모두 외곽 모형 쪽이 맞을 때만 외곽 모형을 쓴다
+    return not outline_wrong
