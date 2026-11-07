@@ -121,30 +121,30 @@ def evaluate_one(image_path: str, use_hint: bool = False) -> dict:
     started = time.perf_counter()
     detection = run_first_search(work_bgr, px_per_mm, settings.shadow_min_width_mm, settings.low_contrast_review_score)
     decision = angle_selector.choose_angle_from_sides(detection.sides, settings)
-    old_angle = decision.angle_deg if decision is not None else detection.coarse_angle_deg
-    record["old_seconds"] = round(time.perf_counter() - started, 2)
-    old_errors = signed_errors(side_extremes(detection.paper_mask, frame), truth_sides, px_per_mm)
-    record["old_angle_error"] = round(angle_difference(old_angle, truth_angle), 2)
-    record["old_basis"] = decision.basis if decision is not None else "none"
+    first_angle = decision.angle_deg if decision is not None else detection.coarse_angle_deg
+    record["first_seconds"] = round(time.perf_counter() - started, 2)
+    first_errors = signed_errors(side_extremes(detection.paper_mask, frame), truth_sides, px_per_mm)
+    record["first_angle_error"] = round(angle_difference(first_angle, truth_angle), 2)
+    record["first_basis"] = decision.basis if decision is not None else "none"
 
     # 2차 탐색 모델(외곽 맞추기)
     started = time.perf_counter()
-    fit = run_second_search(work_bgr, px_per_mm, hint_angles=(old_angle,) if use_hint else ())
-    record["new_seconds"] = round(time.perf_counter() - started, 2)
-    new_found = None
+    fit = run_second_search(work_bgr, px_per_mm, hint_angles=(first_angle,) if use_hint else ())
+    record["second_seconds"] = round(time.perf_counter() - started, 2)
+    second_found = None
     # CASE: 사각형을 찾음 → 이미지 안쪽만 남겨 잰다 (정답도 이미지 안에 보이는 종이 기준)
     if fit.quad is not None:
-        new_found = side_extremes(polygon_to_mask(fit.quad, shape), frame)
-    new_errors = signed_errors(new_found, truth_sides, px_per_mm)
-    record["new_angle_error"] = round(angle_difference(fit.angle_deg, truth_angle), 2)
-    record["new_confident"] = fit.confident
-    record["new_reasons"] = " / ".join(fit.reasons)
-    record["new_candidates"] = fit.candidate_count
-    record["new_outside_cover"] = round(fit.outside_cover_ratio, 3)
-    record["new_inside_cover"] = round(fit.inside_cover_ratio, 3)
-    record["new_support"] = " ".join(f"{name[0]}{side.support:.2f}" for name, side in fit.sides.items())
+        second_found = side_extremes(polygon_to_mask(fit.quad, shape), frame)
+    second_errors = signed_errors(second_found, truth_sides, px_per_mm)
+    record["second_angle_error"] = round(angle_difference(fit.angle_deg, truth_angle), 2)
+    record["second_confident"] = fit.confident
+    record["second_reasons"] = " / ".join(fit.reasons)
+    record["second_candidates"] = fit.candidate_count
+    record["second_outside_cover"] = round(fit.outside_cover_ratio, 3)
+    record["second_inside_cover"] = round(fit.inside_cover_ratio, 3)
+    record["second_support"] = " ".join(f"{name[0]}{side.support:.2f}" for name, side in fit.sides.items())
 
-    for prefix, errors in (("old", old_errors), ("new", new_errors)):
+    for prefix, errors in (("first", first_errors), ("second", second_errors)):
         for side in SIDE_NAMES:
             record[f"{prefix}_{side}"] = None if errors[side] is None else round(errors[side], 2)
         values = [abs(value) for value in errors.values() if value is not None]
@@ -160,25 +160,25 @@ def angle_difference(found: float, truth: float) -> float:
 def write_report(records: list, report_path: Path) -> None:
     """요약 보고서(마크다운)를 쓴다."""
     scored = [record for record in records if "skipped" not in record]
-    lines = ["# 외곽 찾기 비교 (1차 탐색 모델 old / 2차 탐색 모델 new)", "", f"채점한 이미지: {len(scored)}장 (겹친 문서 {len(records) - len(scored)}장 제외)", ""]
-    lines += ["| 기준 | old | new |", "|---|---|---|"]
+    lines = ["# 외곽 찾기 비교 (1차 탐색 모델 first / 2차 탐색 모델 second)", "", f"채점한 이미지: {len(scored)}장 (겹친 문서 {len(records) - len(scored)}장 제외)", ""]
+    lines += ["| 기준 | 1차 | 2차 |", "|---|---|---|"]
     for limit in (GOOD_ERROR_MM, 2.0, 5.0):
         counts = []
-        for prefix in ("old", "new"):
+        for prefix in ("first", "second"):
             counts.append(sum(1 for record in scored if record[f"{prefix}_max_abs"] is not None and record[f"{prefix}_max_abs"] <= limit))
         lines.append(f"| 네 변 모두 오차 {limit:g}mm 이하 | {counts[0]} | {counts[1]} |")
-    for prefix_name, prefix in (("old", "old"), ("new", "new")):
+    for prefix_name, prefix in (("1차", "first"), ("2차", "second")):
         missing = sum(1 for record in scored if record[f"{prefix}_max_abs"] is None)
-        lines.append(f"| 외곽 못 찾음 ({prefix_name}) | {missing if prefix == 'old' else ''} | {missing if prefix == 'new' else ''} |")
-    confident = [record for record in scored if record["new_confident"]]
-    confident_good = sum(1 for record in confident if record["new_max_abs"] is not None and record["new_max_abs"] <= GOOD_ERROR_MM)
+        lines.append(f"| 외곽 못 찾음 ({prefix_name}) | {missing if prefix == 'first' else ''} | {missing if prefix == 'second' else ''} |")
+    confident = [record for record in scored if record["second_confident"]]
+    confident_good = sum(1 for record in confident if record["second_max_abs"] is not None and record["second_max_abs"] <= GOOD_ERROR_MM)
     lines += ["", f"2차 탐색 모델이 '확실'이라고 한 이미지: {len(confident)}장, 그중 네 변 오차 {GOOD_ERROR_MM:g}mm 이하 {confident_good}장", ""]
-    lines += ["| 세트 | 파일 | 특징 | 걸린 변 | old 오차 (위/아래/왼/오) | new 오차 | new 확실 | new 지지율 |", "|---|---|---|---|---|---|---|---|"]
-    for record in sorted(scored, key=lambda item: -(item["new_max_abs"] if item["new_max_abs"] is not None else 999)):
-        old = "/".join("-" if record[f"old_{side}"] is None else f"{record[f'old_{side}']:+.1f}" for side in SIDE_NAMES)
-        new = "/".join("-" if record[f"new_{side}"] is None else f"{record[f'new_{side}']:+.1f}" for side in SIDE_NAMES)
-        lines.append(f"| {record['set']} | {record['file']} | {record['features']} | {record['cut_sides']} | {old} (각 {record['old_angle_error']:+.1f}) "
-                     f"| {new} (각 {record['new_angle_error']:+.1f}) | {'O' if record['new_confident'] else 'X'} {record['new_reasons']} | {record['new_support']} |")
+    lines += ["| 세트 | 파일 | 특징 | 걸린 변 | 1차 오차 (위/아래/왼/오) | 2차 오차 | 2차 확실 | 2차 지지율 |", "|---|---|---|---|---|---|---|---|"]
+    for record in sorted(scored, key=lambda item: -(item["second_max_abs"] if item["second_max_abs"] is not None else 999)):
+        first_text = "/".join("-" if record[f"first_{side}"] is None else f"{record[f'first_{side}']:+.1f}" for side in SIDE_NAMES)
+        second_text = "/".join("-" if record[f"second_{side}"] is None else f"{record[f'second_{side}']:+.1f}" for side in SIDE_NAMES)
+        lines.append(f"| {record['set']} | {record['file']} | {record['features']} | {record['cut_sides']} | {first_text} (각 {record['first_angle_error']:+.1f}) "
+                     f"| {second_text} (각 {record['second_angle_error']:+.1f}) | {'O' if record['second_confident'] else 'X'} {record['second_reasons']} | {record['second_support']} |")
     report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -224,10 +224,10 @@ def print_record(record: dict) -> None:
     if "skipped" in record:
         print(record["set"], record["file"], "건너뜀:", record["skipped"], flush=True)
         return
-    old = " ".join("-" if record[f"old_{side}"] is None else f"{record[f'old_{side}']:+.1f}" for side in SIDE_NAMES)
-    new = " ".join("-" if record[f"new_{side}"] is None else f"{record[f'new_{side}']:+.1f}" for side in SIDE_NAMES)
-    print(f"{record['set']}/{record['file']} [{record['cut_sides']}] old {old} a{record['old_angle_error']:+.1f} | new {new} "
-          f"a{record['new_angle_error']:+.1f} {'O' if record['new_confident'] else 'X'} {record['new_support']} {record['new_seconds']}s", flush=True)
+    first_text = " ".join("-" if record[f"first_{side}"] is None else f"{record[f'first_{side}']:+.1f}" for side in SIDE_NAMES)
+    second_text = " ".join("-" if record[f"second_{side}"] is None else f"{record[f'second_{side}']:+.1f}" for side in SIDE_NAMES)
+    print(f"{record['set']}/{record['file']} [{record['cut_sides']}] 1차 {first_text} a{record['first_angle_error']:+.1f} | 2차 {second_text} "
+          f"a{record['second_angle_error']:+.1f} {'O' if record['second_confident'] else 'X'} {record['second_support']} {record['second_seconds']}s", flush=True)
 
 
 if __name__ == "__main__":
