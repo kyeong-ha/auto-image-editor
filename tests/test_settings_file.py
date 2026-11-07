@@ -65,3 +65,12 @@ def test_ansi_encoded_file(tmp_path):
     path.write_bytes("# 넘버링 확신도\nnumbering_min_score = 0.85\n".encode("cp949"))
     settings, _ = load_settings(path)
     assert settings.numbering_min_score == 0.85
+
+
+def test_renamed_setting_is_read_with_old_name(tmp_path):
+    """이름이 바뀐 설정(use_outline_model → use_second_search_model)은 옛 이름으로 적어도 새 이름으로 읽고 알린다."""
+    path = tmp_path / "settings.txt"
+    path.write_text("use_outline_model = false\n", encoding="utf-8")
+    settings, messages = load_settings(path)
+    assert settings.use_second_search_model is False
+    assert any("use_second_search_model" in message for message in messages)

@@ -19,7 +19,7 @@ import cv2
 import numpy as np
 
 from .geometry import Line
-from .paper_detector import PaperDetection, build_quad, polygon_to_mask
+from .first_search_model import PaperDetection, build_quad, polygon_to_mask
 
 CORNERS_OF_SIDE = {"top": (0, 1), "right": (1, 2), "bottom": (2, 3), "left": (3, 0)}
 # 변을 따라 재는 곳 (변 길이의 15~85% 구간에서 고르게 40곳)과 단면 (변 안쪽 3mm ~ 바깥 16mm, 0.25mm 간격)

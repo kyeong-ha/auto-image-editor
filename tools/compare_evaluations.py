@@ -1,4 +1,4 @@
-"""같은 이미지 세트를 두 가지 설정으로 채점한 결과표(tools.evaluate의 CSV)를 파일마다 견준다 (2026-11-02 2단계 그림자 평가).
+"""같은 이미지 세트를 두 가지 설정으로 채점한 결과표(tools.evaluate의 CSV)를 파일마다 견준다 (2026-11-02 2차 탐색 모델 그림자 평가에서 만듦).
 
 기준(before)과 바꾼 설정(after)의 결과를 비교해 아래를 찍는다.
 - 통과(모든 검사 통과) 수, 완료 수(자동 처리율), 완료 파일 중 문제 수 (틀린 넘버링·글자 잘림·넘버링 1mm 부족·기울기 1° 초과)
@@ -8,7 +8,7 @@
 
 사용법:
     python -m tools.compare_evaluations 기준.csv 바꾼설정.csv [--name 세트이름]
-    python -m tools.compare_evaluations --folder 결과표폴더   (폴더 안의 "세트_base.csv"와 "세트_outline.csv"를 세트마다 견주고 합계)
+    python -m tools.compare_evaluations --folder 결과표폴더   (폴더 안의 "세트_before.csv"와 "세트_after.csv"를 세트마다 견주고 합계)
 """
 
 from __future__ import annotations
@@ -99,16 +99,16 @@ def compare(before_path: Path, after_path: Path, name: str, totals: dict | None 
 
 
 def compare_folder(folder: Path, show_better: bool = False) -> int:
-    """폴더 안(하위 폴더 포함)의 "세트_base.csv"와 "세트_outline.csv"를 세트마다 견주고 합계를 찍는다. 나빠진 수 합을 돌려준다."""
+    """폴더 안(하위 폴더 포함)의 "세트_before.csv"와 "세트_after.csv"를 세트마다 견주고 합계를 찍는다. 나빠진 수 합을 돌려준다."""
     totals = {}
     regressions = 0
-    for before_path in sorted(folder.rglob("*_base.csv")):
-        after_path = before_path.with_name(before_path.name.replace("_base.csv", "_outline.csv"))
+    for before_path in sorted(folder.rglob("*_before.csv")):
+        after_path = before_path.with_name(before_path.name.replace("_before.csv", "_after.csv"))
         # CASE: 짝이 되는 결과표가 없음 (작업이 중간에 실패함)
         if not after_path.exists():
-            print(f"[{before_path.stem}] 2차 탐색 모델 결과표 없음")
+            print(f"[{before_path.stem}] 짝이 되는 바꾼 설정(after) 결과표 없음")
             continue
-        regressions += compare(before_path, after_path, before_path.name.replace("_base.csv", ""), totals, show_better)
+        regressions += compare(before_path, after_path, before_path.name.replace("_before.csv", ""), totals, show_better)
     # CASE: 견준 세트가 있음 → 합계
     if totals:
         print(f"[합계] {totals['files']}장 | 통과 {totals['passed_before']} → {totals['passed_after']} | "
@@ -124,7 +124,7 @@ def main() -> None:
     parser.add_argument("before", nargs="?", help="기준 결과표 (CSV)")
     parser.add_argument("after", nargs="?", help="바꾼 설정의 결과표 (CSV)")
     parser.add_argument("--name", default="", help="세트 이름 (찍을 때 앞에 붙임)")
-    parser.add_argument("--folder", default=None, help="세트_base.csv / 세트_outline.csv 짝이 든 폴더")
+    parser.add_argument("--folder", default=None, help="세트_before.csv / 세트_after.csv 짝이 든 폴더")
     parser.add_argument("--show-better", action="store_true", help="좋아진 파일도 하나씩 찍는다")
     args = parser.parse_args()
     # CASE: 폴더를 받음 → 세트마다 견주고 합계

@@ -25,6 +25,11 @@ IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp")
 # 기준값을 바꿀 때 쓰는 설정 파일 (ScanCropper.exe와 같은 폴더)
 SETTINGS_FILE_NAME = "settings.txt"
 
+# 이름이 바뀐 설정: 예전 settings.txt에 적힌 옛 이름도 새 이름으로 읽는다 (옛 이름 → 새 이름)
+RENAMED_SETTINGS = {
+    "use_outline_model": "use_second_search_model",  # 2026-11-07: 외곽 모형 → 2차 탐색 모델
+}
+
 
 @dataclass
 class Settings:
@@ -81,9 +86,9 @@ class Settings:
     # (미농지가 여백과 거의 같은 색일 때. 점수 2.5는 색 차이 ΔE 약 4~5에 해당)
     low_contrast_review_score: float = 2.5
 
-    # 문서 외곽을 2차 탐색 모델(곧은 변 네 개로 둘러싸인 사각형을 직접 맞춤)로도 찾아, 확실하다고 나오면 그 외곽을 쓴다
-    # (확실하지 않으면 1차 탐색 모델로 찾은 외곽을 쓴다)
-    use_outline_model: bool = True
+    # 1차 탐색 모델(색으로 종이를 가려냄) 다음에 2차 탐색 모델(곧은 변 네 개로 둘러싸인 사각형을 직접 맞춤)도 돌려,
+    # 확실하고 1차 결과보다 낫다고 확인되면 그 외곽·기울기를 쓴다 (예전 이름 use_outline_model)
+    use_second_search_model: bool = True
 
     # 확인용 이미지의 긴 변 크기 (픽셀)
     review_image_size: int = 1600
@@ -154,6 +159,10 @@ def load_settings(path: Path | None = None) -> tuple:
             messages.append(f"settings.txt {line_number}번째 줄을 이해할 수 없어 무시함: {raw_line.strip()}")
             continue
         name, value_text = (part.strip() for part in line.split("=", 1))
+        # CASE: 이름이 바뀐 설정의 옛 이름 → 새 이름으로 읽고 알린다
+        if name in RENAMED_SETTINGS:
+            messages.append(f"settings.txt {line_number}번째 줄: '{name}'은(는) 이름이 '{RENAMED_SETTINGS[name]}'(으)로 바뀌어 새 이름으로 읽음")
+            name = RENAMED_SETTINGS[name]
         # CASE: 없는 설정 이름
         if name not in defaults:
             messages.append(f"settings.txt {line_number}번째 줄: 알 수 없는 이름 '{name}' (무시함)")

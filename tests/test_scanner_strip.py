@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from auto_image_editor.paper_detector import find_scanner_strips, hide_scanner_strips
+from auto_image_editor.first_search_model import find_scanner_strips, hide_scanner_strips
 
 PX_PER_MM = 150 / 25.4
 

@@ -17,7 +17,7 @@ from dataclasses import replace
 import cv2
 import numpy as np
 
-from .paper_detector import PaperDetection, polygon_to_mask
+from .first_search_model import PaperDetection, polygon_to_mask
 
 CORNERS_OF_SIDE = {"top": (0, 1), "right": (1, 2), "bottom": (2, 3), "left": (3, 0)}
 # 변을 따라 재는 곳: 변 길이의 이 비율 사이에서 1mm마다 (모서리·접힌 모서리를 피한다)

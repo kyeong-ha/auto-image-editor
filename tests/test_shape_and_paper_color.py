@@ -10,7 +10,7 @@ import pytest
 from auto_image_editor.geometry import transform_points
 from auto_image_editor.image_io import read_image
 from auto_image_editor.numbering_reader import NumberingReader
-from auto_image_editor.paper_detector import estimate_paper_lab
+from auto_image_editor.first_search_model import estimate_paper_lab
 from auto_image_editor.pipeline import process_loaded
 from auto_image_editor.settings import STATUS_DONE, Settings
 from tools.make_synthetic import SampleOptions, generate_sample, save_sample

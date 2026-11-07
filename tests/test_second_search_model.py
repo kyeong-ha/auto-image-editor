@@ -1,6 +1,6 @@
-"""2차 탐색 모델(outline_model, 문서 외곽 맞추기) 검사 (2026-11-01 1단계, 11-02 빠른 판·전체 세트 그림자 평가에서 찾은 문제).
+"""2차 탐색 모델(second_search_model, 문서 외곽 맞추기) 검사 (2026-11-01 1단계, 11-02 빠른 판·전체 세트 그림자 평가에서 찾은 문제).
 
-1차 탐색 모델(paper_detector)이 외곽을 잘못 찾던 경우를 2차 탐색 모델이 찾는지, 평범한 문서도 그대로 맞히는지 본다.
+1차 탐색 모델(first_search_model)이 외곽을 잘못 찾던 경우를 2차 탐색 모델이 찾는지, 평범한 문서도 그대로 맞히는지 본다.
 이미지는 실행할 때 만들고 저장소에 올리지 않는다.
 """
 
@@ -14,11 +14,11 @@ import pytest
 from auto_image_editor.crop_planner import make_rotated_frame
 from auto_image_editor.geometry import Line
 from auto_image_editor.image_io import read_image
-from auto_image_editor.outline_detection import band_verdict
-from auto_image_editor.outline_model import SideFit, fit_outline, lone_tilted_side, same_paper_outside, shadow_of
-from auto_image_editor.paper_detector import polygon_to_mask
+from auto_image_editor.search_model_choice import band_verdict
+from auto_image_editor.second_search_model import SideFit, run_second_search, lone_tilted_side, same_paper_outside, shadow_of
+from auto_image_editor.first_search_model import polygon_to_mask
 from auto_image_editor.pipeline import ScaleMapping, make_work_image
-from tools.evaluate_outline import side_extremes, signed_errors, truth_outline
+from tools.evaluate_search_models import side_extremes, signed_errors, truth_outline
 from tools.make_synthetic import SampleOptions, generate_sample, make_mino, random_hard_options, random_options, save_sample
 
 
@@ -32,7 +32,7 @@ def outline_errors(options: SampleOptions, seed: int, tmp_path) -> tuple:
     work = make_work_image(loaded.bgr, loaded.dpi, 150)
     mapping = ScaleMapping(loaded.bgr.shape, work.shape)
     px_per_mm = loaded.dpi / 25.4 / mapping.factor
-    fit = fit_outline(work, px_per_mm)
+    fit = run_second_search(work, px_per_mm)
     # CASE: 사각형을 못 찾음 → 오차를 잴 수 없음
     if fit.quad is None:
         return None, fit
@@ -168,7 +168,7 @@ def test_band_between_two_outlines():
 
 def test_enclosed_by_paper_rule():
     """종이 여백에 둘러싸인 '종이 색이 아닌 영역'(그림)은 둘러싸였다고 보고, 외곽 끝까지 이어진 영역(덮개·틈)은 아니라고 본다."""
-    from auto_image_editor.outline_detection import enclosed_by_paper
+    from auto_image_editor.search_model_choice import enclosed_by_paper
 
     px_per_mm = 6.0
     lab = np.zeros((300, 300, 3), dtype=np.float32)
@@ -189,8 +189,8 @@ def test_printed_line_boundary_rule():
     (생성기 이미지는 운영체제 글꼴에 따라 달라져, 그리지 않고 직접 만든 이미지로 본다)"""
     from types import SimpleNamespace
 
-    from auto_image_editor.outline_detection import printed_line_boundary_sides
-    from auto_image_editor.paper_detector import to_lab
+    from auto_image_editor.search_model_choice import printed_line_boundary_sides
+    from auto_image_editor.first_search_model import to_lab
 
     px_per_mm = 150 / 25.4
     image = np.full((1300, 1000, 3), 244, dtype=np.uint8)  # 흰 덮개와 흰 종이 (거의 같은 색)
@@ -223,7 +223,7 @@ def test_printed_band_at_paper_edge_is_kept():
     """복사본처럼 종이 끝 안쪽이 고르게 진한 띠는 종이로 보아 띠 바깥 끝까지의 거리를 돌려주고,
     종이 끝에서 멀어질수록 옅어지는 그림자 띠는 그렇게 보지 않는다 (직접 만든 이미지)."""
     from auto_image_editor.edge_bands import printed_band_width_mm
-    from auto_image_editor.paper_detector import to_lab
+    from auto_image_editor.first_search_model import to_lab
 
     px_per_mm = 150 / 25.4
     cover = (160, 160, 158)
@@ -273,7 +273,7 @@ def test_neighbor_band_reaches_moved_corner():
 def test_rough_edge_is_measured_and_told_apart():
     """심하게 울퉁불퉁한 변은 실제 종이 끝을 따라 재어 울퉁불퉁하다고 보고, 곧은 변·홈 하나·종이 끝 가까이의 무늬는
     울퉁불퉁하다고 보지 않는다 (2026-11-07, 직접 만든 이미지)."""
-    from auto_image_editor.paper_detector import to_lab
+    from auto_image_editor.first_search_model import to_lab
     from auto_image_editor.rough_edges import measure_paper_edge, outward_normal, rough_profile
 
     px_per_mm = 150 / 25.4
@@ -307,8 +307,8 @@ def test_rough_edge_is_measured_and_told_apart():
 def test_gradient_cover_band_is_seen_as_cover_at_corners():
     """덮개가 위로 갈수록 밝아져 종이 색에 가까워짐: 찾은 종이 위 변 바깥 띠는 모서리에서 이웃 변 바깥 덮개와 이어지므로 덮개다.
     같은 자리가 종이(위 변이 종이 안의 선)이면 이웃 변 바깥 덮개와 이어지지 않는다 (2026-11-07, 직접 만든 이미지)."""
-    from auto_image_editor.outline_detection import band_continues_cover_at_corners
-    from auto_image_editor.paper_detector import to_lab
+    from auto_image_editor.search_model_choice import band_continues_cover_at_corners
+    from auto_image_editor.first_search_model import to_lab
 
     px_per_mm = 150 / 25.4
     height, width = 1200, 1000

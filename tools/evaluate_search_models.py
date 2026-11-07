@@ -7,8 +7,8 @@
 - 모서리가 접히거나 찢어진 종이는 원래 직사각형 전체가 정답이다 (요구사항 2026-11-01)
 
 사용 예:
-    python -m tools.evaluate_outline --data 시험폴더 --csv 결과.csv --report 결과.md
-    python -m tools.evaluate_outline 이미지1.jpg 이미지2.jpg
+    python -m tools.evaluate_search_models --data 시험폴더 --csv 결과.csv --report 결과.md
+    python -m tools.evaluate_search_models 이미지1.jpg 이미지2.jpg
 """
 
 from __future__ import annotations
@@ -28,8 +28,8 @@ from auto_image_editor import angle_selector
 from auto_image_editor.crop_planner import make_rotated_frame
 from auto_image_editor.geometry import transform_points
 from auto_image_editor.image_io import read_image
-from auto_image_editor.outline_model import fit_outline
-from auto_image_editor.paper_detector import detect_paper, polygon_to_mask
+from auto_image_editor.second_search_model import run_second_search
+from auto_image_editor.first_search_model import run_first_search, polygon_to_mask
 from auto_image_editor.pipeline import ScaleMapping, make_work_image
 from auto_image_editor.settings import Settings
 from tools.evaluate import feature_names, truth_path_for, truth_shadow_polygons
@@ -119,7 +119,7 @@ def evaluate_one(image_path: str, use_hint: bool = False) -> dict:
 
     # 1차 탐색 모델 (프로그램과 같은 설정)
     started = time.perf_counter()
-    detection = detect_paper(work_bgr, px_per_mm, settings.shadow_min_width_mm, settings.low_contrast_review_score)
+    detection = run_first_search(work_bgr, px_per_mm, settings.shadow_min_width_mm, settings.low_contrast_review_score)
     decision = angle_selector.choose_angle_from_sides(detection.sides, settings)
     old_angle = decision.angle_deg if decision is not None else detection.coarse_angle_deg
     record["old_seconds"] = round(time.perf_counter() - started, 2)
@@ -129,7 +129,7 @@ def evaluate_one(image_path: str, use_hint: bool = False) -> dict:
 
     # 2차 탐색 모델(외곽 맞추기)
     started = time.perf_counter()
-    fit = fit_outline(work_bgr, px_per_mm, hint_angles=(old_angle,) if use_hint else ())
+    fit = run_second_search(work_bgr, px_per_mm, hint_angles=(old_angle,) if use_hint else ())
     record["new_seconds"] = round(time.perf_counter() - started, 2)
     new_found = None
     # CASE: 사각형을 찾음 → 이미지 안쪽만 남겨 잰다 (정답도 이미지 안에 보이는 종이 기준)

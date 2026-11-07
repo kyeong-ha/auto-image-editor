@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from auto_image_editor.paper_detector import detect_paper, lighting_correction, to_lab
+from auto_image_editor.first_search_model import run_first_search, lighting_correction, to_lab
 
 PX_PER_MM = 150 / 25.4
 
@@ -64,10 +64,10 @@ def test_paper_cut_at_two_edges_is_not_lighting():
 def test_lighting_on_paper_too_is_kept_in_detection():
     """조명 때문에 덮개와 종이가 함께 어두워지면 문서 찾기에서 고친 채로 찾는다."""
     image = make_scan(214, 200, (100, 100, 600, 800), falloff=0.25)
-    assert detect_paper(image, PX_PER_MM, 0.5).lab_correction is not None
+    assert run_first_search(image, PX_PER_MM, 0.5).lab_correction is not None
 
 
 def test_cover_only_shading_is_not_corrected():
     """덮개만 어두워지고 종이는 고르면 조명으로 고치지 않는다 (고치면 종이에 없던 밝기 변화가 생긴다)."""
     image = make_scan(214, 200, (100, 100, 600, 800), falloff=0.25, paper_shaded=False)
-    assert detect_paper(image, PX_PER_MM, 0.5).lab_correction is None
+    assert run_first_search(image, PX_PER_MM, 0.5).lab_correction is None

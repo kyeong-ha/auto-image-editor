@@ -1,7 +1,7 @@
 """2차 탐색 모델: 문서 외곽 사각형 맞추기 (2026-11-01 시험용으로 만들고 2026-11-02부터 처리 흐름에서 1차 탐색 모델 다음에 씀:
-pipeline.choose_outline_detection).
+pipeline.choose_search_model).
 
-1차 탐색 모델(paper_detector)은 색으로 종이 영역을 먼저 가려낸 뒤 그 테두리에서 변을 찾는다. 색으로 가려내기가 틀리면
+1차 탐색 모델(first_search_model)은 색으로 종이 영역을 먼저 가려낸 뒤 그 테두리에서 변을 찾는다. 색으로 가려내기가 틀리면
 (종이와 덮개 색이 비슷함, 종이 대부분을 그림이 차지함, 조명이 고르지 않음) 뒤가 모두 틀린다. 이 모듈은 색으로 먼저 가려내지 않고
 "문서는 곧은 변 네 개로 둘러싸인 사각형"이라는 모형을 이미지 전체의 증거로 직접 맞춘다.
 
@@ -27,7 +27,7 @@ import numpy as np
 
 from .crop_planner import make_rotated_frame
 from .geometry import Line, invert_affine, side_angle_deg, transform_points
-from .paper_detector import (
+from .first_search_model import (
     border_band_pixels,
     hide_scanner_strips,
     lighting_correction,
@@ -229,7 +229,7 @@ class SideFit:
 
 
 @dataclass
-class OutlineFit:
+class SecondSearchFit:
     """2차 탐색 모델(외곽 맞추기) 결과."""
 
     angle_deg: float  # 문서 기울기 (crop_planner와 같은 부호)
@@ -1378,7 +1378,7 @@ def polygon_area(points: list) -> float:
     return 0.5 * float(abs(np.dot(array[:, 0], np.roll(array[:, 1], -1)) - np.dot(array[:, 1], np.roll(array[:, 0], -1))))
 
 
-def fit_outline(work_bgr: np.ndarray, px_per_mm: float, angle_deg: float | None = None, hint_angles: tuple = ()) -> OutlineFit:
+def run_second_search(work_bgr: np.ndarray, px_per_mm: float, angle_deg: float | None = None, hint_angles: tuple = ()) -> SecondSearchFit:
     """작업 이미지에서 문서 외곽 사각형을 맞춘다 (돌려주는 좌표는 작업 이미지 좌표).
 
     1. 0.34mm 해상도(150dpi의 절반)로 줄인 이미지에서 외곽을 찾는다 (픽셀 수가 약 1/4).
@@ -1415,7 +1415,7 @@ def fit_outline(work_bgr: np.ndarray, px_per_mm: float, angle_deg: float | None 
     return finalize_fit(fit, small.shape, work_bgr, px_per_mm)
 
 
-def fit_hypotheses(evidences: list, order: list, has_hints: bool, px_per_mm: float) -> OutlineFit:
+def fit_hypotheses(evidences: list, order: list, has_hints: bool, px_per_mm: float) -> SecondSearchFit:
     """덮개 가설마다 기울기 후보들로 맞춰 보고 가장 나은 결과를 고른다 (좌표는 evidences를 만든 이미지 좌표).
 
     가설마다 첫 기울기로 확실한 사각형이 나오고 확인할 힌트(has_hints)가 없으면 그 가설의 다른 기울기는 보지 않는다.
@@ -1440,7 +1440,7 @@ def fit_hypotheses(evidences: list, order: list, has_hints: bool, px_per_mm: flo
     return fit
 
 
-def inside_larger_paper(fit: OutlineFit, area: float, results: list, px_per_mm: float) -> bool:
+def inside_larger_paper(fit: SecondSearchFit, area: float, results: list, px_per_mm: float) -> bool:
     """확실한 사각형이 다른 결과의 더 큰 사각형 안에 들어 있고, 그 사이 띠가 큰 사각형의 종이 색인지.
 
     종이와 덮개 색이 비슷한 문서에서 종이를 덮개로 본 가설은 종이 안의 그림을 '확실한 문서'로 낼 수 있다.
@@ -1497,7 +1497,7 @@ def scale_points(points, from_shape: tuple, to_shape: tuple) -> np.ndarray:
     return (points + 0.5) * factor - 0.5
 
 
-def finalize_fit(fit: OutlineFit, small_shape: tuple, work_bgr: np.ndarray, px_per_mm: float) -> OutlineFit:
+def finalize_fit(fit: SecondSearchFit, small_shape: tuple, work_bgr: np.ndarray, px_per_mm: float) -> SecondSearchFit:
     """줄인 이미지에서 고른 사각형의 네 변을 작업 해상도(150dpi)에서 다시 재어 맞추고 작업 이미지 좌표로 돌려준다.
 
     어떤 사각형인지(어느 경계를 변으로 볼지, 확실한지)는 줄인 이미지에서 정했다. 여기서는 그 변 둘레에서
@@ -1552,7 +1552,7 @@ def finalize_fit(fit: OutlineFit, small_shape: tuple, work_bgr: np.ndarray, px_p
     # CASE: 작업 해상도에서 다시 재 보니 한 변만 기울기가 다름 (끝으로 갈수록 넓어지는 그림자의 바깥 끝 등) → 확실하지 않다
     if lone is not None:
         reasons.append(f"한 변만 기울기가 다름 ({lone})")
-    return OutlineFit(angle_deg=angle_from_sides(sides, fit.angle_deg), quad=quad, sides=sides, confident=fit.confident and lone is None,
+    return SecondSearchFit(angle_deg=angle_from_sides(sides, fit.angle_deg), quad=quad, sides=sides, confident=fit.confident and lone is None,
                       reasons=reasons, candidate_count=fit.candidate_count, outside_cover_ratio=fit.outside_cover_ratio,
                       inside_cover_ratio=fit.inside_cover_ratio, side_candidates=fit.side_candidates, frame_angle_deg=fit.frame_angle_deg,
                       evidence=fit.evidence)
@@ -1661,7 +1661,7 @@ def remeasure_side(rotated_bgr: np.ndarray, valid: np.ndarray, name: str, side: 
     return Line(edge_line.point + inward * shift_px, edge_line.direction)
 
 
-def fit_rank(fit: OutlineFit, area: float) -> tuple:
+def fit_rank(fit: SecondSearchFit, area: float) -> tuple:
     """덮개 가설·기울기 후보마다 맞춘 결과를 견주는 순위 (큰 것이 낫다).
 
     확실한 결과끼리는 큰 사각형 (문서 안의 그림·표는 늘 종이 안쪽에 있으므로, 종이를 덮개로 본 가설에서 그림이 '확실'해져도
@@ -1677,7 +1677,7 @@ def fit_rank(fit: OutlineFit, area: float) -> tuple:
 
 
 def fit_at_angle(evidence: Evidence, angle: float, px_per_mm: float) -> tuple:
-    """정한 기울기로 외곽 사각형을 맞춘다. 돌려주는 값: (OutlineFit, 자를 선 사각형 넓이 (못 찾으면 0))"""
+    """정한 기울기로 외곽 사각형을 맞춘다. 돌려주는 값: (SecondSearchFit, 자를 선 사각형 넓이 (못 찾으면 0))"""
     rotated_lab, valid, frame = rotate_to_frame(evidence.lab, angle)
     rotated_distance = cv2.warpAffine(evidence.cover_distance, frame.matrix, frame.size, flags=cv2.INTER_LINEAR)
     rotated_ink = cv2.warpAffine(evidence.ink, frame.matrix, frame.size, flags=cv2.INTER_NEAREST) > 0
@@ -1870,7 +1870,7 @@ def fit_at_angle(evidence: Evidence, angle: float, px_per_mm: float) -> tuple:
 
     # CASE: 조건을 통과한 사각형이 없음 → 확실하지 않은 결과로 돌려준다
     if best is None:
-        return OutlineFit(angle_deg=angle, quad=None, confident=False, reasons=["조건을 통과한 사각형 없음"], candidate_count=0), 0.0
+        return SecondSearchFit(angle_deg=angle, quad=None, confident=False, reasons=["조건을 통과한 사각형 없음"], candidate_count=0), 0.0
 
     _, chosen, chosen_candidates, crosses = best
     inverse = invert_affine(frame.matrix)
@@ -1920,7 +1920,7 @@ def fit_at_angle(evidence: Evidence, angle: float, px_per_mm: float) -> tuple:
     # CASE: 종이가 덮개와 구별되는데 사각형 안에 덮개 색이 많음 (덮개를 품은 사각형)
     if quad is not None and paper_visible_somewhere and inside_ratio > CONFIDENT_INSIDE_COVER_MAX:
         reasons.append(f"사각형 안에 덮개 색이 많음 ({inside_ratio:.2f})")
-    fit = OutlineFit(angle_deg=angle_from_sides(side_fits, angle), quad=quad, sides=side_fits, confident=not reasons, reasons=reasons,
+    fit = SecondSearchFit(angle_deg=angle_from_sides(side_fits, angle), quad=quad, sides=side_fits, confident=not reasons, reasons=reasons,
                      candidate_count=passing, outside_cover_ratio=outside_ratio, inside_cover_ratio=inside_ratio,
                      side_candidates={side: (chosen[side][0], float(families[side in ("top", "bottom")].slopes_deg[chosen_candidates[side][1]]))
                                       for side in SIDE_NAMES}, frame_angle_deg=angle, evidence=evidence)
