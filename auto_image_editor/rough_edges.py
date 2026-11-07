@@ -38,6 +38,10 @@ ROUGH_MIN_VALID_RATIO = 0.7
 ROUGH_MIN_RANGE_MM = 1.2
 ROUGH_CROSS_MM = 0.3
 ROUGH_MIN_CROSSINGS = 4
+# 변을 네 토막으로 나눠, 가운데 값에서 ROUGH_CROSS_MM 넘게 벗어난 곳이 이 비율 이상인 토막이 이만큼 이상 (울퉁불퉁함이 변 전체에 퍼짐.
+# 찢어진 모서리·이미지 끝 검은 띠처럼 한두 곳만 크게 벗어나면 아니다: 양 끝만 -9mm·+6mm로 벗어난 곧은 변을 울퉁불퉁하다고 봐 자르기가 틀렸다)
+ROUGH_QUARTER_MIN_RATIO = 0.15
+ROUGH_MIN_QUARTERS = 3
 # 이웃한 두 곳(1mm 사이)의 종이 끝이 이만큼(mm) 넘게 뛰는 곳이 이 비율 이하 (진짜 종이 끝은 이어진다.
 # 종이 끝 가까이의 무늬·다른 종이에 속으면 두 값 사이를 뛰어다닌다: 돈봉투 위쪽 빨간 마름모 줄에서 0mm ↔ -6mm)
 ROUGH_MAX_JUMP_MM = 2.5
@@ -149,6 +153,12 @@ def rough_profile(edges: np.ndarray) -> np.ndarray | None:
             state = -1
     # CASE: 오르내림이 적음 (포스트잇·홈·찢어진 모서리 같은 한두 군데 벗어남)
     if crossings < ROUGH_MIN_CROSSINGS:
+        return None
+    # 퍼짐은 곧은 선을 빼지 않은 값으로 본다 (한쪽 끝이 크게 벗어나면 맞춘 선이 기울어 변 전체가 벗어난 것처럼 보인다)
+    off_middle = np.abs(smoothed - np.median(smoothed)) > ROUGH_CROSS_MM
+    spread_quarters = sum(float(quarter.mean()) >= ROUGH_QUARTER_MIN_RATIO for quarter in np.array_split(off_middle, 4))
+    # CASE: 벗어난 곳이 변 일부에만 몰림 (찢어진 모서리·이미지 끝 검은 띠 등)
+    if spread_quarters < ROUGH_MIN_QUARTERS:
         return None
     return smoothed
 
