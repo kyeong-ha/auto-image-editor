@@ -167,3 +167,23 @@ def test_small_edge_speck_inside_paper_is_removed_but_fragment_outside_paper_is_
     assert result[60:65, 60:65].sum() == 0
     assert result[300:305, 30:35].all()
     assert result[150:250, 120:180].all()
+
+
+def test_content_like_ink_keeps_dark_or_large_strokes_but_not_paper_teeth():
+    """울퉁불퉁한 변에서 덮개에 닿은 잉크 중 종이 이빨(종이 색, 작음)만 지울 대상이고, 종이보다 뚜렷이 어둡거나 큰 덩어리(글자·괘선)는 남긴다
+    (2026-11-08 실제 스캔 14번: 종이 끝 가까이 세로로 쓴 손글씨 줄이 괘선과 이어진 큰 덩어리로 덮개에 닿아 통째로 지워졌다)."""
+    from auto_image_editor.content_detector import content_like_ink
+
+    lab = np.zeros((300, 300, 3), dtype=np.float32)
+    lab[..., 0] = 90.0
+    ink = np.zeros((300, 300), dtype=np.uint8)
+    ink[20:30, 20:24] = 255  # 종이 이빨: 종이 색 (L 88), 작음
+    lab[20:30, 20:24, 0] = 88.0
+    ink[50:60, 50:54] = 255  # 작은 손글씨 획: 어두움 (L 40)
+    lab[50:60, 50:54, 0] = 40.0
+    ink[100:200, 100:103] = 255  # 옅지만 긴 괘선 (100px ≈ 17mm)
+    lab[100:200, 100:103, 0] = 80.0
+    kept = content_like_ink(ink, lab, np.array([90.0, 0.0, 0.0]), PX_PER_MM)
+    assert not kept[20:30, 20:24].any()
+    assert kept[50:60, 50:54].all()
+    assert kept[100:200, 100:103].all()

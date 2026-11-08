@@ -103,6 +103,11 @@ def remove_isolated_specks(
 
 # 울퉁불퉁한 변의 종이 끝 띠에서 종이 밖(덮개)에 이 거리(mm) 안으로 닿은 잉크 덩어리는 종이 이빨로 보고 지운다
 ROUGH_INK_COVER_GAP_MM = 0.5
+# 단, 종이보다 뚜렷이 어둡거나(밝기 L 가운데 값이 이만큼 넘게 어두움) 크기가 이 이상(mm)인 덩어리는 글자·괘선이라 남긴다.
+# 종이 이빨은 종이 색이라 종이보다 L 0~11 어둡고 크기 5mm 아래다 (2026-11-08 실제 스캔 14번: 종이 끝 가까이 세로로 쓴 손글씨 줄이
+# 괘선과 이어진 큰 덩어리(가운데 L 29, 198mm)로 덮개에 한 점 닿아 통째로 지워져 잘렸다)
+ROUGH_TOOTH_MAX_DARKNESS_L = 20.0
+ROUGH_TOOTH_MAX_SIZE_MM = 10.0
 
 # 종이 끝 테두리 띠: 종이 끝에서 이 거리(mm) 안의 잉크는 종이 끝의 결(변색된 테두리·물결 진 끝·닳은 끝)로 본다
 # (실제 오래된 종이는 끝이 1~2mm 폭으로 어둡게 변색되거나 조금씩 물결 져 있어, 종이 끝을 따라 가는 잉크처럼 잡힌다. 2026-11-07 실제 스캔 시험:
@@ -379,6 +384,23 @@ def remove_edge_rim_ink(ink: np.ndarray, paper_mask: np.ndarray, px_per_mm: floa
     return result
 
 
+def content_like_ink(ink: np.ndarray, lab: np.ndarray, paper_lab: np.ndarray, px_per_mm: float) -> np.ndarray:
+    """잉크 덩어리 중 종이 이빨이 아니라 글자·괘선으로 보이는 것(종이보다 뚜렷이 어둡거나 큰 것)의 픽셀을 돌려준다."""
+    count, labels, stats, _ = cv2.connectedComponentsWithStats((ink > 0).astype(np.uint8), connectivity=8)
+    keep = np.zeros(count, dtype=bool)
+    on = labels > 0
+    darkness = float(paper_lab[0]) - lab[..., 0]
+    for label in range(1, count):
+        size_mm = max(stats[label, cv2.CC_STAT_WIDTH], stats[label, cv2.CC_STAT_HEIGHT]) / px_per_mm
+        # CASE 1: 큼 → 종이 이빨이 아니다
+        if size_mm >= ROUGH_TOOTH_MAX_SIZE_MM:
+            keep[label] = True
+        # CASE 2: 종이보다 뚜렷이 어두움 → 종이 색인 종이 이빨이 아니다
+        elif float(np.median(darkness[labels == label])) > ROUGH_TOOTH_MAX_DARKNESS_L:
+            keep[label] = True
+    return on & keep[labels]
+
+
 def remove_ink_touching(ink: np.ndarray, forbidden: np.ndarray, rescue: np.ndarray | None = None) -> np.ndarray:
     """forbidden 영역에 한 픽셀이라도 닿은 잉크 덩어리를 통째로 지운다.
 
@@ -494,7 +516,9 @@ def detect_content_points(
     if rough_zone is not None:
         touch_size = max(3, int(round(ROUGH_INK_COVER_GAP_MM * px_per_mm)) * 2 + 1)
         cover_near = cv2.dilate((paper_mask == 0).astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (touch_size, touch_size)))
-        ink_original = remove_ink_touching(ink_original, cv2.bitwise_and(cover_near, rough_zone))
+        # 종이보다 뚜렷이 어둡거나 큰 덩어리(글자·괘선)는 덮개에 닿아도 남긴다
+        rescue = None if work_lab is None or paper_lab is None else content_like_ink(ink_original, work_lab, paper_lab, px_per_mm).astype(np.uint8)
+        ink_original = remove_ink_touching(ink_original, cv2.bitwise_and(cover_near, rough_zone), rescue)
     # 종이 끝 테두리 띠 안에만 있는 잉크(변색된 종이 끝·물결 진 끝·닳은 끝)는 글자로 보지 않는다
     ink_original = remove_edge_rim_ink(ink_original, paper_mask, px_per_mm,
                                        [inverse_linear @ np.array([1.0, 0.0]), inverse_linear @ np.array([0.0, 1.0])], work_lab)
