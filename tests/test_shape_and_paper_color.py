@@ -111,12 +111,12 @@ def intact_rectangle_kept(result, truth, px_per_mm: float) -> float:
     SampleOptions(angle_deg=1.6, dog_ear=True, dog_ear_corner="bottom_left", dog_ear_size_mm=25, paper_color_name="beige", background_color_name="mid_gray"),
     SampleOptions(angle_deg=2.8, dog_ear=True, dog_ear_corner="top_left", dog_ear_size_mm=22, paper_color_name="white", background_color_name="mid_gray"),
 ], ids=["왼쪽아래_25mm", "왼쪽위_22mm"])
-def test_large_dog_ear_is_trimmed_only_up_to_limit(options, tmp_path, reader):
-    """크게 접힌 모서리(22~25mm): 귀퉁이 덮개를 줄이려고 내용 없는 종이를 잘라 내되, 정한 거리(edge_trim_max_mm 10mm)까지만 자른다
-    (요구사항 2026-11-08, R3-9 바꿈. 원래 직사각형이 11mm 넘게 잘리지 않음)."""
+def test_large_dog_ear_keeps_whole_paper(options, tmp_path, reader):
+    """크게 접힌 모서리: 귀퉁이 여백을 줄이려고 빈 종이를 잘라 내지 않는다 (원래 직사각형이 1mm 넘게 잘리지 않음).
+    2026-11-08 확인: 모서리 세모 덮개는 남아도 된다 (변을 따라 남는 덮개 띠만 잘라 낸다)."""
     result, truth, px_per_mm = process_sample(options, 1065, tmp_path, reader)
     assert result.status == STATUS_DONE
-    assert intact_rectangle_kept(result, truth, px_per_mm) < Settings().edge_trim_max_mm + 1.0
+    assert intact_rectangle_kept(result, truth, px_per_mm) < 1.0
     assert any("모서리" in note for note in result.notes)
 
 
@@ -187,36 +187,22 @@ def test_open_envelope_flap_sides_are_filled():
     assert count == 0
 
 
-def test_envelope_chamfer_pair_is_kept_but_single_torn_corner_is_trimmable():
-    """없어진 모서리를 얕은 자리(잘라 낼 수 있음)와 채울 자리로 나눌 때 (2026-11-08):
-    같은 변 양 끝이 비슷한 세모꼴로 빈 곳(서류봉투의 비스듬히 깎인 덮개, 깊이 약 6mm)은 덮개 옆 빈 곳이라 모두 채워 덮개 끝까지 남기고,
-    짝이 없는 큰 세모꼴(찢긴 모서리, 직사각형 변에서 가장 깊은 곳 약 17mm)은 두 변에서 10mm 안쪽 자리를 잘라 낼 수 있게 남긴다 (직접 만든 마스크)."""
+def test_thin_strip_along_torn_side_is_not_a_corner():
+    """찢긴 변을 따라 가늘고 길게 빈 곳은 깊은 곳이 12mm를 넘어도 세모꼴(감싸는 상자의 30% 이상)이 아니라 없어진 모서리로 채우지 않는다
+    (2026-11-08 실제 찢긴 신문: 왼쪽 변 빈 곳이 상자의 9%인데 펼친 봉투 덮개 옆으로 보고 모두 채워 덮개가 통째로 남았다. 직접 만든 마스크)."""
     from types import SimpleNamespace
 
     import cv2
 
-    from auto_image_editor.pipeline import split_missing_corners
+    from auto_image_editor.pipeline import fill_missing_corners
 
+    mask = np.zeros((1000, 900), dtype=np.uint8)
+    mask[100:900, 150:750] = 255
+    # 위왼쪽 꼭짓점에서 왼쪽 변을 따라 600px: 얕게(8px) 비고, 군데군데 좁고 깊게(90px ≈ 15mm) 찢긴 곳
+    mask[100:700, 150:158] = 0
+    for top in range(140, 660, 130):
+        cv2.fillPoly(mask, [np.array([[158, top], [240, top + 12], [158, top + 24]], dtype=np.int32)], 0)
     quad = np.array([[150, 100], [750, 100], [750, 900], [150, 900]], dtype=np.float64)
     sides = {name: SimpleNamespace(valid=True) for name in ("top", "right", "bottom", "left")}
-
-    # 위 변 양 끝이 50px × 180px 세모꼴로 깎인 덮개
-    mask = np.zeros((1000, 900), dtype=np.uint8)
-    cv2.fillPoly(mask, [np.array([[200, 100], [700, 100], [750, 280], [750, 900], [150, 900], [150, 280]], dtype=np.int32)], 255)
-    filled, shallow, count = split_missing_corners(SimpleNamespace(paper_mask=mask, quad=quad, sides=sides, rough_sides=()), 0.0, PX_PER_MM, 10.0)
-    assert count == 2
-    assert shallow is None
-    assert filled[110, 155] == 255 and filled[110, 745] == 255
-
-    # 왼쪽 위 한 곳만 두 변 200px(약 34mm)로 찢긴 모서리
-    mask = np.zeros((1000, 900), dtype=np.uint8)
-    cv2.fillPoly(mask, [np.array([[350, 100], [750, 100], [750, 900], [150, 900], [150, 300]], dtype=np.int32)], 255)
-    filled, shallow, count = split_missing_corners(SimpleNamespace(paper_mask=mask, quad=quad, sides=sides, rough_sides=()), 0.0, PX_PER_MM, 10.0)
-    assert count == 1
-    assert shallow is not None and shallow[105, 160] > 0  # 꼭짓점 가까이(두 변에서 10mm 안)는 잘라 낼 수 있는 덮개
-    assert filled[190, 240] == 255  # 두 변에서 10mm보다 깊은 자리는 종이로 채운다
-    # 같은 모서리가 짝 없이 아주 깊으면(두 변 300px, 약 25mm) 돈봉투의 뾰족한 덮개 옆으로 보고 모두 채운다
-    mask = np.zeros((1000, 900), dtype=np.uint8)
-    cv2.fillPoly(mask, [np.array([[450, 100], [750, 100], [750, 900], [150, 900], [150, 400]], dtype=np.int32)], 255)
-    filled, shallow, count = split_missing_corners(SimpleNamespace(paper_mask=mask, quad=quad, sides=sides, rough_sides=()), 0.0, PX_PER_MM, 10.0)
-    assert count == 1 and shallow is None and filled[105, 160] == 255
+    _, count = fill_missing_corners(SimpleNamespace(paper_mask=mask, quad=quad, sides=sides, rough_sides=()), 0.0, PX_PER_MM)
+    assert count == 0
