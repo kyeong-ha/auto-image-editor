@@ -28,6 +28,7 @@ import numpy as np
 
 from . import angle_selector
 from .angle_selector import AngleDecision
+from .attachments import find_protruding_attachments
 from .content_detector import detect_content_points
 from .crop_planner import CropPlan, RotatedFrame, make_rotated_frame, plan_crop
 from .edge_bands import extend_over_printed_bands
@@ -35,7 +36,13 @@ from .rough_edges import follow_rough_edges
 from .geometry import compose_affine, invert_affine, rotation_about, transform_points, translation
 from .image_io import LoadedImage, read_image
 from .numbering_reader import NumberingReader, NumberingResult, bottom_right_area, find_numbering
-from .search_model_choice import PRINTED_LINE_MIN_SIDES, choose_search_model, outlines_agree, printed_line_boundary_sides
+from .search_model_choice import (
+    PRINTED_LINE_MIN_SIDES,
+    choose_search_model,
+    colored_line_boundary_sides,
+    outlines_agree,
+    printed_line_boundary_sides,
+)
 from .first_search_model import PaperDetection, run_first_search
 from .settings import STATUS_DONE, STATUS_ERROR, STATUS_REVIEW, Settings
 
@@ -427,12 +434,14 @@ def decide_status(
     main_corner_hidden_ratio: float = 0.0,
     margin_mm: float = 0.0,
     printed_line_sides: list | None = None,
+    colored_line_sides: list | None = None,
 ) -> None:
     """검수가 필요한 사유를 모아 결과 분류를 정한다.
 
     margin_mm: 결과에 남은 여백 중 찾은 문서 바깥까지 잘라 생긴 여백의 깊이 (margin_outside_paper_mm).
         문서 변으로 기울기를 정하지 못했으면 결과의 모든 여백 깊이
     printed_line_sides: 종이와 여백 색이 거의 같은 문서에서, 찾은 변 바로 바깥 선이 인쇄된 선(글자만큼 진함)인 변 이름들
+    colored_line_sides: 찾은 변 바로 바깥 선이 색을 띤 인쇄 선(붉은 괘선 테두리 등)이고 그 너머가 다시 종이 밝기인 변 이름들
     """
     reasons = []
     # CASE: 2장이 겹쳐 스캔된 것으로 보임
@@ -474,6 +483,10 @@ def decide_status(
     if printed_line_sides and len(printed_line_sides) >= PRINTED_LINE_MIN_SIDES:
         names = ", ".join(angle_selector.SIDE_NAMES_KO[side] for side in printed_line_sides)
         reasons.append(f"종이 끝으로 찾은 선이 인쇄된 테두리 선일 수 있음 ({names} 변) - 종이와 여백 색이 거의 같아 진짜 종이 끝은 더 바깥일 수 있음")
+    # CASE: 한 변이라도 경계선이 색을 띤 인쇄 선이고 그 너머가 다시 종이 밝기 (그림자는 색을 띠지 않는다) → 진짜 종이 끝은 더 바깥일 수 있다
+    elif colored_line_sides:
+        names = ", ".join(angle_selector.SIDE_NAMES_KO[side] for side in colored_line_sides)
+        reasons.append(f"종이 끝으로 찾은 선이 색 인쇄 선(괘선 테두리 등)일 수 있음 ({names} 변) - 그 너머도 종이와 같은 밝기라 진짜 종이 끝은 더 바깥일 수 있음")
     # CASE: 네 변으로 만든 문서 모양이 비정상
     if not detection.shape_reliable:
         reasons.append("문서 모양 인식 불확실 (변을 제대로 찾지 못함)")
@@ -559,10 +572,18 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     numbering = read_numbering(reader, full_bgr, mapping, detection.paper_mask, decision.angle_deg, work_px_per_mm, settings) or numbering
 
     # 6. 글자 영역
+    # 종이 끝을 넘어 튀어나온 부착물(포스트잇 등)을 찾아, 그 위 손글씨는 글자로 보지 않는다 (요구사항 R1-4, 2026-11-08)
+    corrected_lab = detection.corrected_lab(work_bgr)
+    attachment_mask, attachment_count = find_protruding_attachments(
+        corrected_lab, detection.paper_mask, detection.paper_lab, detection.background.mean_lab, work_px_per_mm
+    )
+    # CASE: 부착물을 찾음 → 결과 '참고'에 남긴다
+    if attachment_count:
+        result.notes.append(f"종이 밖으로 튀어나온 포스트잇 같은 부착물 {attachment_count}개: 그 위 글씨는 문서 내용으로 보지 않음")
     # 울퉁불퉁한 변의 종이 끝 띠에서는 덮개에 닿은 잉크(덮개 사이로 튀어나온 가는 종이 이빨)를 글자로 보지 않는다
     content_points = detect_content_points(
         work_bgr, detection.paper_mask, detection.edge_band_masks, decision.angle_deg, work_px_per_mm, detection.component_mask,
-        detection.paper_lab, detection.corrected_lab(work_bgr), detection.rough_zone_mask,
+        detection.paper_lab, corrected_lab, detection.rough_zone_mask, attachment_mask,
     )
 
     # 7. 자를 영역
@@ -634,8 +655,11 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     # CASE: 종이와 여백 색 차이 점수가 검수 기준보다 작음(흰 덮개 위 흰 종이 등) → 경계선으로 찾은 변이 인쇄된 테두리 선인지 본다
     if detection.background.paper_score < settings.low_contrast_review_score:
         printed_sides = printed_line_boundary_sides(detection, work_bgr, work_px_per_mm)
+    # 경계선으로 찾은 변이 색을 띤 인쇄 선인지는 늘 본다 (2차 탐색 모델이 붉은 괘선 테두리까지를 확실한 사각형으로 잡기도 한다.
+    # 종이와 덮개 색이 다르면 '선 너머가 다시 종이 밝기' 조건에서 걸러진다)
+    colored_sides = colored_line_boundary_sides(detection, work_bgr, work_px_per_mm)
     decide_status(result, detection, decision, numbering, settings, paper_area_ratio, off_paper_ratio, main_corner_hidden_ratio, margin_mm,
-                  printed_sides)
+                  printed_sides, colored_sides)
     result.elapsed_sec = time.perf_counter() - started
     return result
 
