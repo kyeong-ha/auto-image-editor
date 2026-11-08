@@ -185,6 +185,8 @@ EDGE_BAND_MIN_LENGTH_MM = 20.0
 EDGE_BAND_TOUCH_MM = 2.0
 EDGE_BAND_MAX_MEDIAN_L = 12.0
 EDGE_BAND_MAX_P90_L = 20.0
+# 잉크의 이 비율 넘게가 찾은 종이 바깥에 있는 덩어리는 종이 끝 잡티 규칙(크기로만 판단)으로 지우지 않는다
+EDGE_OUTSIDE_MAX_SHARE = 0.5
 # 종이 끝 홈: 종이 끝에서 이 거리(mm) 안에 닿고 픽셀의 절반 넘게가 덮개 색(ΔE 이 값 미만)인 덩어리는 종이 끝 홈으로 보이는 덮개다
 EDGE_NICK_TOUCH_MM = 0.5
 EDGE_NICK_COVER_DELTA_E = 12.0
@@ -235,7 +237,10 @@ def remove_isolated_edge_specks(ink: np.ndarray, paper: np.ndarray, px_per_mm: f
     np.minimum.at(gap, labels_on, to_substantial[ink_on])
     near_edge = np.full(count, np.inf)
     np.minimum.at(near_edge, labels_on, to_edge[ink_on])
-    remove = small & (gap > EDGE_SPECK_MIN_GAP_MM) & (near_edge <= EDGE_SPECK_ZONE_MM)
+    # 잉크가 주로 찾은 종이 바깥(경계선 띠 등)에 있는 덩어리는 작고 외따로 있어도 잡티로 지우지 않는다: 종이 끝을 안쪽 인쇄 선으로 잘못 잡았을 때
+    # 그 바깥의 원래 잘린 글자 조각이 잡티로 지워졌다 (2026-11-08 붉은 괘선 편지). 옅은 자국·홈 규칙은 진하기·색으로 판단해 그대로 적용한다
+    outside_share = np.bincount(labels_on, weights=(outer[ink_on] == 0).astype(np.float64), minlength=count) / np.maximum(ink_count, 1)
+    remove = small & (gap > EDGE_SPECK_MIN_GAP_MM) & (near_edge <= EDGE_SPECK_ZONE_MM) & (outside_share <= EDGE_OUTSIDE_MAX_SHARE)
     # CASE: Lab을 앎 → 종이 끝 가까이의 옅은 자국과 종이 끝 홈도 찾는다
     if lab is not None:
         lightness = lab[..., 0]

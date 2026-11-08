@@ -151,3 +151,19 @@ def test_printed_frame_line_near_edge_is_kept_but_faded_band_is_not():
     assert result[49:51, 60:240].sum() == 0
     # Lab을 주지 않으면 진하기를 따지지 않고 곧은 선을 모두 남긴다 (예전 동작)
     assert remove_edge_rim_ink(ink, paper, PX_PER_MM, directions)[49:51, 60:240].all()
+
+
+def test_small_edge_speck_inside_paper_is_removed_but_fragment_outside_paper_is_kept():
+    """종이 끝 가까이의 작고 외딴 잡티는 내용이 아니지만, 잉크가 주로 찾은 종이 바깥에 있는 작은 조각은 지우지 않는다
+    (2026-11-08: 종이 끝을 안쪽 인쇄 선으로 잘못 잡았을 때 그 바깥의 원래 잘린 글자 조각이 잡티로 지워졌다)."""
+    from auto_image_editor.content_detector import remove_isolated_edge_specks
+
+    paper = paper_with_cover()
+    ink = np.zeros_like(paper)
+    ink[150:250, 120:180] = 255  # 가운데 큰 내용
+    ink[60:65, 60:65] = 255  # 종이 안, 종이 끝 3mm 안의 작은 잡티 (5px ≈ 0.85mm)
+    ink[300:305, 30:35] = 255  # 종이 바깥(경계선 띠 쪽)의 작은 글자 조각
+    result = remove_isolated_edge_specks(ink, paper, PX_PER_MM)
+    assert result[60:65, 60:65].sum() == 0
+    assert result[300:305, 30:35].all()
+    assert result[150:250, 120:180].all()
