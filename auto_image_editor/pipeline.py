@@ -263,6 +263,19 @@ def is_triangle_like(upright_points: np.ndarray) -> bool:
     return FLAP_SIDE_MIN_FILL_RATIO * box_area <= len(upright_points) <= FLAP_SIDE_MAX_FILL_RATIO * box_area
 
 
+def with_region_points(content_points: np.ndarray, region: np.ndarray) -> np.ndarray:
+    """내용 볼록 껍질 점들에 region(마스크) 영역을 감싸는 볼록 껍질 점들을 더한다. region이 비어 있으면 그대로."""
+    points = cv2.findNonZero(region)
+    # CASE: 더할 영역이 없음
+    if points is None:
+        return content_points
+    hull = cv2.convexHull(points).reshape(-1, 2).astype(np.float64)
+    # CASE: 내용이 없었음 → 영역 점들만
+    if content_points is None or len(content_points) == 0:
+        return hull
+    return np.concatenate([np.asarray(content_points, dtype=np.float64).reshape(-1, 2), hull])
+
+
 def find_missing_corners(detection: PaperDetection, paper_angle_deg: float, px_per_mm: float) -> tuple:
     """찾은 네 변 직사각형 안에서 모서리 쪽이 비어 있는 곳(접히거나 찢어져 없어진 모서리, 펼친 봉투 덮개 옆)을 찾는다.
 
@@ -679,6 +692,9 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
         # CASE: 종이 끝 바깥 부분이 있음 → 그 자리는 종이에서 뺀다
         if attachment_outside is not None:
             crop_paper_mask = cv2.bitwise_and(crop_paper_mask, cv2.bitwise_not(attachment_outside))
+        # 종이 위에 붙은 부분은 그 밑에 가려진 글자가 있을 수 있어 내용처럼 남긴다
+        # (2026-11-08: 접힌 모서리를 없애려고 포스트잇이 덮은 종이 끝을 잘라 들어가 가려진 글자를 잘랐다)
+        content_points = with_region_points(content_points, cv2.bitwise_and(attachment_mask, crop_paper_mask))
     plan = plan_crop(
         crop_paper_mask,
         content_points,

@@ -461,28 +461,35 @@ def plan_crop(
         paper_mask, content_points, numbering_polygon, paper_angle_deg, px_per_mm, numbering_margin_mm, shadow_mask=shadow_mask,
         trim_max_mm=trim_max_mm,
     )
+    # 기울기 재보정은 종이 끝 덮개 줄이기 없이 판단한다: 덮개를 없애려고 일부러 잘라 낸 종이까지 '잘려 나간 종이' 한도에 넣으면
+    # 사다리꼴·이미지 끝 쐐기에서 기울기를 0.4~0.8° 더 돌렸다 (2026-11-08). 고른 기울기에서만 덮개 줄이기를 적용한다
+    decision_base = base_plan
+    # CASE: 덮개 줄이기를 씀 → 판단용 계획은 덮개 줄이기 없이 따로 세운다
+    if trim_max_mm > 0:
+        decision_base = plan_crop_at_angle(
+            paper_mask, content_points, numbering_polygon, paper_angle_deg, px_per_mm, numbering_margin_mm, shadow_mask=shadow_mask,
+        )
 
     # 기울기 재보정은 스캐너가 찍은 실제 여백(원본 이미지 안)을 기준으로 판단한다.
     # 문서가 이미지 끝에 걸려 생기는 이미지 밖 빈 영역에 맞추려고 문서를 기울이지 않기 위함.
     # 종이 끝에 걸친 글자 때문에 생긴 1mm 이하의 얇은 줄과, 그림자 아래 글자 때문에 남긴 그림자도 재보정 이유로 보지 않는다.
     # CASE 1: 글자 때문에 남은 여백이 없거나 아주 적음 → 기울기 재보정 불필요
-    if not any(base_plan.text_constrained.values()) or base_plan.background_far_mm2 <= 1.0:
+    if not any(decision_base.text_constrained.values()) or decision_base.background_far_mm2 <= 1.0:
         return base_plan
 
     # CASE 2: 글자 때문에 여백이 남음 → 허용 오차 안에서 더 딱 맞는 기울기를 찾는다
     # 기울기가 실제로 틀렸다면 맞는 기울기에서 여백과 잘려 나가는 종이가 함께 줄어든다.
     # 찢어진 모서리·종이 위 그림자 때문에 생긴 여백은 문서를 돌려도 반대쪽 종이를 더 많이 잘라 낼 뿐이므로,
     # 여백과 잘려 나가는 종이를 합친 넓이가 원래 기울기보다 커지는 각도는 쓰지 않는다.
-    misfit_limit = base_plan.background_in_image_mm2 + base_plan.paper_lost_mm2
-    best_plan = base_plan
+    misfit_limit = decision_base.background_in_image_mm2 + decision_base.paper_lost_mm2
+    best_plan = decision_base
     steps = int(round(search_range_deg / search_step_deg))
     for index in range(-steps, steps + 1):
         # CASE: 원래 기울기는 이미 계산함 → 건너뜀
         if index == 0:
             continue
         adjust = index * search_step_deg
-        plan = plan_crop_at_angle(paper_mask, content_points, numbering_polygon, paper_angle_deg + adjust, px_per_mm, numbering_margin_mm,
-                                  trim_max_mm=trim_max_mm)
+        plan = plan_crop_at_angle(paper_mask, content_points, numbering_polygon, paper_angle_deg + adjust, px_per_mm, numbering_margin_mm)
         plan.angle_adjust_deg = adjust
         # CASE: 여백을 줄인 것보다 종이를 더 많이 잘라 냄 → 기울기가 맞아진 것이 아니므로 쓰지 않는다
         if plan.background_in_image_mm2 + plan.paper_lost_mm2 > misfit_limit:
@@ -497,8 +504,14 @@ def plan_crop(
             best_plan = plan
 
     # 줄어든 여백이 아주 적으면 원래 기울기를 유지한다
-    reduction = base_plan.background_in_image_mm2 - best_plan.background_in_image_mm2
+    reduction = decision_base.background_in_image_mm2 - best_plan.background_in_image_mm2
     # CASE: 줄어든 여백이 적음 → 원래 기울기 유지
-    if reduction < max(1.0, 0.15 * base_plan.background_in_image_mm2):
+    if reduction < max(1.0, 0.15 * decision_base.background_in_image_mm2):
         return base_plan
+    # CASE: 덮개 줄이기를 씀 → 고른 기울기에서 덮개 줄이기를 적용해 다시 세운다
+    if trim_max_mm > 0:
+        adjust = best_plan.angle_adjust_deg
+        best_plan = plan_crop_at_angle(paper_mask, content_points, numbering_polygon, paper_angle_deg + adjust, px_per_mm, numbering_margin_mm,
+                                       trim_max_mm=trim_max_mm)
+        best_plan.angle_adjust_deg = adjust
     return best_plan
