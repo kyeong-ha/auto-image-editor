@@ -27,6 +27,8 @@ PAPER_KEEP_WEIGHT = 0.1
 # 여백 무게가 1 + 9 = 10이라, 한 줄의 덮개가 그 줄 종이의 1%(PAPER_KEEP_WEIGHT / 10)만 넘어도 그 줄을 잘라 낸다 (A4 폭에서 2mm).
 # 보통 여백 무게(1)만으로는 종이의 10%를 넘어야 잘라 내서, 얇은 쐐기 틈은 그대로 남았다
 EDGE_TRIM_PENALTY = 9.0
+# 잘라서 없앨 덮개 덩어리가 두 변에 닿은 길이가 이 비율 이상으로 비슷하면 두 변에 나눠 넣는다 (split_trim_by_direction)
+TRIM_TWO_SIDES_RATIO = 0.5
 SIDE_ORDER = ("top", "bottom", "left", "right")
 
 
@@ -200,9 +202,11 @@ def edge_trim_zone(paper: np.ndarray, trim_max_px: float) -> np.ndarray | None:
 def split_trim_by_direction(trim: np.ndarray, extent: tuple, trim_max_px: float) -> tuple:
     """잘라서 없앨 덮개를 '행(위·아래 변)으로 잘라 없앨 것'과 '열(왼쪽·오른쪽 변)으로 잘라 없앨 것'으로 나눈다.
 
-    extent: 종이와 덮개를 감싸는 범위 (x0, y0, x1, y1). 덮개 픽셀마다 가장 가까운 변 한쪽에만 넣는다:
-    위·아래 끝이 더 가까우면 행으로, 왼쪽·오른쪽 끝이 더 가까우면 열으로 없앨 수 있다 (그 변에서 trim_max_px 안일 때만).
-    (2026-11-08: 위쪽 10mm 띠 안의 오른쪽 변 쐐기까지 행으로도 세면, 줄마다 덮개 비율이 기준 근처라 위 변을 8mm 더 자르거나 안 자르거나로 갈렸다)
+    extent: 종이와 덮개를 감싸는 범위 (x0, y0, x1, y1).
+    덮개 덩어리마다 범위 테두리에 가장 길게 닿은 변 하나에 통째로 넣는다 (그 변에서 trim_max_px 안의 픽셀만).
+    변을 따라 생긴 쐐기는 그 변에만 들어가, 쐐기 끝이 이웃 변에 가깝다고 이웃 변을 잘라 들어가지 않는다
+    (2026-11-08: 사다리꼴 왼쪽 변 쐐기의 위쪽 끝 때문에 위 변을 4mm 더 잘랐다).
+    두 변에 고루 길게 닿은 덩어리(작은 쪽이 큰 쪽의 TRIM_TWO_SIDES_RATIO 이상)는 픽셀마다 가장 가까운 변으로 나눈다.
     돌려주는 값: (행으로 없앨 덮개, 열로 없앨 덮개)
     """
     height, width = trim.shape
@@ -211,11 +215,31 @@ def split_trim_by_direction(trim: np.ndarray, extent: tuple, trim_max_px: float)
     x0, y0, x1, y1 = extent
     to_top_bottom = np.minimum(rows - y0, y1 - 1 - rows)
     to_left_right = np.minimum(columns - x0, x1 - 1 - columns)
-    by_rows = (to_top_bottom <= trim_max_px) & (to_top_bottom <= to_left_right)
-    by_columns = (to_left_right <= trim_max_px) & (to_left_right < to_top_bottom)
-    row_trim = ((trim > 0) & by_rows).astype(np.uint8) * 255
-    column_trim = ((trim > 0) & by_columns).astype(np.uint8) * 255
-    return row_trim, column_trim
+    nearest_rows = (to_top_bottom <= trim_max_px) & (to_top_bottom <= to_left_right)
+    nearest_columns = (to_left_right <= trim_max_px) & (to_left_right < to_top_bottom)
+    within_rows = to_top_bottom <= trim_max_px
+    within_columns = to_left_right <= trim_max_px
+    row_trim = np.zeros(trim.shape, dtype=bool)
+    column_trim = np.zeros(trim.shape, dtype=bool)
+    count, labels = cv2.connectedComponents((trim > 0).astype(np.uint8), connectivity=8)
+    for label in range(1, count):
+        part = labels == label
+        contacts = np.array([
+            part[y0, x0:x1].sum(), part[y1 - 1, x0:x1].sum(),  # 위, 아래
+            part[y0:y1, x0].sum(), part[y0:y1, x1 - 1].sum(),  # 왼쪽, 오른쪽
+        ])
+        ranked = np.sort(contacts)[::-1]
+        # CASE 1: 두 변에 고루 길게 닿음 (변 둘을 따라 이어진 덮개) → 픽셀마다 가장 가까운 변으로
+        if ranked[0] == 0 or ranked[1] >= TRIM_TWO_SIDES_RATIO * ranked[0]:
+            row_trim |= part & nearest_rows
+            column_trim |= part & nearest_columns
+        # CASE 2: 위·아래 변을 따라 생긴 덮개 → 행으로
+        elif int(np.argmax(contacts)) < 2:
+            row_trim |= part & within_rows
+        # CASE 3: 왼쪽·오른쪽 변을 따라 생긴 덮개 → 열로
+        else:
+            column_trim |= part & within_columns
+    return row_trim.astype(np.uint8) * 255, column_trim.astype(np.uint8) * 255
 
 
 def adjust_sides(calculator: RectCostCalculator, rect: tuple, outer: tuple, required_int: tuple | None, locked: dict,
