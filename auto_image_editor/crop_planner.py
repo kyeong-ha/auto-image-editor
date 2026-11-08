@@ -23,12 +23,15 @@ from .geometry import rotation_about, transform_points
 # 여백을 줄이는 것과 종이를 남기는 것의 가중치 비율 (작을수록 여백을 더 적극적으로 잘라낸다)
 PAPER_KEEP_WEIGHT = 0.1
 # 종이 끝에서 trim_max_mm 안쪽의 '잘라서 없앨 덮개'(종이 바깥과 이어진 덮개: 휘거나 기울거나 찢긴 종이 끝의 쐐기 틈, 사다리꼴 날개 등.
-# 접히거나 찢어진 모서리는 미리 종이로 채워 넣지 않는다)는 여백 1픽셀을 이만큼 더 무겁게 센다 (2026-11-08, 요구사항 R3-14: 변을 따라 덮개 띠가 남지 않게 문서에 맞춘다).
+# 접히거나 찢어진 모서리는 미리 종이로 채워 넣지 않는다)는 여백 1픽셀을 이만큼 더 무겁게 센다 (2026-11-08, 요구사항 R3-16: 변을 따라 덮개 띠가 남지 않게 문서에 맞춘다).
 # 여백 무게가 1 + 9 = 10이라, 한 줄의 덮개가 그 줄 종이의 1%(PAPER_KEEP_WEIGHT / 10)만 넘어도 그 줄을 잘라 낸다 (A4 폭에서 2mm).
 # 보통 여백 무게(1)만으로는 종이의 10%를 넘어야 잘라 내서, 얇은 쐐기 틈은 그대로 남았다
 EDGE_TRIM_PENALTY = 9.0
 # 잘라서 없앨 덮개 덩어리가 두 변에 닿은 길이가 이 비율 이상으로 비슷하면 두 변에 나눠 넣는다 (split_trim_by_direction)
 TRIM_TWO_SIDES_RATIO = 0.5
+# 잘라서 없앨 덮개 중 이 두께(작업 이미지 픽셀)보다 얇은 곳은 세지 않는다: 곧은 종이 끝의 1~2픽셀 계단 잡음은 남겨도 보이지 않을 만큼 얇은데,
+# 벌점 때문에 종이 끝 한두 줄을 더 잘라 내 종이 끝까지 닿은 내용(번진 그림)을 0.4mm 잘랐다 (2026-11-08 전체 회귀)
+EDGE_TRIM_MIN_THICKNESS_PX = 3
 SIDE_ORDER = ("top", "bottom", "left", "right")
 
 
@@ -191,6 +194,12 @@ def edge_trim_zone(paper: np.ndarray, trim_max_px: float) -> np.ndarray | None:
     columns_local = np.arange(width)[None, :]
     depth = np.minimum(np.minimum(rows_local, height - 1 - rows_local), np.minimum(columns_local, width - 1 - columns_local))
     zone_local = outside_connected & (depth <= trim_max_px)
+    # EDGE_TRIM_MIN_THICKNESS_PX보다 얇은 곳(곧은 종이 끝의 계단 잡음)은 빼고 센다
+    # (직사각형 바깥은 덮개가 아닌 것으로 쳐서, 직사각형 테두리에 붙은 얇은 계단도 얇게 잰다)
+    # CASE: 최소 두께가 2픽셀 이상 → 그보다 얇은 곳을 열기로 지운다
+    if EDGE_TRIM_MIN_THICKNESS_PX >= 2:
+        kernel = np.ones((EDGE_TRIM_MIN_THICKNESS_PX, EDGE_TRIM_MIN_THICKNESS_PX), np.uint8)
+        zone_local = cv2.morphologyEx(zone_local.astype(np.uint8), cv2.MORPH_OPEN, kernel, borderType=cv2.BORDER_CONSTANT, borderValue=0) > 0
     # CASE: 잘라서 없앨 덮개가 없음
     if not zone_local.any():
         return None
@@ -391,8 +400,14 @@ def plan_crop_at_angle(
     """
     frame = make_rotated_frame(paper_mask.shape, paper_angle_deg)
     paper = cv2.warpAffine(paper_mask, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
-    trim = edge_trim_zone(paper, trim_max_mm * px_per_mm)
     inside_image = cv2.warpAffine(np.full(paper_mask.shape, 255, dtype=np.uint8), frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
+    trim = edge_trim_zone(paper, trim_max_mm * px_per_mm)
+    # CASE: 잘라서 없앨 덮개가 있음 → 실제로 찍힌 덮개(원본 이미지 안)만 센다. 이미지 끝에 걸린 문서의 이미지 밖 쐐기는 넣지 않는다
+    # (2026-11-08 전체 회귀: 이미지 끝까지 보이는 내용을 내용으로 못 잡은 문서에서 쐐기를 없애려고 종이를 잘라 들어가 글자를 잘랐다.
+    #  쐐기는 예전처럼 줄 종이의 10% 넘을 때만 잘라 낸다, 요구사항 R3-11)
+    if trim is not None:
+        trim = cv2.bitwise_and(trim, inside_image)
+        trim = trim if trim.any() else None
 
     content_box = None
     # CASE: 글자가 있음 → 글자를 감싸는 상자 + 안전 여유

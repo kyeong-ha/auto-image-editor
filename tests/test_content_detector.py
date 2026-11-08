@@ -116,22 +116,29 @@ def test_image_border_is_not_treated_as_paper_edge():
 
 
 def test_lighter_band_than_paper_is_not_read_as_shadow():
-    """종이보다 밝은 가장자리 띠(배접지·라벨) 안의 글자는 내용으로 보지 않고, 종이보다 어두운 띠(그림자) 안의 글자는 내용으로 본다."""
+    """종이보다 밝은 가장자리 띠(배접지·라벨) 안의 얼룩·결은 내용으로 보지 않고, 종이보다 어두운 띠(그림자) 안의 글자는 내용으로 본다.
+    밝은 띠라도 띠보다 아주 어두운 검은 인쇄 글자(사진이 종이 대부분을 덮어 흰 종이 테두리가 밝은 띠로 잡힌 경우)는 내용으로 본다."""
     height, width = 400, 300
     paper = paper_with_cover(height, width, margin=60)
     band = np.zeros_like(paper)
     band[60:340, 245:258] = 255  # 오른쪽 변 바로 바깥 2mm 띠
-    for band_value, expect_band_text in ((235, False), (120, True)):
+    # (띠 밝기, 띠 안 잉크 밝기, 띠 잉크를 내용으로 볼지)
+    cases = (
+        (235, 135, False),  # 배접지 위 얼룩 (띠보다 100 어두움)
+        (235, 20, True),  # 흰 종이 테두리 위 검은 인쇄 글자 (띠보다 215 어두움)
+        (120, 20, True),  # 그림자 아래 글자
+    )
+    for band_value, ink_value, expect_band_text in cases:
         image = np.full((height, width, 3), 90, dtype=np.uint8)  # 덮개
         image[paper > 0] = 190  # 종이
         image[band > 0] = band_value  # 띠: 배접지(밝음) 또는 그림자(어두움)
         image[100:300, 80:160] = 190
         image[150:160, 100:140] = 30  # 종이 가운데 글자
-        image[200:212, 249:255] = 20  # 띠 안의 글자 조각
+        image[200:212, 249:255] = ink_value  # 띠 안의 잉크 조각
         component = cv2.bitwise_or(paper, band)
         points = detect_content_points(image, paper, {"right": band}, 0.0, PX_PER_MM, component)
         reaches_band = points[:, 0].max() > 246
-        assert reaches_band == expect_band_text, f"띠 밝기 {band_value}"
+        assert reaches_band == expect_band_text, f"띠 밝기 {band_value}, 잉크 밝기 {ink_value}"
 
 
 def test_printed_frame_line_near_edge_is_kept_but_faded_band_is_not():
@@ -187,3 +194,60 @@ def test_content_like_ink_keeps_dark_or_large_strokes_but_not_paper_teeth():
     assert not kept[20:30, 20:24].any()
     assert kept[50:60, 50:54].all()
     assert kept[100:200, 100:103].all()
+
+
+def test_dark_stroke_parallel_to_edge_is_kept_but_faint_band_is_not():
+    """종이 끝 띠 안에서 종이 끝과 나란한 글자 획(기운 문서의 'd' 세로획)은 안쪽 글자에서 이어지고 뚜렷이 어두우면 남기고,
+    같은 모양이라도 옅은 변색 띠는 지운다 (2026-11-08 전체 회귀: 종이 끝에 붙은 낱말 "ad"의 d 세로획 윗부분을 지워 0.4mm 잘랐다)."""
+    paper = paper_with_cover()
+    directions = [np.array([1.0, 0.0]), np.array([0.0, 1.0])]
+    for stroke_lightness, expect_kept in ((30.0, True), (85.0, False)):
+        lab = np.zeros((*paper.shape, 3), dtype=np.float32)
+        lab[..., 0] = 90.0
+        ink = np.zeros_like(paper)
+        ink[200:206, 230:252] = 255  # 'd'의 둥근 부분: 안쪽(종이 끝 2.5mm 밖)에서 종이 끝 쪽으로 들어온 가로 획
+        lab[200:206, 230:252, 0] = 30.0
+        ink[180:206, 250:254] = 255  # 'd' 세로획: 종이 끝(260)에서 1~1.7mm, 종이 끝과 나란함
+        lab[180:206, 250:254, 0] = stroke_lightness
+        result = remove_edge_rim_ink(ink, paper, PX_PER_MM, directions, lab)
+        assert bool(result[180:190, 250:254].all()) == expect_kept, f"획 밝기 {stroke_lightness}"
+
+
+def test_word_outside_paper_on_lighter_border_is_not_a_faint_mark():
+    """찾은 종이(어두운 사진) 바깥의 흰 종이 테두리 위 검은 낱말은, 어두운 사진보다 밝아도 옅은 자국으로 지우지 않는다
+    (2026-11-08 전체 회귀: 종이로 잡힌 사진과 견주어 테두리 위 낱말 "incididunt"를 옅은 자국으로 지워 4.6mm 잘랐다)."""
+    from auto_image_editor.content_detector import remove_isolated_edge_specks
+
+    paper = paper_with_cover()
+    lab = np.zeros((*paper.shape, 3), dtype=np.float32)
+    lab[..., 0] = 95.0  # 흰 종이 테두리
+    lab[paper > 0, 0] = 45.0  # 종이로 잡힌 어두운 사진
+    ink = np.zeros_like(paper)
+    ink[150:250, 120:180] = 255  # 사진 안 내용
+    lab[150:250, 120:180, 0] = 20.0
+    ink[30:36, 100:112] = 255  # 위 변 바로 바깥(종이 끝에 닿음) 흰 테두리 위 낱말 조각
+    lab[30:36, 100:112, 0] = 60.0
+    ink[36:40, 100:112] = 255
+    lab[36:40, 100:112, 0] = 60.0
+    result = remove_isolated_edge_specks(ink, paper, PX_PER_MM, lab)
+    assert result[30:40, 100:112].all()
+
+
+def test_picture_bleeding_to_paper_edge_reaches_the_edge():
+    """종이 끝까지 번진 그림은 종이 끝을 깎은 폭만큼 내용에서 빠지지 않고 종이 끝까지 내용으로 잡힌다
+    (2026-11-08 전체 회귀: 위 끝까지 번진 그림이 0.4mm 빠져, 변을 따라 덮개 띠를 잘라 내다 그림을 잘랐다)."""
+    from auto_image_editor.content_detector import find_filled_blocks
+    from auto_image_editor.crop_planner import make_rotated_frame
+
+    paper = paper_with_cover()
+    paper_inner = cv2.erode(paper, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    lab = np.zeros((*paper.shape, 3), dtype=np.float32)
+    lab[..., 0] = 90.0
+    lab[40:200, 80:220, 0] = 40.0  # 위 변(40)까지 번진 그림
+    frame = make_rotated_frame(paper.shape, 0.0)
+    paper_color = np.array([90.0, 0.0, 0.0])
+    without_edge = find_filled_blocks(lab, paper_color, paper_inner, frame, PX_PER_MM)
+    with_edge = find_filled_blocks(lab, paper_color, paper_inner, frame, PX_PER_MM, paper)
+    top = lambda mask: int(np.where(mask.any(axis=1))[0][0])
+    assert top(without_edge) > 40  # 각도 0이라 바로 세운 좌표 = 원래 좌표
+    assert top(with_edge) == 40
