@@ -201,3 +201,14 @@ def test_punch_hole_is_not_trimmed():
         cv2.circle(paper, (50 + 70, center_y), 18, 0, -1)
     plan = plan_crop_at_angle(paper, None, None, 0.0, PX_PER_MM, 1.0, trim_max_mm=60 / PX_PER_MM)
     assert plan.rect == (50, 50, 550, 750)
+
+
+def test_one_pixel_steps_along_straight_edge_are_not_trimmed():
+    """곧은 종이 끝의 1픽셀 계단(래스터 잡음)은 잘라서 없앨 덮개로 세지 않아, 그 때문에 종이 끝 줄을 더 잘라 내지 않는다
+    (2026-11-08 전체 회귀: 종이 끝까지 번진 그림을 0.4mm 잘랐다)."""
+    paper = np.zeros((800, 600), dtype=np.uint8)
+    paper[50:750, 50:550] = 255
+    for left in range(80, 520, 60):
+        paper[50, left:left + 4] = 0  # 위 끝 줄의 짧은 1픽셀 홈 (줄의 약 3%)
+    plan = plan_crop_at_angle(paper, None, None, 0.0, PX_PER_MM, 1.0, trim_max_mm=60 / PX_PER_MM)
+    assert plan.rect[1] == 50, plan.rect
