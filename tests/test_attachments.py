@@ -98,3 +98,25 @@ def test_handwriting_on_protruding_post_it_is_not_content():
     paper_lab = lab_of((240, 240, 236))
     with_mask = detect_content_points(image, paper_mask, {"left": band}, 0.0, PX_PER_MM, component, paper_lab, lab, None, mask)
     assert with_mask[:, 0].min() > 100
+
+
+def test_only_part_of_post_it_beyond_paper_edge_is_taken_out():
+    """자를 때 종이에서 빼는 것은 포스트잇 중 종이 끝 바깥 부분뿐이다 (종이 위에 붙은 부분까지 빼면 그 자리를 덮개로 보고 종이를 잘라 냈다).
+    찾은 종이 모양이 포스트잇 바깥 끝까지 넓어진 경우에도, 포스트잇 위아래 줄의 종이 끝으로 어림해 튀어나온 부분만 뺀다."""
+    from auto_image_editor.attachments import attachment_outside_paper_edge
+
+    attachment = np.zeros((600, 500), dtype=np.uint8)
+    attachment[200:320, 20:140] = 255  # 왼쪽 종이 끝(x=60)을 넘어 튀어나온 포스트잇
+    paper = np.zeros((600, 500), dtype=np.uint8)
+    paper[60:540, 60:440] = 255
+    outside = attachment_outside_paper_edge(attachment, paper, 0.0, PX_PER_MM)
+    assert outside[260, 30] > 0 and outside[260, 55] > 0
+    assert outside[260, 65] == 0 and outside[260, 130] == 0
+    # 찾은 종이 모양이 포스트잇 바깥 끝까지 넓어짐 (포스트잇 줄에서만 종이가 x=20부터)
+    paper[200:320, 20:60] = 255
+    outside = attachment_outside_paper_edge(attachment, paper, 0.0, PX_PER_MM)
+    assert outside[260, 30] > 0 and outside[260, 65] == 0
+    # 종이 안에만 있는 부착물 → 뺄 곳이 없다
+    inside = np.zeros_like(attachment)
+    inside[200:320, 150:270] = 255
+    assert attachment_outside_paper_edge(inside, paper, 0.0, PX_PER_MM) is None

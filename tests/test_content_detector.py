@@ -132,3 +132,22 @@ def test_lighter_band_than_paper_is_not_read_as_shadow():
         points = detect_content_points(image, paper, {"right": band}, 0.0, PX_PER_MM, component)
         reaches_band = points[:, 0].max() > 246
         assert reaches_band == expect_band_text, f"띠 밝기 {band_value}"
+
+
+def test_printed_frame_line_near_edge_is_kept_but_faded_band_is_not():
+    """종이 끝 띠 안에서 종이 끝과 나란히 곧게 달리는 선: 주변 종이보다 뚜렷이 어두운 인쇄 테두리는 남기고,
+    곧고 길어도 옅은 바랜 띠는 지운다 (2026-11-08: 붉은 괘선 편지 테두리 L 41~56, 합성 바랜 띠 L 3~8)."""
+    paper = paper_with_cover()
+    lab = np.zeros(paper.shape + (3,), dtype=np.float32)
+    lab[..., 0] = 92.0
+    ink = np.zeros_like(paper)
+    ink[100:300, 50:52] = 255  # 왼쪽 종이 끝에서 1.7~2mm 안쪽의 인쇄 테두리 (34mm)
+    lab[100:300, 50:52, 0] = 45.0
+    ink[49:51, 60:240] = 255  # 위 종이 끝에서 1.5~1.9mm 안쪽의 옅은 바랜 띠 (30mm)
+    lab[49:51, 60:240, 0] = 86.0
+    directions = [np.array([1.0, 0.0]), np.array([0.0, 1.0])]
+    result = remove_edge_rim_ink(ink, paper, PX_PER_MM, directions, lab)
+    assert result[100:300, 50:52].all()
+    assert result[49:51, 60:240].sum() == 0
+    # Lab을 주지 않으면 진하기를 따지지 않고 곧은 선을 모두 남긴다 (예전 동작)
+    assert remove_edge_rim_ink(ink, paper, PX_PER_MM, directions)[49:51, 60:240].all()

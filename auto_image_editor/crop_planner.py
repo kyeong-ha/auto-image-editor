@@ -22,6 +22,11 @@ from .geometry import rotation_about, transform_points
 
 # 여백을 줄이는 것과 종이를 남기는 것의 가중치 비율 (작을수록 여백을 더 적극적으로 잘라낸다)
 PAPER_KEEP_WEIGHT = 0.1
+# 종이 끝에서 trim_max_mm 안쪽의 '잘라서 없앨 덮개'(종이 바깥과 이어진 덮개: 찢기거나 접힌 모서리, 휜·닳은 종이 끝의 쐐기 틈,
+# 사다리꼴 날개 등)는 여백 1픽셀을 이만큼 더 무겁게 센다 (2026-11-08, 요구사항 R3-9 바꿈: 내용이 없으면 종이를 조금 잘라 덮개를 없앤다).
+# 여백 무게가 1 + 9 = 10이라, 한 줄의 덮개가 그 줄 종이의 1%(PAPER_KEEP_WEIGHT / 10)만 넘어도 그 줄을 잘라 낸다 (A4 폭에서 2mm).
+# 보통 여백 무게(1)만으로는 종이의 10%를 넘어야 잘라 내서, 작은 모서리·얇은 쐐기 틈은 그대로 남았다
+EDGE_TRIM_PENALTY = 9.0
 SIDE_ORDER = ("top", "bottom", "left", "right")
 
 
@@ -143,16 +148,87 @@ def to_pixel_box(box: tuple | None, width: int, height: int) -> tuple | None:
     )
 
 
-def adjust_sides(calculator: RectCostCalculator, rect: tuple, outer: tuple, required_int: tuple | None, locked: dict) -> tuple:
+def line_costs(calculator: RectCostCalculator, trim_calculators: tuple | None, low: int, high: int, along_rows: bool) -> np.ndarray:
+    """행(along_rows=True, 열 범위 [low, high))이나 열(행 범위 [low, high))마다 '여백 - 종이 × 가중치 + 잘라서 없앨 덮개 × 벌점' 비용.
+
+    trim_calculators: (행으로 잘라 없앨 덮개 계산기, 열로 잘라 없앨 덮개 계산기) 또는 None.
+    행 비용에는 위·아래 변 가까이의 덮개만, 열 비용에는 왼쪽·오른쪽 변 가까이의 덮개만 더한다
+    (깊게 찢긴 모서리에서 왼쪽 변 쪽 덮개를 없애려고 위쪽 줄을 한도보다 깊이 잘라 내지 않도록)
+    """
+    paper = calculator.row_paper(low, high) if along_rows else calculator.column_paper(low, high)
+    costs = (high - low - paper) - PAPER_KEEP_WEIGHT * paper
+    # CASE: 잘라서 없앨 덮개(없어진 모서리)가 있음 → 그 방향으로 없앨 수 있는 픽셀은 더 무겁게 센다
+    if trim_calculators is not None:
+        row_trim, column_trim = trim_calculators
+        trim = row_trim.row_paper(low, high) if along_rows else column_trim.column_paper(low, high)
+        costs = costs + EDGE_TRIM_PENALTY * trim
+    return costs
+
+
+def edge_trim_zone(paper: np.ndarray, trim_max_px: float) -> np.ndarray | None:
+    """바로 세운 종이 마스크에서 '잘라서 없앨 덮개'를 구한다: 종이를 감싸는 직사각형 안의 덮개 중 직사각형 바깥과 이어진 것
+    (찢기거나 접힌 모서리, 휜·닳은 종이 끝의 쐐기 틈, 사다리꼴 날개, 이미지 끝에 걸린 문서의 채운 쐐기)이면서 직사각형 변에서 trim_max_px 안쪽인 곳.
+
+    펀치 구멍처럼 종이에 둘러싸인 구멍은 넣지 않는다 (그 구멍을 없애려고 종이를 잘라 들어가지 않도록). 없으면 None
+    """
+    rows = np.where(paper.any(axis=1))[0]
+    columns = np.where(paper.any(axis=0))[0]
+    # CASE: 종이가 없음
+    if len(rows) == 0 or len(columns) == 0 or trim_max_px <= 0:
+        return None
+    x0, y0, x1, y1 = int(columns[0]), int(rows[0]), int(columns[-1]) + 1, int(rows[-1]) + 1
+    background = (paper[y0:y1, x0:x1] == 0).astype(np.uint8)
+    # CASE: 직사각형 안에 덮개가 없음
+    if not background.any():
+        return None
+    count, labels = cv2.connectedComponents(background, connectivity=4)
+    border_labels = np.unique(np.concatenate([labels[0], labels[-1], labels[:, 0], labels[:, -1]]))
+    outside_connected = np.isin(labels, border_labels[border_labels > 0])
+    height, width = background.shape
+    rows_local = np.arange(height)[:, None]
+    columns_local = np.arange(width)[None, :]
+    depth = np.minimum(np.minimum(rows_local, height - 1 - rows_local), np.minimum(columns_local, width - 1 - columns_local))
+    zone_local = outside_connected & (depth <= trim_max_px)
+    # CASE: 잘라서 없앨 덮개가 없음
+    if not zone_local.any():
+        return None
+    zone = np.zeros_like(paper)
+    zone[y0:y1, x0:x1][zone_local] = 255
+    return zone
+
+
+def split_trim_by_direction(trim: np.ndarray, extent: tuple, trim_max_px: float) -> tuple:
+    """잘라서 없앨 덮개를 '행(위·아래 변)으로 잘라 없앨 것'과 '열(왼쪽·오른쪽 변)으로 잘라 없앨 것'으로 나눈다.
+
+    extent: 종이와 덮개를 감싸는 범위 (x0, y0, x1, y1). 덮개 픽셀마다 가장 가까운 변 한쪽에만 넣는다:
+    위·아래 끝이 더 가까우면 행으로, 왼쪽·오른쪽 끝이 더 가까우면 열으로 없앨 수 있다 (그 변에서 trim_max_px 안일 때만).
+    (2026-11-08: 위쪽 10mm 띠 안의 오른쪽 변 쐐기까지 행으로도 세면, 줄마다 덮개 비율이 기준 근처라 위 변을 8mm 더 자르거나 안 자르거나로 갈렸다)
+    돌려주는 값: (행으로 없앨 덮개, 열로 없앨 덮개)
+    """
+    height, width = trim.shape
+    rows = np.arange(height)[:, None]
+    columns = np.arange(width)[None, :]
+    x0, y0, x1, y1 = extent
+    to_top_bottom = np.minimum(rows - y0, y1 - 1 - rows)
+    to_left_right = np.minimum(columns - x0, x1 - 1 - columns)
+    by_rows = (to_top_bottom <= trim_max_px) & (to_top_bottom <= to_left_right)
+    by_columns = (to_left_right <= trim_max_px) & (to_left_right < to_top_bottom)
+    row_trim = ((trim > 0) & by_rows).astype(np.uint8) * 255
+    column_trim = ((trim > 0) & by_columns).astype(np.uint8) * 255
+    return row_trim, column_trim
+
+
+def adjust_sides(calculator: RectCostCalculator, rect: tuple, outer: tuple, required_int: tuple | None, locked: dict,
+                 trim_calculator: tuple | None = None) -> tuple:
     """변마다 번갈아 여백은 적게, 종이는 많이 남기는 위치로 옮긴다 (locked에 있는 변은 그 위치에 고정).
 
     rect: 시작 직사각형 (x0, y0, x1, y1), outer: 변이 움직일 수 있는 가장 바깥 범위
+    trim_calculator: (행으로, 열로) 잘라서 없앨 덮개(없어진 모서리) 픽셀 수 계산기. 있으면 그 덮개를 더 무겁게 센다
     """
     x0, y0, x1, y1 = rect
     for _ in range(4):
         previous = (x0, y0, x1, y1)
-        paper_per_row = calculator.row_paper(x0, x1)
-        row_costs = (x1 - x0 - paper_per_row) - PAPER_KEEP_WEIGHT * paper_per_row
+        row_costs = line_costs(calculator, trim_calculator, x0, x1, along_rows=True)
         # 위쪽 경계 (CASE: 고정된 변이면 그대로)
         if "top" in locked:
             y0 = locked["top"]
@@ -165,8 +241,7 @@ def adjust_sides(calculator: RectCostCalculator, rect: tuple, outer: tuple, requ
         else:
             bottom_limit = max(required_int[3], y0 + 1) if required_int else y0 + 1
             y1 = best_end(row_costs, bottom_limit, outer[3])
-        paper_per_column = calculator.column_paper(y0, y1)
-        column_costs = (y1 - y0 - paper_per_column) - PAPER_KEEP_WEIGHT * paper_per_column
+        column_costs = line_costs(calculator, trim_calculator, y0, y1, along_rows=False)
         # 왼쪽 경계 (CASE: 고정된 변이면 그대로)
         if "left" in locked:
             x0 = locked["left"]
@@ -212,19 +287,30 @@ def numbering_stopped_sides(rect: tuple, paper_extent: tuple, content_int: tuple
     return sides
 
 
-def optimize_rect(paper: np.ndarray, content: tuple | None, numbering: tuple | None = None) -> tuple:
+def optimize_rect(paper: np.ndarray, content: tuple | None, numbering: tuple | None = None, trim: np.ndarray | None = None,
+                  trim_max_px: float = 0.0) -> tuple:
     """여백은 적게, 종이는 많이 남기는 직사각형을 변마다 번갈아 조정하며 찾는다.
 
     content: 반드시 들어가야 하는 글자 상자, numbering: 반드시 들어가야 하는 넘버링 상자 (넘버링 + 1mm)
+    trim: 잘라서 없앨 덮개(없어진 모서리, 바로 세운 좌표). 있으면 그 덮개를 더 무겁게 세어 내용 없는 종이를 조금 잘라서라도 없앤다
+    trim_max_px: 한 변에서 덮개를 없애려고 잘라 들어갈 수 있는 최대 깊이 (픽셀)
     여백을 줄이려고 종이를 잘라 들어가다 넘버링 상자에서 멈춘 변은, 종이가 그 바깥까지 있으면 종이를 자르지 않고 종이 끝에 둔다.
     돌려주는 값: (x0, y0, x1, y1, 변 이름 → 글자·넘버링 때문에 더 못 잘랐는지)
     """
     height, width = paper.shape
     calculator = RectCostCalculator(paper)
-    rows = np.where(paper.any(axis=1))[0]
-    columns = np.where(paper.any(axis=0))[0]
+    has_trim = trim is not None and trim.any()
+    # 변이 움직일 수 있는 범위는 종이와 잘라서 없앨 덮개를 모두 감싸는 범위 (덮개가 종이 범위 밖 모서리에 있을 수 있다)
+    extent_mask = cv2.bitwise_or(paper, trim) if has_trim else paper
+    rows = np.where(extent_mask.any(axis=1))[0]
+    columns = np.where(extent_mask.any(axis=0))[0]
     paper_extent = (int(columns[0]), int(rows[0]), int(columns[-1]) + 1, int(rows[-1]) + 1)
     outer = paper_extent
+    trim_calculator = None
+    # CASE: 잘라서 없앨 덮개가 있음 → 행·열 방향으로 나눠 계산기를 만든다
+    if has_trim:
+        row_trim, column_trim = split_trim_by_direction(trim, paper_extent, trim_max_px)
+        trim_calculator = (RectCostCalculator(row_trim), RectCostCalculator(column_trim))
 
     # 반드시 들어가야 하는 영역 (정수 픽셀, 캔버스 안으로 제한)
     content_int = to_pixel_box(content, width, height)
@@ -239,21 +325,19 @@ def optimize_rect(paper: np.ndarray, content: tuple | None, numbering: tuple | N
             max(outer[3], required_int[3]),
         )
 
-    x0, y0, x1, y1 = adjust_sides(calculator, outer, outer, required_int, {})
+    x0, y0, x1, y1 = adjust_sides(calculator, outer, outer, required_int, {}, trim_calculator)
     stopped = numbering_stopped_sides((x0, y0, x1, y1), paper_extent, content_int, numbering_int)
     # CASE: 넘버링 1mm에서 멈춘 변이 있음 → 그 변은 종이 끝에 두고 나머지 변을 다시 맞춘다
     if stopped:
-        x0, y0, x1, y1 = adjust_sides(calculator, (x0, y0, x1, y1), outer, required_int, stopped)
+        x0, y0, x1, y1 = adjust_sides(calculator, (x0, y0, x1, y1), outer, required_int, stopped, trim_calculator)
 
     # 변마다 글자·넘버링 때문에 더 못 잘랐는지 판정: 조건이 없을 때의 최적 위치가 더 안쪽이면 제약된 것
     # (넘버링 1mm에서 멈춰 종이 끝에 둔 변은 일부러 종이를 남긴 것이라 제약으로 보지 않는다)
     constrained = {side: False for side in SIDE_ORDER}
     # CASE: 글자·넘버링 조건이 있을 때만 판정
     if required_int is not None:
-        paper_per_row = calculator.row_paper(x0, x1)
-        row_costs = (x1 - x0 - paper_per_row) - PAPER_KEEP_WEIGHT * paper_per_row
-        paper_per_column = calculator.column_paper(y0, y1)
-        column_costs = (y1 - y0 - paper_per_column) - PAPER_KEEP_WEIGHT * paper_per_column
+        row_costs = line_costs(calculator, trim_calculator, x0, x1, along_rows=True)
+        column_costs = line_costs(calculator, trim_calculator, y0, y1, along_rows=False)
         constrained["top"] = y0 == required_int[1] and best_start(row_costs, outer[1], y1 - 1) > y0
         constrained["bottom"] = y1 == required_int[3] and best_end(row_costs, y0 + 1, outer[3]) < y1
         constrained["left"] = x0 == required_int[0] and best_start(column_costs, outer[0], x1 - 1) > x0
@@ -272,15 +356,18 @@ def plan_crop_at_angle(
     numbering_margin_mm: float,
     text_margin_mm: float = 0.5,
     shadow_mask: np.ndarray | None = None,
+    trim_max_mm: float = 0.0,
 ) -> CropPlan:
     """주어진 기울기로 바로 세웠을 때의 자르기 영역을 계산한다.
 
     text_margin_mm: 글자 가장자리의 흐린 픽셀까지 확실히 남기기 위한 안전 여유
         (작업 이미지(150dpi)에서는 글자 끝의 옅은 픽셀이 0.2mm 안팎 덜 잡히므로 0.5mm를 둔다)
     shadow_mask: 원본 작업 좌표의 그림자 띠 (재보정 판단용 여백 넓이에서 뺀다). 없으면 None
+    trim_max_mm: 종이 끝에서 이 거리(mm) 안쪽의, 종이 바깥과 이어진 덮개는 내용 없는 종이를 이만큼까지 잘라서라도 없앤다 (0이면 하지 않음)
     """
     frame = make_rotated_frame(paper_mask.shape, paper_angle_deg)
     paper = cv2.warpAffine(paper_mask, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
+    trim = edge_trim_zone(paper, trim_max_mm * px_per_mm)
     inside_image = cv2.warpAffine(np.full(paper_mask.shape, 255, dtype=np.uint8), frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
 
     content_box = None
@@ -297,7 +384,7 @@ def plan_crop_at_angle(
         numbering_box = (x0 - margin, y0 - margin, x1 + margin, y1 + margin)
     required = union_box(content_box, numbering_box)
 
-    x0, y0, x1, y1, constrained = optimize_rect(paper, content_box, numbering_box)
+    x0, y0, x1, y1, constrained = optimize_rect(paper, content_box, numbering_box, trim, trim_max_mm * px_per_mm)
     area = (x1 - x0) * (y1 - y0)
     calculator = RectCostCalculator(paper)
     paper_px = calculator.paper_count(x0, y0, x1, y1)
@@ -363,13 +450,16 @@ def plan_crop(
     search_range_deg: float,
     search_step_deg: float,
     shadow_mask: np.ndarray | None = None,
+    trim_max_mm: float = 0.0,
 ) -> CropPlan:
     """자르기 영역을 정한다. 글자 때문에 여백이 남으면 ±search_range 안에서 기울기를 다시 맞춰 본다.
 
     shadow_mask: 원본 작업 좌표의 그림자 띠. 그림자 아래 글자 때문에 남긴 그림자는 재보정 이유로 보지 않는다.
+    trim_max_mm: 종이 끝에서 이 거리(mm) 안쪽의, 종이 바깥과 이어진 덮개는 내용 없는 종이를 이만큼까지 잘라서라도 없앤다 (0이면 하지 않음)
     """
     base_plan = plan_crop_at_angle(
-        paper_mask, content_points, numbering_polygon, paper_angle_deg, px_per_mm, numbering_margin_mm, shadow_mask=shadow_mask
+        paper_mask, content_points, numbering_polygon, paper_angle_deg, px_per_mm, numbering_margin_mm, shadow_mask=shadow_mask,
+        trim_max_mm=trim_max_mm,
     )
 
     # 기울기 재보정은 스캐너가 찍은 실제 여백(원본 이미지 안)을 기준으로 판단한다.
@@ -391,7 +481,8 @@ def plan_crop(
         if index == 0:
             continue
         adjust = index * search_step_deg
-        plan = plan_crop_at_angle(paper_mask, content_points, numbering_polygon, paper_angle_deg + adjust, px_per_mm, numbering_margin_mm)
+        plan = plan_crop_at_angle(paper_mask, content_points, numbering_polygon, paper_angle_deg + adjust, px_per_mm, numbering_margin_mm,
+                                  trim_max_mm=trim_max_mm)
         plan.angle_adjust_deg = adjust
         # CASE: 여백을 줄인 것보다 종이를 더 많이 잘라 냄 → 기울기가 맞아진 것이 아니므로 쓰지 않는다
         if plan.background_in_image_mm2 + plan.paper_lost_mm2 > misfit_limit:

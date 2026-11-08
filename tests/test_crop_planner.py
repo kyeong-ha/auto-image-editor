@@ -151,3 +151,62 @@ def test_numbering_at_paper_edge_still_gets_its_margin():
     numbering = np.array([[200, 335], [240, 335], [240, 348], [200, 348]], dtype=np.float64)
     plan = plan_crop_at_angle(mask, None, numbering, 0.0, PX_PER_MM, 1.0)
     assert plan.rect[3] >= 348 + 1.0 * PX_PER_MM - 1
+
+
+def torn_corner_paper(leg_px: int, trim_max_px: int) -> np.ndarray:
+    """왼쪽 위 모서리가 세모꼴(두 변 leg_px)로 없어진 A4 비율 종이 마스크. 두 변에서 trim_max_px보다 깊은 없어진 자리는 종이로 채운다.
+
+    (pipeline.split_missing_corners와 같은 나눔: 얕은 자리만 덮개로 남겨 자르기 계산이 잘라 낼 수 있게 한다)
+    """
+    paper = np.zeros((800, 600), dtype=np.uint8)
+    paper[50:750, 50:550] = 255
+    hole = np.zeros_like(paper)
+    cv2.fillPoly(hole, [np.array([[50, 50], [50 + leg_px, 50], [50, 50 + leg_px]], dtype=np.int32)], 255)
+    rows, columns = np.mgrid[0:800, 0:600]
+    depth = np.minimum(rows - 50, columns - 50)
+    paper[(hole > 0) & (depth <= trim_max_px)] = 0
+    return paper
+
+
+def test_blank_torn_corner_is_trimmed_within_limit():
+    """내용이 없는 찢긴 모서리는 종이를 잘라 덮개를 없앤다 (요구사항 2026-11-08: 종이 끝에서 정한 거리 안쪽까지).
+
+    작은 모서리(두 변 30px ≈ 5mm)는 그 거리(60px ≈ 10mm) 안이라, 위·왼쪽 변을 안쪽으로 옮겨(둘 다 모서리 크기 30px 안) 덮개가 거의 남지 않는다.
+    """
+    plan = plan_crop_at_angle(torn_corner_paper(30, 60), None, None, 0.0, PX_PER_MM, 1.0, trim_max_mm=60 / PX_PER_MM)
+    x0, y0, x1, y1 = plan.rect
+    assert (x0 - 50) + (y0 - 50) >= 20 and x0 <= 50 + 30 and y0 <= 50 + 30, plan.rect
+    assert (x1, y1) == (550, 750), plan.rect
+    assert plan.background_mm2 < 1.0
+
+
+def test_torn_corner_without_trimming_keeps_whole_paper():
+    """덮개 줄이기를 끄면(trim_max_mm 0) 작은 모서리를 없애려고 종이를 잘라 들어가지 않는다 (덮개가 그 줄 종이의 10% 미만)."""
+    plan = plan_crop_at_angle(torn_corner_paper(30, 60), None, None, 0.0, PX_PER_MM, 1.0)
+    assert plan.rect == (50, 50, 550, 750)
+
+
+def test_torn_corner_trim_stops_at_text():
+    """찢긴 모서리 가까이에 글자가 있으면 글자 앞에서 멈춘다 (글자는 자르지 않는다)."""
+    text = np.array([[60, 60], [200, 60], [200, 70], [60, 70]], dtype=np.float64)  # 왼쪽 위 모서리 바로 옆 글자 줄
+    plan = plan_crop_at_angle(torn_corner_paper(30, 60), text, None, 0.0, PX_PER_MM, 1.0, trim_max_mm=60 / PX_PER_MM)
+    x0, y0, _, _ = plan.rect
+    margin = int(0.5 * PX_PER_MM) + 1
+    assert x0 <= 60 - margin + 1 and y0 <= 60 - margin + 1, plan.rect
+
+
+def test_deep_torn_corner_is_trimmed_only_up_to_limit():
+    """깊게 찢긴 모서리(두 변 120px ≈ 20mm)는 정한 거리(60px)까지만 잘라 내고, 더 깊은 자리는 종이로 남긴다."""
+    plan = plan_crop_at_angle(torn_corner_paper(120, 60), None, None, 0.0, PX_PER_MM, 1.0, trim_max_mm=60 / PX_PER_MM)
+    x0, y0, _, _ = plan.rect
+    assert x0 - 50 <= 61 and y0 - 50 <= 61, plan.rect
+
+
+def test_punch_hole_is_not_trimmed():
+    """종이에 둘러싸인 펀치 구멍은 종이 바깥과 이어지지 않아, 그 구멍을 없애려고 종이를 잘라 들어가지 않는다."""
+    paper = np.zeros((800, 600), dtype=np.uint8)
+    paper[50:750, 50:550] = 255
+    for center_y in (300, 500):
+        cv2.circle(paper, (50 + 70, center_y), 18, 0, -1)
+    plan = plan_crop_at_angle(paper, None, None, 0.0, PX_PER_MM, 1.0, trim_max_mm=60 / PX_PER_MM)
+    assert plan.rect == (50, 50, 550, 750)
