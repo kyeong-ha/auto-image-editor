@@ -52,7 +52,7 @@ from .settings import STATUS_DONE, STATUS_ERROR, STATUS_REVIEW, Settings
 TRANSITION_BAND_MIN_MM = 0.8
 
 # 접히거나 찢어져 없어진 모서리로 보는 빈 곳의 조건 (요구사항 2026-11-01: 그 자리를 종이로 채워 계산해 빈 종이를 잘라 내지 않는다.
-# 2026-11-08: 두 변에서 settings.edge_trim_max_mm 안쪽 자리는 내용이 없으면 종이를 조금 잘라 덮개를 없앤다)
+# 2026-11-08 확인: 모서리 세모 덮개는 남아도 된다. 변을 따라 남는 덮개 띠만 잘라 낸다 — crop_planner.edge_trim_zone)
 # - 찾은 네 변 직사각형의 꼭짓점에서 이 거리(mm) 안까지 닿아 있다
 MISSING_CORNER_REACH_MM = 3.0
 # - 직사각형 변에서 이만큼(mm) 넘게 안쪽까지 비어 있다 (휜 변·종이 끝의 흐린 경계처럼 얇게 빈 곳은 채우지 않는다)
@@ -67,12 +67,6 @@ FLAP_SIDE_MAX_FILL_RATIO = 0.7
 # 세모꼴은 감싸는 상자의 이 비율 이상을 채운다 (봉투 합성 12장의 덮개 옆 빈 곳 0.46~0.51).
 # 찢긴 변을 따라 가늘고 길게 빈 곳(2026-11-08 실제 찢긴 신문 0.09)은 덮개 옆이 아니다
 FLAP_SIDE_MIN_FILL_RATIO = 0.3
-# 덮개 옆 빈 곳(모두 종이로 채워 덮개 끝까지 남김)으로 보는 것: 세모꼴이면서
-# - 한 변 양 끝 모서리가 모두 세모꼴로 비었고 넓이가 이 비율 안으로 비슷함 (서류봉투의 비스듬히 깎인 덮개는 깊이 6~11mm), 또는
-# - 짝이 없으면 이만큼(mm) 넘게 깊음 (돈봉투의 뾰족한 덮개 옆 20~23mm. 크게 접힌 귀퉁이·찢긴 모서리 12~20mm는 세모꼴이어도 덮개 옆이 아니다)
-# (2026-11-08 얕은 모서리를 잘라 내기로 바꾸면서, 덮개 끝은 잘라 내지 않고 찢긴 모서리는 덮개 옆으로 보지 않도록)
-FLAP_PAIR_MIN_AREA_RATIO = 0.5
-FLAP_SIDE_SINGLE_MIN_DEPTH_MM = 20.0
 # 뾰족한 덮개 끝을 변으로 쓴 꼭짓점은 이미지 끝에서 이만큼(mm) 넘게 안쪽이어야 채운다 (이미지 끝에 걸린 문서와 구별)
 FLAP_CORNER_IMAGE_MARGIN_MM = 2.0
 
@@ -266,7 +260,7 @@ def is_triangle_like(upright_points: np.ndarray) -> bool:
 def find_missing_corners(detection: PaperDetection, paper_angle_deg: float, px_per_mm: float) -> tuple:
     """찾은 네 변 직사각형 안에서 모서리 쪽이 비어 있는 곳(접히거나 찢어져 없어진 모서리, 펼친 봉투 덮개 옆)을 찾는다.
 
-    돌려주는 값: (빈 곳 목록 [(빈 곳 마스크(bool), 펼친 봉투 덮개 옆인지)], 직사각형 변까지 거리(mm) 지도) — 빈 곳이 없으면 ([], None)
+    돌려주는 값: 빈 곳 마스크(bool) 목록 — 빈 곳이 없으면 []
     """
     from .first_search_model import polygon_to_mask
 
@@ -275,7 +269,7 @@ def find_missing_corners(detection: PaperDetection, paper_angle_deg: float, px_p
     missing = cv2.bitwise_and(polygon_to_mask(quad, paper.shape), cv2.bitwise_not(paper))
     # CASE: 직사각형 안에 빈 곳이 없음
     if not missing.any():
-        return [], None
+        return []
     frame = make_rotated_frame(paper.shape, paper_angle_deg)
     upright_quad = transform_points(frame.matrix, quad)
     side_width = float(np.ptp(upright_quad[:, 0]))
@@ -318,27 +312,8 @@ def find_missing_corners(detection: PaperDetection, paper_angle_deg: float, px_p
         if long_along_side and not deep_triangle:
             continue
         # CASE: 접히거나 찢어져 없어진 모서리, 또는 펼친 봉투 덮개 옆 빈 곳
-        corners.append((part, nearest_corner, triangle, int(part.sum()), float(depth_map[part].max())))
-    return [(corner[0], is_flap_side(corner, corners)) for corner in corners], depth_map
-
-
-def is_flap_side(corner: tuple, corners: list) -> bool:
-    """없어진 모서리가 펼친 봉투 덮개 옆 빈 곳인지 (모두 종이로 채워 덮개 끝까지 남길 곳).
-
-    corner·corners: (빈 곳 마스크, 꼭짓점 번호(위왼쪽 0부터 시계 방향), 세모꼴인지, 넓이(픽셀), 최대 깊이(mm))
-    """
-    _, corner_index, triangle, area, depth = corner
-    # CASE: 세모꼴이 아님 → 덮개 옆이 아니다
-    if not triangle:
-        return False
-    # CASE: 짝이 없어도 될 만큼 깊음 (돈봉투의 뾰족한 덮개 옆)
-    if depth >= FLAP_SIDE_SINGLE_MIN_DEPTH_MM:
-        return True
-    for other in corners:
-        # CASE: 같은 변 다른 끝(이웃한 꼭짓점)에 넓이가 비슷한 세모꼴 빈 곳이 있음 → 덮개 양옆 빈 곳
-        if other is not corner and (other[1] - corner_index) % 4 in (1, 3) and other[2] and min(other[3], area) >= FLAP_PAIR_MIN_AREA_RATIO * max(other[3], area):
-            return True
-    return False
+        corners.append(part)
+    return corners
 
 
 def fill_missing_corners(detection: PaperDetection, paper_angle_deg: float, px_per_mm: float) -> tuple:
@@ -346,38 +321,11 @@ def fill_missing_corners(detection: PaperDetection, paper_angle_deg: float, px_p
 
     돌려주는 값: (채운 종이 마스크, 채운 모서리 수)
     """
-    corners, _ = find_missing_corners(detection, paper_angle_deg, px_per_mm)
+    corners = find_missing_corners(detection, paper_angle_deg, px_per_mm)
     filled = detection.paper_mask.copy()
-    for part, _ in corners:
+    for part in corners:
         filled[part] = 255
     return filled, len(corners)
-
-
-def split_missing_corners(detection: PaperDetection, paper_angle_deg: float, px_per_mm: float, trim_max_mm: float) -> tuple:
-    """없어진 모서리 자리를 '잘라서 없앨 수 있는 얕은 자리'와 '종이로 채워 남길 깊은 자리'로 나눈다 (요구사항 2026-11-08, R3-9 바꿈).
-
-    - 직사각형 두 변에서 trim_max_mm 안쪽인 자리: 채우지 않고 덮개로 둔다. 자르기 계산(crop_planner.edge_trim_zone)이
-      내용(글자·표)이 없는 종이를 trim_max_mm까지 잘라 이 덮개를 없앤다. 내용이 있으면 그 앞에서 멈춘다
-    - 그보다 깊은 자리: 종이를 trim_max_mm 넘게 잘라야 없앨 수 있어 종이로 채워 남긴다 (그 자리 덮개는 여백으로 남는다)
-    - 펼친 봉투 덮개 옆 빈 곳은 모두 채운다 (요구사항 2026-11-01: 덮개 끝까지 다 남긴다)
-    돌려주는 값: (채운 종이 마스크, 채우지 않은 얕은 자리 마스크 또는 None, 없어진 모서리 수)
-    """
-    corners, depth_map = find_missing_corners(detection, paper_angle_deg, px_per_mm)
-    filled = detection.paper_mask.copy()
-    # CASE: 없어진 모서리가 없음
-    if not corners:
-        return filled, None, 0
-    trim = np.zeros_like(filled)
-    for part, flap_side in corners:
-        # CASE 1: 펼친 봉투 덮개 옆 → 모두 채운다
-        if flap_side:
-            filled[part] = 255
-            continue
-        # CASE 2: 접히거나 찢어진 모서리 → 얕은 자리는 덮개로 두고, 깊은 자리는 채운다
-        shallow = part & (depth_map <= trim_max_mm)
-        trim[shallow] = 255
-        filled[part & ~shallow] = 255
-    return filled, (trim if trim.any() else None), len(corners)
 
 
 def margin_depth_mm(
@@ -656,22 +604,17 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
         angle_selector.BASIS_SHADOW, angle_selector.BASIS_PARALLEL, angle_selector.BASIS_ADJACENT, angle_selector.BASIS_SECOND_SEARCH
     )
     crop_paper_mask = detection.paper_mask
-    # CASE: 외곽을 믿을 수 있음 → 접히거나 찢어져 없어진 모서리 중 두 변에서 정한 거리보다 깊은 자리는 종이로 채워 계산한다
-    # (요구사항 2026-11-08: 얕은 자리는 내용이 없으면 종이를 조금 잘라 덮개를 없애고, 깊은 자리와 내용 때문에 자를 수 없는 자리는 종이 전체를 남긴다)
+    # CASE: 외곽을 믿을 수 있음 → 접히거나 찢어져 없어진 모서리는 종이로 채워 계산한다
+    # (요구사항 R3-9: 빈 종이를 잘라 내지 않고 종이 전체를 남긴다. 2026-11-08 확인: 모서리 세모 덮개는 남아도 된다)
     if outline_trusted:
-        crop_paper_mask, _, filled_corners = split_missing_corners(detection, decision.angle_deg, work_px_per_mm, settings.edge_trim_max_mm)
-        # CASE: 2차 탐색 모델로 찾았고 1차 탐색 모델도 같은 외곽을 찾음 → 2차 탐색 모델의 종이 모양은 이미 사각형 전체라 빈 모서리가 없으므로,
-        # 1차 탐색 모델이 찾은 빈 모서리의 얕은 자리를 종이에서 뺀다 (깊은 자리는 사각형 그대로 종이)
+        crop_paper_mask, filled_corners = fill_missing_corners(detection, decision.angle_deg, work_px_per_mm)
+        # CASE: 2차 탐색 모델로 찾았고 1차 탐색 모델도 같은 외곽을 찾음 → 2차 탐색 모델의 종이 모양은 이미 사각형 전체라 채울 곳이 없으므로,
+        # 1차 탐색 모델이 찾은 빈 모서리 수로 알린다 (자르기에는 2차 탐색 모델의 사각형을 쓴다)
         if detection.found_by_second_search and outlines_agree(first_detection, detection):
-            _, shallow, filled_corners = split_missing_corners(
-                replace(first_detection, rough_sides=detection.rough_sides), decision.angle_deg, work_px_per_mm, settings.edge_trim_max_mm)
-            # CASE: 얕은 자리가 있음 → 그 자리는 종이가 아니다
-            if shallow is not None:
-                crop_paper_mask = cv2.bitwise_and(crop_paper_mask, cv2.bitwise_not(shallow))
-        # CASE: 없어진 모서리가 있음 → 결과 '참고'에 남긴다
+            _, filled_corners = fill_missing_corners(replace(first_detection, rough_sides=detection.rough_sides), decision.angle_deg, work_px_per_mm)
+        # CASE: 채운 모서리가 있음 → 결과 '참고'에 남긴다
         if filled_corners:
-            result.notes.append(f"접히거나 찢어진 모서리 {filled_corners}곳: 내용이 없는 쪽은 종이를 최대 {settings.edge_trim_max_mm:g}mm 잘라 덮개를 줄이고, "
-                                "그보다 깊거나 내용 때문에 자를 수 없는 자리는 여백으로 둠")
+            result.notes.append(f"접히거나 찢어진 모서리 {filled_corners}곳: 종이 전체를 남기고 그 자리 여백은 그대로 둠")
     # CASE: 종이 끝을 넘어 튀어나온 부착물이 있음 → 실제 종이 끝 바깥 부분은 종이가 아니다
     # (찾은 종이 모양이 포스트잇 바깥 끝까지 넓어진 경우에도 튀어나온 부분은 잘라 낸다, 요구사항 R1-4. 종이 위에 붙은 부분은 종이로 둔다)
     if attachment_mask is not None:

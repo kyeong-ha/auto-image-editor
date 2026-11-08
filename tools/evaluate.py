@@ -154,21 +154,15 @@ def oracle_sides(truth: dict, loaded, settings: Settings) -> tuple:
     work_px_per_mm = loaded.dpi / 25.4 / mapping.factor
 
     paper_polygon = truth["paper_polygon"]
+    # CASE: 모서리가 접히거나 찢어진 종이 → 원래 직사각형 전체를 정답 자르기 기준으로 쓴다
+    # (요구사항 2026-11-01: 없어진 모서리 여백을 줄이려고 빈 종이를 잘라 내지 않고, 종이 전체를 남긴 채 완료가 정답. 2026-11-08 확인: 모서리 세모 덮개는 남아도 된다)
+    if truth.get("paper_polygon_intact") is not None:
+        paper_polygon = truth["paper_polygon_intact"]
     # CASE: 덮개를 펼친 봉투 → 덮개 끝까지 다 남기는 것이 정답 (요구사항 2026-11-01: 덮개 양옆의 비스듬한 빈 곳은 여백으로 남는다).
     # 바로 세웠을 때 봉투(덮개 포함)를 감싸는 직사각형 전체를 정답 자르기 기준으로 쓴다 (2026-11-05 채점 바로잡음)
-    if truth.get("options", {}).get("envelope_flap_open"):
+    elif truth.get("options", {}).get("envelope_flap_open"):
         paper_polygon = upright_bounding_rectangle(np.asarray(paper_polygon, dtype=np.float64), truth["paper_angle_deg"])
     paper = polygon_to_mask(transform_points(to_work, paper_polygon), work_bgr.shape[:2])
-    # CASE: 모서리가 접히거나 찢어진 종이 → 원래 직사각형 두 변에서 edge_trim_max_mm보다 깊은 없어진 자리는 종이로 채우고, 얕은 자리는 덮개로 두어
-    # 정답 자르기를 계산한다 (요구사항 2026-11-08, R3-9 바꿈: 내용이 없으면 종이를 조금 잘라 덮개를 줄이고, 내용이 있으면 종이 전체를 남긴다.
-    # 프로그램의 pipeline.split_missing_corners·crop_planner.edge_trim_zone과 같은 기준)
-    if truth.get("paper_polygon_intact") is not None and not truth.get("options", {}).get("envelope_flap_open"):
-        intact = polygon_to_mask(transform_points(to_work, truth["paper_polygon_intact"]), work_bgr.shape[:2])
-        missing = (intact > 0) & (paper == 0)
-        depth_mm = cv2.distanceTransform(intact, cv2.DIST_L2, 5) / work_px_per_mm
-        shallow = missing & (depth_mm <= settings.edge_trim_max_mm)
-        paper = paper.copy()
-        paper[missing & ~shallow] = 255
     # CASE: 그림자가 있으면 그림자 영역은 종이에서 뺀다
     for polygon in truth_shadow_polygons(truth):
         shadow = polygon_to_mask(transform_points(to_work, polygon), work_bgr.shape[:2])
@@ -177,6 +171,7 @@ def oracle_sides(truth: dict, loaded, settings: Settings) -> tuple:
     words = np.concatenate([np.asarray(box, dtype=np.float64).reshape(-1, 2) for box in content_boxes]) if content_boxes else np.zeros((0, 2))
     content = transform_points(to_work, words) if len(words) else None
     numbering = transform_points(to_work, truth_numbering_points(truth))
+    # 변을 따라 남는 덮개 띠(휜·기운 종이 끝, 사다리꼴, 이미지 끝 쐐기)는 내용이 없으면 잘라 낸다 (2026-11-08, 프로그램과 같은 기준)
     plan = plan_crop_at_angle(paper, content, numbering, truth["paper_angle_deg"], work_px_per_mm, settings.numbering_margin_mm,
                               trim_max_mm=settings.edge_trim_max_mm)
     return plan, mapping

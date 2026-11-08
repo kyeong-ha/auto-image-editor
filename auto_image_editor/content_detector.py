@@ -171,6 +171,20 @@ EDGE_WEAK_MAX_SIZE_MM = 20.0
 EDGE_WEAK_MAX_AREA_MM2 = 30.0
 # 주변 종이 밝기를 재는 창 크기 (mm)
 EDGE_WEAK_PAPER_WINDOW_MM = 5.0
+# 종이 끝에 딱 붙은(이 거리(mm) 안) 자국은 진하기 가운데 값이 이보다 옅으면(크기·넓이 조건은 위와 같음) 내용으로 보지 않는다.
+# 닳은 종이 끝의 그늘·얼룩은 몇 픽셀만 진해 90% 값이 L 19~25까지 올라간다 (2026-11-08 실제 스캔 8번 아래 끝: 가운데 L 5~6)
+EDGE_HUG_TOUCH_MM = 0.5
+EDGE_HUG_MAX_MEDIAN_L = 12.0
+# 종이 끝을 따라 길게 이어진 옅은 그늘 띠 (2026-11-08 실제 스캔 8번: 복사할 때 생긴 종이 아래 끝 그늘 띠가 내용으로 잡혀,
+# 기운 아래 변을 따라 덮개 띠가 1.5mm 남았다). 종이 끝에서 이 거리(mm) 안의 잉크를 1mm 닫아 묶은 덩어리가 변 방향으로 이 길이(mm) 넘게 이어지고,
+# 종이 끝에서 이 거리(mm) 안에 닿으며, 진하기(주변 종이보다 어두운 L)가 가운데 값·90% 모두 이보다 옅으면 내용으로 보지 않는다.
+# 실제 8번 그늘 띠: 길이 39~85mm, 가운데 L 7~10, 90% L 13~17. 글자 묶음은 가운데 L 29 이상
+EDGE_BAND_ZONE_MM = 6.0
+EDGE_BAND_JOIN_MM = 1.0
+EDGE_BAND_MIN_LENGTH_MM = 20.0
+EDGE_BAND_TOUCH_MM = 2.0
+EDGE_BAND_MAX_MEDIAN_L = 12.0
+EDGE_BAND_MAX_P90_L = 20.0
 # 종이 끝 홈: 종이 끝에서 이 거리(mm) 안에 닿고 픽셀의 절반 넘게가 덮개 색(ΔE 이 값 미만)인 덩어리는 종이 끝 홈으로 보이는 덮개다
 EDGE_NICK_TOUCH_MM = 0.5
 EDGE_NICK_COVER_DELTA_E = 12.0
@@ -183,7 +197,8 @@ def remove_isolated_edge_specks(ink: np.ndarray, paper: np.ndarray, px_per_mm: f
     - 작고 외딴 잡티: 종이 끝 EDGE_SPECK_ZONE_MM 안, 넓이 EDGE_SPECK_MAX_AREA_MM2 미만·크기 EDGE_SPECK_MAX_SIZE_MM 미만이고,
       큰 내용(넓이 3mm² 이상 또는 크기 4mm 이상)에서 EDGE_SPECK_MIN_GAP_MM 넘게 떨어진 것 (큰 내용 옆의 마침표·도장 조각은 남는다)
     - 옅은 자국 (lab을 줄 때): 종이 끝 EDGE_WEAK_ZONE_MM 안에 닿고, 가장 진한 쪽도 주변 종이보다 L EDGE_WEAK_MAX_DARKNESS_L 덜 어두우며
-      크기·넓이가 작은 것 (주름·접힌 선·물자국·얼룩·종이 끝 그늘)
+      크기·넓이가 작은 것 (주름·접힌 선·물자국·얼룩·종이 끝 그늘). 종이 끝 EDGE_HUG_TOUCH_MM 안에 딱 붙은 것은 진하기 가운데 값이
+      EDGE_HUG_MAX_MEDIAN_L보다 옅으면 옅은 자국으로 본다
     - 종이 끝 홈 (lab·cover_lab을 줄 때): 종이 끝 EDGE_NICK_TOUCH_MM 안에 닿고 픽셀 절반 넘게가 덮개 색인 것 (홈으로 들여다보이는 덮개)
     lab: 바로 세운 좌표의 Lab (조명을 평평하게 고친 것), cover_lab: 덮개 평균 색
     """
@@ -233,10 +248,16 @@ def remove_isolated_edge_specks(ink: np.ndarray, paper: np.ndarray, px_per_mm: f
         starts = np.searchsorted(sorted_labels, np.arange(count))
         ends = np.searchsorted(sorted_labels, np.arange(count), side="right")
         dark90 = np.full(count, np.inf)
+        dark50 = np.full(count, np.inf)
         has_ink = ends > starts
         positions = starts + np.floor((ends - starts - 1) * 0.9).astype(int)
         dark90[has_ink] = sorted_darkness[positions[has_ink]]
-        weak = (dark90 < EDGE_WEAK_MAX_DARKNESS_L) & (sizes < EDGE_WEAK_MAX_SIZE_MM) & (areas < EDGE_WEAK_MAX_AREA_MM2) & (near_edge <= EDGE_WEAK_ZONE_MM)
+        middles = starts + np.floor((ends - starts - 1) * 0.5).astype(int)
+        dark50[has_ink] = sorted_darkness[middles[has_ink]]
+        small_enough = (sizes < EDGE_WEAK_MAX_SIZE_MM) & (areas < EDGE_WEAK_MAX_AREA_MM2)
+        weak = small_enough & (dark90 < EDGE_WEAK_MAX_DARKNESS_L) & (near_edge <= EDGE_WEAK_ZONE_MM)
+        # 종이 끝에 딱 붙은 자국은 진하기 가운데 값으로 본다 (닳은 끝의 그늘·얼룩)
+        weak |= small_enough & (dark50 < EDGE_HUG_MAX_MEDIAN_L) & (near_edge <= EDGE_HUG_TOUCH_MM)
         weak[0] = False
         remove |= weak
         # CASE: 덮개 색을 앎 → 종이 끝에 닿은 덮개 색 덩어리(종이 끝 홈)
@@ -251,6 +272,47 @@ def remove_isolated_edge_specks(ink: np.ndarray, paper: np.ndarray, px_per_mm: f
         return ink
     result = ink.copy()
     result[remove[labels] & ink_on] = 0
+    return result
+
+
+def remove_faint_edge_bands(ink: np.ndarray, paper: np.ndarray, px_per_mm: float, lab: np.ndarray) -> np.ndarray:
+    """종이 끝을 따라 길게 이어진 옅은 그늘 띠(복사 그늘·바랜 끝)를 지운다 (바로 세운 좌표, 종이 끝 EDGE_BAND_ZONE_MM 안의 픽셀만).
+
+    종이 끝 띠 구역 안의 잉크를 EDGE_BAND_JOIN_MM 닫아 묶은 덩어리 중, 변 방향 길이가 EDGE_BAND_MIN_LENGTH_MM 넘고 종이 끝에서
+    EDGE_BAND_TOUCH_MM 안에 닿으며, 주변 종이보다 어두운 정도가 가운데 값 EDGE_BAND_MAX_MEDIAN_L·90% EDGE_BAND_MAX_P90_L 미만인 것.
+    글자·괘선·도장은 이보다 진하다
+    """
+    outer = np.zeros_like(paper)
+    contours, _ = cv2.findContours((paper > 0).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cv2.drawContours(outer, contours, -1, 255, thickness=cv2.FILLED)
+    to_edge = cv2.distanceTransform((outer > 0).astype(np.uint8), cv2.DIST_L2, 5) / px_per_mm
+    zone = (to_edge <= EDGE_BAND_ZONE_MM) & (outer > 0)
+    zone_ink = (ink > 0) & zone
+    # CASE: 종이 끝 띠 구역에 잉크가 없음
+    if not zone_ink.any():
+        return ink
+    join = max(3, int(round(EDGE_BAND_JOIN_MM * px_per_mm)) | 1)
+    joined = (cv2.morphologyEx(zone_ink.astype(np.uint8), cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (join, join))) > 0) & zone
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(joined.astype(np.uint8), connectivity=8)
+    window = max(3, int(round(EDGE_WEAK_PAPER_WINDOW_MM * px_per_mm)) | 1)
+    lightness = lab[..., 0]
+    darkness = local_paper_lightness(lightness, (outer > 0) & ~(ink > 0), window) - lightness
+    result = ink
+    for label in range(1, count):
+        # CASE: 변 방향으로 짧음 → 그늘 띠가 아니다
+        if max(stats[label, cv2.CC_STAT_WIDTH], stats[label, cv2.CC_STAT_HEIGHT]) < EDGE_BAND_MIN_LENGTH_MM * px_per_mm:
+            continue
+        part = (labels == label) & zone_ink
+        # CASE: 잉크가 없거나 종이 끝에 닿지 않음
+        if not part.any() or float(to_edge[part].min()) > EDGE_BAND_TOUCH_MM:
+            continue
+        values = darkness[part]
+        # CASE: 옅음 → 그늘 띠로 보고 지운다
+        if float(np.median(values)) < EDGE_BAND_MAX_MEDIAN_L and float(np.percentile(values, 90)) < EDGE_BAND_MAX_P90_L:
+            # CASE: 처음 지움 → 원본을 건드리지 않도록 복사
+            if result is ink:
+                result = ink.copy()
+            result[part] = 0
     return result
 
 
@@ -527,8 +589,11 @@ def detect_content_points(
         ink[cv2.warpAffine(attachment_mask, frame.matrix, frame.size, flags=cv2.INTER_NEAREST) > 0] = 0
     # 종이 끝 가까이의 작고 외딴 잡티, 옅은 자국(주름·물자국·얼룩·그늘), 종이 끝 홈으로 보이는 덮개는 내용으로 보지 않는다
     upright_lab = None if work_lab is None else cv2.warpAffine(work_lab, frame.matrix, frame.size, flags=cv2.INTER_LINEAR, borderValue=(100.0, 0.0, 0.0))
-    ink = remove_isolated_edge_specks(ink, cv2.warpAffine(paper_mask, frame.matrix, frame.size, flags=cv2.INTER_NEAREST), px_per_mm,
-                                      upright_lab, cover_lab)
+    upright_paper = cv2.warpAffine(paper_mask, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
+    # CASE: Lab을 앎 → 종이 끝을 따라 길게 이어진 옅은 그늘 띠(복사 그늘)를 먼저 지운다 (잡티·옅은 자국 판단에서 띠와 묶이지 않도록)
+    if upright_lab is not None:
+        ink = remove_faint_edge_bands(ink, upright_paper, px_per_mm, upright_lab)
+    ink = remove_isolated_edge_specks(ink, upright_paper, px_per_mm, upright_lab, cover_lab)
     return ink_hull_points(ink, frame)
 
 
