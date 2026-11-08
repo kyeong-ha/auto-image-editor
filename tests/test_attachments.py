@@ -100,23 +100,27 @@ def test_handwriting_on_protruding_post_it_is_not_content():
     assert with_mask[:, 0].min() > 100
 
 
-def test_only_part_of_post_it_beyond_paper_edge_is_taken_out():
-    """자를 때 종이에서 빼는 것은 포스트잇 중 종이 끝 바깥 부분뿐이다 (종이 위에 붙은 부분까지 빼면 그 자리를 덮개로 보고 종이를 잘라 냈다).
-    찾은 종이 모양이 포스트잇 바깥 끝까지 넓어진 경우에도, 포스트잇 위아래 줄의 종이 끝으로 어림해 튀어나온 부분만 뺀다."""
-    from auto_image_editor.attachments import attachment_outside_paper_edge
+def test_post_it_is_split_at_estimated_paper_edge():
+    """자를 때 포스트잇은 종이 끝 바깥 부분만 종이에서 빼고, 안쪽 부분은 가려진 종이로 채운다 (2026-11-08).
+    종이 위 부분까지 빼면 그 자리를 덮개로 보고 종이를 잘라 냈다. 찾은 종이 모양이 포스트잇 바깥 끝까지 넓어진 경우에도,
+    포스트잇 위아래 줄의 종이 끝으로 어림해 튀어나온 부분만 뺀다."""
+    from auto_image_editor.attachments import split_attachment_by_paper_edge
 
     attachment = np.zeros((600, 500), dtype=np.uint8)
     attachment[200:320, 20:140] = 255  # 왼쪽 종이 끝(x=60)을 넘어 튀어나온 포스트잇
     paper = np.zeros((600, 500), dtype=np.uint8)
     paper[60:540, 60:440] = 255
-    outside = attachment_outside_paper_edge(attachment, paper, 0.0, PX_PER_MM)
+    paper[200:320, 60:140] = 0  # 포스트잇 색이 종이에서 빠진 자리
+    outside, inside = split_attachment_by_paper_edge(attachment, paper, 0.0, PX_PER_MM)
     assert outside[260, 30] > 0 and outside[260, 55] > 0
     assert outside[260, 65] == 0 and outside[260, 130] == 0
+    assert inside[260, 65] > 0 and inside[260, 130] > 0 and inside[260, 30] == 0
     # 찾은 종이 모양이 포스트잇 바깥 끝까지 넓어짐 (포스트잇 줄에서만 종이가 x=20부터)
-    paper[200:320, 20:60] = 255
-    outside = attachment_outside_paper_edge(attachment, paper, 0.0, PX_PER_MM)
+    paper[200:320, 20:140] = 255
+    outside, _ = split_attachment_by_paper_edge(attachment, paper, 0.0, PX_PER_MM)
     assert outside[260, 30] > 0 and outside[260, 65] == 0
-    # 종이 안에만 있는 부착물 → 뺄 곳이 없다
-    inside = np.zeros_like(attachment)
-    inside[200:320, 150:270] = 255
-    assert attachment_outside_paper_edge(inside, paper, 0.0, PX_PER_MM) is None
+    # 종이 안에만 있는 부착물 → 뺄 곳이 없고 모두 종이
+    on_paper = np.zeros_like(attachment)
+    on_paper[200:320, 150:270] = 255
+    outside, inside = split_attachment_by_paper_edge(on_paper, paper, 0.0, PX_PER_MM)
+    assert outside is None and inside[260, 200] > 0

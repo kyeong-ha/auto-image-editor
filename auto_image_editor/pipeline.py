@@ -28,7 +28,7 @@ import numpy as np
 
 from . import angle_selector
 from .angle_selector import AngleDecision
-from .attachments import attachment_outside_paper_edge, find_protruding_attachments
+from .attachments import find_protruding_attachments, split_attachment_by_paper_edge
 from .content_detector import detect_content_points
 from .crop_planner import CropPlan, RotatedFrame, make_rotated_frame, plan_crop
 from .edge_bands import extend_over_printed_bands
@@ -615,13 +615,17 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
         # CASE: 채운 모서리가 있음 → 결과 '참고'에 남긴다
         if filled_corners:
             result.notes.append(f"접히거나 찢어진 모서리 {filled_corners}곳: 종이 전체를 남기고 그 자리 여백은 그대로 둠")
-    # CASE: 종이 끝을 넘어 튀어나온 부착물이 있음 → 실제 종이 끝 바깥 부분은 종이가 아니다
-    # (찾은 종이 모양이 포스트잇 바깥 끝까지 넓어진 경우에도 튀어나온 부분은 잘라 낸다, 요구사항 R1-4. 종이 위에 붙은 부분은 종이로 둔다)
+    # CASE: 종이 끝을 넘어 튀어나온 부착물이 있음 → 실제 종이 끝 바깥 부분은 종이가 아니고, 안쪽 부분은 포스트잇에 가려진 종이다
+    # (찾은 종이 모양이 포스트잇 바깥 끝까지 넓어진 경우에도 튀어나온 부분은 잘라 낸다, 요구사항 R1-4.
+    #  포스트잇 색이 종이에서 빠져 생긴 빈 자리를 덮개로 보고 종이를 잘라 들어가지 않도록 종이로 채운다)
     if attachment_mask is not None:
-        attachment_outside = attachment_outside_paper_edge(attachment_mask, crop_paper_mask, decision.angle_deg, work_px_per_mm)
+        attachment_outside, attachment_inside = split_attachment_by_paper_edge(attachment_mask, crop_paper_mask, decision.angle_deg, work_px_per_mm)
         # CASE: 종이 끝 바깥 부분이 있음 → 그 자리는 종이에서 뺀다
         if attachment_outside is not None:
             crop_paper_mask = cv2.bitwise_and(crop_paper_mask, cv2.bitwise_not(attachment_outside))
+        # CASE: 종이 끝 안쪽 부분이 있음 → 그 자리는 종이로 채운다
+        if attachment_inside is not None:
+            crop_paper_mask = cv2.bitwise_or(crop_paper_mask, attachment_inside)
     plan = plan_crop(
         crop_paper_mask,
         content_points,
