@@ -251,3 +251,21 @@ def test_picture_bleeding_to_paper_edge_reaches_the_edge():
     top = lambda mask: int(np.where(mask.any(axis=1))[0][0])
     assert top(without_edge) > 40  # 각도 0이라 바로 세운 좌표 = 원래 좌표
     assert top(with_edge) == 40
+
+
+def test_word_outside_paper_in_darker_shadow_is_not_a_faint_mark():
+    """찾은 종이 바깥의 그림자 띠(종이보다 어두움) 안 낱말은 그림자가 아니라 종이와 견주어, 그림자보다 조금만 어두워도 옅은 자국으로 지우지 않는다
+    (2026-11-08 전체 회귀: 종이 바깥 잉크를 그림자와 견주자 위 그림자 아래 낱말 "officia"가 옅은 자국으로 지워져 1.7mm 잘렸다)."""
+    from auto_image_editor.content_detector import remove_isolated_edge_specks
+
+    paper = paper_with_cover()
+    lab = np.zeros((*paper.shape, 3), dtype=np.float32)
+    lab[..., 0] = 45.0  # 종이 바깥 그림자 띠
+    lab[paper > 0, 0] = 60.0  # 종이
+    ink = np.zeros_like(paper)
+    ink[150:250, 120:180] = 255  # 가운데 내용
+    lab[150:250, 120:180, 0] = 20.0
+    ink[30:40, 100:112] = 255  # 위 변 바로 바깥(종이 끝에 닿음) 그림자 아래 낱말 조각: 그림자보다 7, 종이보다 22 어두움
+    lab[30:40, 100:112, 0] = 38.0
+    result = remove_isolated_edge_specks(ink, paper, PX_PER_MM, lab)
+    assert result[30:40, 100:112].all()

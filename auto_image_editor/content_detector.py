@@ -300,15 +300,17 @@ def remove_isolated_edge_specks(ink: np.ndarray, paper: np.ndarray, px_per_mm: f
         lightness = lab[..., 0]
         window = max(3, int(round(EDGE_WEAK_PAPER_WINDOW_MM * px_per_mm)) | 1)
         local_paper = local_paper_lightness(lightness, (paper > 0) & ~ink_on, window)
-        # 찾은 종이 바깥의 잉크 픽셀은 주변의 종이 바깥 바탕과 견준다 (2026-11-08 전체 회귀: 사진이 종이 대부분을 덮어 종이로 잡히면
-        # 그 바깥 흰 종이 테두리 위 검은 글자가 어두운 사진보다 밝아 옅은 자국으로 지워졌다)
+        # 찾은 종이 바깥의 잉크 픽셀은, 주변의 종이 바깥 바탕이 종이보다 밝으면 그 바탕과 견준다 (2026-11-08 전체 회귀: 사진이 종이 대부분을 덮어
+        # 종이로 잡히면 그 바깥 흰 종이 테두리 위 검은 글자가 어두운 사진보다 밝아 옅은 자국으로 지워졌다).
+        # 바탕이 종이보다 어두우면(그림자 띠) 예전처럼 종이와 견준다: 그림자와 견주면 그림자 아래 글자가 옅은 자국으로 지워졌다
         outside_background = (outer == 0) & ~ink_on
         # CASE: 이미지 범위를 앎 → 이미지 밖(빈 곳)은 바탕에서 뺀다
         if inside_image is not None:
             outside_background &= inside_image > 0
-        # CASE: 종이 바깥 바탕이 있음 → 종이 바깥 픽셀은 그 바탕과, 종이 안 픽셀은 종이와 견준다
+        # CASE: 종이 바깥 바탕이 있음 → 종이 바깥 픽셀은 종이와 바탕 중 밝은 쪽과, 종이 안 픽셀은 종이와 견준다
         if outside_background.any():
-            local_paper = np.where(outer == 0, local_paper_lightness(lightness, outside_background, window), local_paper)
+            local_outside = local_paper_lightness(lightness, outside_background, window)
+            local_paper = np.where(outer == 0, np.maximum(local_outside, local_paper), local_paper)
         darkness = (local_paper - lightness)[ink_on]
         # 덩어리마다 진한 쪽 90% 값 (덩어리별로 정렬해 90% 위치를 고른다)
         order = np.lexsort((darkness, labels_on))
