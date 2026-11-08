@@ -24,6 +24,7 @@ import math
 import cv2
 import numpy as np
 
+from .attachments import attachment_like_color
 from .crop_planner import make_rotated_frame
 from .geometry import invert_affine, transform_points
 
@@ -218,6 +219,7 @@ def detect_content_points(
     paper_lab: np.ndarray | None = None,
     work_lab: np.ndarray | None = None,
     rough_zone: np.ndarray | None = None,
+    attachment_mask: np.ndarray | None = None,
 ) -> np.ndarray:
     """문서 안 글자들을 감싸는 볼록 껍질 점들(원본 작업 좌표)을 돌려준다. 글자가 없으면 빈 배열.
 
@@ -226,6 +228,8 @@ def detect_content_points(
     paper_lab, work_lab: 종이 색과 작업 이미지의 Lab (조명을 평평하게 고친 것). 둘 다 있으면 넓게 칠해진 그림·사진 영역도 내용으로 본다
     rough_zone: 울퉁불퉁한 변의 종이 끝 띠. 있으면 이 띠 안에서 종이 밖(덮개)에 0.5mm 안으로 닿은 잉크 덩어리를 지운다
     (밝은 덮개 사이로 튀어나온 어두운 종이 이빨이 글자처럼 보인다. 종이 끝 가까이의 글자는 덮개에 닿지 않아 남는다)
+    attachment_mask: 종이 끝을 넘어 튀어나온 부착물(포스트잇 등) 영역 (attachments.find_protruding_attachments).
+        있으면 그 안의 잉크·색 덩어리(부착물 위 손글씨, 부착물 자체)는 문서 내용으로 보지 않는다 (요구사항 R1-4)
     """
     frame = make_rotated_frame(paper_mask.shape, paper_angle_deg)
     inverse_linear = np.linalg.inv(frame.matrix[:, :2])
@@ -285,7 +289,18 @@ def detect_content_points(
     # 종이 바로 바깥 띠(그림자 등) 안의 글자: 그림자는 변을 따라 길게 이어지므로 변 방향 긴 커널로 닫으면 그림자는 남고 글자만 빠진다
     height, width = gray.shape
     paper_gray = float(np.median(gray[paper_inner > 0])) if paper_inner.any() else None
+    # 가장자리 띠 중 부착물(포스트잇·색 라벨 등)처럼 색이 진하고 종이와 색상이 다른 곳은 그림자가 아니므로 띠에서 뺀다
+    # (그림자는 종이를 어둡게 할 뿐 색이 진해지지 않는다. 2026-11-08 실제 스캔: 종이 끝에 걸친 포스트잇 손글씨를 그림자 아래 글자로 봄)
+    colored_outside = None
+    # CASE: 종이 색과 보정 Lab을 앎 → 부착물 색 픽셀을 0.5mm 넓혀 둔다
+    if paper_lab is not None and work_lab is not None and edge_band_masks:
+        colored = attachment_like_color(cv2.GaussianBlur(work_lab, (0, 0), max(0.5, 0.3 * px_per_mm)), paper_lab).astype(np.uint8) * 255
+        grow_size = max(3, int(round(0.5 * px_per_mm)) * 2 + 1)
+        colored_outside = cv2.dilate(colored, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (grow_size, grow_size)))
     for side, band_mask in edge_band_masks.items():
+        # CASE: 부착물 색 픽셀을 앎 → 띠에서 뺀다
+        if colored_outside is not None:
+            band_mask = cv2.bitwise_and(band_mask, cv2.bitwise_not(colored_outside))
         # CASE: 띠가 종이보다 뚜렷이 밝음 → 종이 위에 걸친 그림자가 아니다 (배접지·대지·라벨 등). 이 띠의 잉크는 글자로 보지 않는다
         if paper_gray is not None and band_mask.any() and float(np.median(gray[band_mask > 0])) > paper_gray + BAND_LIGHTER_THAN_PAPER:
             continue
@@ -349,6 +364,9 @@ def detect_content_points(
     # CASE: 종이 색을 알 때만 → 그림·사진처럼 넓게 칠해진 영역도 내용으로 더한다
     if paper_lab is not None and work_lab is not None:
         ink = cv2.bitwise_or(ink, find_filled_blocks(work_lab, paper_lab, paper_inner, frame, px_per_mm))
+    # CASE: 종이 끝을 넘어 튀어나온 부착물이 있음 → 그 위의 잉크와 부착물 색 덩어리는 문서 내용이 아니다 (요구사항 R1-4)
+    if attachment_mask is not None:
+        ink[cv2.warpAffine(attachment_mask, frame.matrix, frame.size, flags=cv2.INTER_NEAREST) > 0] = 0
     rows_with_ink = np.where(ink.any(axis=1))[0]
     # CASE: 글자가 하나도 없음 (빈 문서)
     if len(rows_with_ink) == 0:

@@ -259,6 +259,8 @@ class SampleOptions:
     photo_cards: int = 0  # content_style "photo_card"(증명 카드)의 사진 칸 수
     text_tint: str = ""  # 본문 글자 색: ""(검정·회색) / blue(파란 펜 원고)
     resolution_loss_dpi: int = 0  # 이 해상도로 줄였다가 다시 키워 흐리게 (인터넷 저해상도 이미지처럼. 0이면 없음, 정답 좌표는 그대로)
+    postit_tab: bool = False  # 포스트잇을 작은 분류 표시 크기(15~30 × 30~40mm)로, 대부분 종이 밖으로 튀어나오게 붙임 (postit과 함께)
+    postit_label: bool = False  # 포스트잇에 "Ab-7" 같은 분류 표시를 펜으로 씀 (종이 밖으로 튀어나온 쪽에. 문서 내용이 아니다)
 
 
 @dataclass
@@ -2367,6 +2369,33 @@ def add_glass_specks(scan: np.ndarray, rng: random.Random) -> None:
         cv2.circle(scan, center, max(1, int(mm_to_px(rng.uniform(0.05, 0.15)))), (value, value, value), -1, cv2.LINE_AA)
 
 
+def draw_postit_label(scan: np.ndarray, postit_alpha: np.ndarray, center: np.ndarray, turn_deg: float, rng: random.Random) -> np.ndarray:
+    """포스트잇 위에 "Ab-7" 같은 분류 표시를 펜으로 쓴다 (글씨는 포스트잇 밖으로 나가지 않는다).
+
+    center: 글씨 가운데 (스캔 좌표), turn_deg: 글씨를 돌릴 각도 (변 옆 포스트잇은 세로로 쓴다)
+    """
+    label_font = ImageFont.truetype(font_path(BODY_FONT_FILES[0]), int(mm_to_px(rng.uniform(4, 6))))
+    label = f"Ab-{rng.randint(1, 20)}"
+    box = label_font.getbbox(label)
+    text_layer = Image.new("L", (box[2] - box[0] + 8, box[3] - box[1] + 8), 0)
+    ImageDraw.Draw(text_layer).text((4 - box[0], 4 - box[1]), label, font=label_font, fill=255)
+    text_layer = np.array(text_layer.rotate(turn_deg, expand=True, resample=Image.Resampling.BICUBIC))
+    height, width = postit_alpha.shape
+    text_alpha = np.zeros((height, width), dtype=np.uint8)
+    x0 = int(round(center[0] - text_layer.shape[1] / 2))
+    y0 = int(round(center[1] - text_layer.shape[0] / 2))
+    # 이미지 밖으로 나간 부분은 잘라 붙인다
+    left, top = max(0, x0), max(0, y0)
+    right, bottom = min(width, x0 + text_layer.shape[1]), min(height, y0 + text_layer.shape[0])
+    # CASE: 글씨가 이미지 안에 있을 때만
+    if right > left and bottom > top:
+        text_alpha[top:bottom, left:right] = text_layer[top - y0:bottom - y0, left - x0:right - x0]
+    text_alpha = np.minimum(text_alpha, postit_alpha)
+    pen = np.empty_like(scan)
+    pen[:] = jitter_color((50, 52, 70), rng, 10)
+    return composite(scan, pen, text_alpha)
+
+
 def add_tape(scan: np.ndarray, placement: np.ndarray, paper_w: int, paper_h: int, rng: random.Random) -> tuple:
     """투명 테이프를 종이 한 변에 걸쳐 붙인다 (종이 밖으로 8~25mm 튀어나옴). 테이프 아래가 옅게 비친다.
 
@@ -2586,21 +2615,31 @@ def generate_sample(options: SampleOptions, seed: int) -> tuple:
     # 포스트잇 (종이 위에 붙어 바깥으로 튀어나옴)
     numbering_covered = False
     if options.postit:
-        size = mm_to_px(rng.uniform(50, 76))
-        side = rng.choice(["top", "right", "bottom", "left"])
-        protrude = mm_to_px(rng.uniform(8, 30))
-        along = rng.uniform(0.25, 0.75)
+        # CASE 1: 작은 분류 표시 포스트잇 → 변에 수직으로 긴 직사각형, 대부분 종이 밖으로 튀어나옴
+        if options.postit_tab:
+            side = rng.choice(["top", "right", "bottom", "left"])
+            short_px, long_px = mm_to_px(rng.uniform(15, 30)), mm_to_px(rng.uniform(30, 40))
+            protrude = short_px * rng.uniform(0.4, 0.95)
+            along = rng.uniform(0.25, 0.75)
+            tab_w, tab_h = (short_px, long_px) if side in ("left", "right") else (long_px, short_px)
+        # CASE 2: 보통 포스트잇 (정사각형 50~76mm)
+        else:
+            size = mm_to_px(rng.uniform(50, 76))
+            side = rng.choice(["top", "right", "bottom", "left"])
+            protrude = mm_to_px(rng.uniform(8, 30))
+            along = rng.uniform(0.25, 0.75)
+            tab_w = tab_h = size
         postit_paper = {
-            "top": (paper_w * along - size / 2, -protrude),
-            "bottom": (paper_w * along - size / 2, paper_h + protrude - size),
-            "left": (-protrude, paper_h * along - size / 2),
-            "right": (paper_w + protrude - size, paper_h * along - size / 2),
+            "top": (paper_w * along - tab_w / 2, -protrude),
+            "bottom": (paper_w * along - tab_w / 2, paper_h + protrude - tab_h),
+            "left": (-protrude, paper_h * along - tab_h / 2),
+            "right": (paper_w + protrude - tab_w, paper_h * along - tab_h / 2),
         }[side]
         postit_corners = np.array([
             postit_paper,
-            (postit_paper[0] + size, postit_paper[1]),
-            (postit_paper[0] + size, postit_paper[1] + size),
-            (postit_paper[0], postit_paper[1] + size),
+            (postit_paper[0] + tab_w, postit_paper[1]),
+            (postit_paper[0] + tab_w, postit_paper[1] + tab_h),
+            (postit_paper[0], postit_paper[1] + tab_h),
         ])
         local_angle = rng.uniform(-6, 6)
         center = postit_corners.mean(axis=0)
@@ -2611,6 +2650,19 @@ def generate_sample(options: SampleOptions, seed: int) -> tuple:
         postit_layer[:] = postit_color
         postit_alpha = polygon_mask(postit_scan, scan_w, scan_h)
         scan = composite(scan, postit_layer, postit_alpha)
+        # CASE: 포스트잇에 분류 표시를 씀 → 종이 밖으로 튀어나온 부분의 종이 끝 가까이에 (실제 스캔처럼 글씨가 종이 끝 몇 mm 안까지 온다.
+        # 정답 내용에는 넣지 않는다)
+        if options.postit_label:
+            gap = protrude * rng.uniform(0.15, 0.5)
+            outside_center = {
+                "top": (paper_w * along, -gap),
+                "bottom": (paper_w * along, paper_h + gap),
+                "left": (-gap, paper_h * along),
+                "right": (paper_w + gap, paper_h * along),
+            }[side]
+            center_scan = transform_points(placement, transform_points(local_rotation, [outside_center]))[0]
+            turn = (90.0 if side in ("left", "right") else 0.0) - local_angle - angle + rng.uniform(-8, 8)
+            scan = draw_postit_label(scan, postit_alpha, center_scan, turn, rng)
         # 포스트잇이 넘버링을 가리면 넘버링을 읽을 수 없으므로 정답에 표시한다
         numbering_scan = transform_points(placement, layout.numbering_box).astype(np.float32)
         covered_area, _ = cv2.intersectConvexConvex(numbering_scan, postit_scan.astype(np.float32))
@@ -3216,7 +3268,7 @@ def random_broad_options(index: int, rng: random.Random) -> SampleOptions:
 
 # 실제 스캔 같은 세트의 장면 (번호 순서대로 돌린다). 괄호는 본뜬 인터넷 실제 스캔 (2026-11-08)
 REAL_LIKE_KINDS = (
-    "blue_manuscript",     # 파란 펜 원고: 종이 끝 변색, 접힌 모서리, 압정 (원고지 사진)
+    "blue_manuscript",     # 파란 펜 원고: 종이 끝 변색, 접힌 모서리, 압정 (원고지 사진). 아래 다섯 장면에는 분류 표시 포스트잇도 붙인다
     "hanji_calligraphy",   # 한지 교지: 균열 결, 흰 배접지 띠, 종이 밖 소장 라벨, 큰 붓글씨
     "red_ruled_letter",    # 붉은 괘선 편지: 테두리가 왼쪽 종이 끝 가까이, 종이 끝에서 잘린 붉은 글자, 흰 덮개
     "woodblock_page",      # 목판본: 갈색 종이, 겹테두리와 세로줄, 찢어진 모서리
@@ -3310,6 +3362,9 @@ def random_real_like_options(index: int, rng: random.Random) -> SampleOptions:
         options.content_style, options.red_seals, options.stamp_scale = "sparse", 2, "small"
         options.resolution_loss_dpi = rng.randint(100, 130)
     options.stamp_ink = rng.choice(["black", "black", "red", "blue"])
+    # CASE: 실제 스캔처럼 분류 표시(Ab-7 등)를 쓴 작은 포스트잇을 종이 끝에 붙인 장면 (2026-11-08 두 번째 실제 스캔 11장 중 10장)
+    if kind in ("blue_manuscript", "hanji_calligraphy", "red_ruled_letter", "torn_newspaper", "exam_sheet"):
+        options.postit, options.postit_tab, options.postit_label = True, True, True
     options.low_contrast = color_distance_lab(PAPER_COLORS[options.paper_color_name], BACKGROUND_COLORS[options.background_color_name]) < 20
     return options
 
