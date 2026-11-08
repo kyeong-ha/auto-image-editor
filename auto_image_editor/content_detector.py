@@ -112,7 +112,150 @@ EDGE_RIM_MM = 2.5
 EDGE_RIM_LINK_MM = 1.0
 
 
-def remove_edge_rim_ink(ink: np.ndarray, paper_mask: np.ndarray, px_per_mm: float) -> np.ndarray:
+# 종이 끝 테두리 띠 안이라도, 종이 끝에서 이만큼(mm) 넘게 떨어져 이 길이(mm) 넘게 곧게 이어지는 선은 인쇄된 테두리·괘선으로 보고 남긴다
+# (2026-11-08: 붉은 괘선 편지의 테두리가 종이 끝 1.5~3mm 안을 나란히 달려 띠 규칙에 지워졌다. 변색 띠는 종이 끝에 붙어 있고 군데군데 끊긴다)
+EDGE_RIM_LINE_GAP_MM = 0.8
+EDGE_RIM_LINE_LENGTH_MM = 20.0
+# 인쇄 선으로 남기려면 그 선이 주변 종이보다 밝기(L)가 이만큼 넘게 어두워야 한다 (가운데 값).
+# 종이 끝을 따라 바랜 띠도 곧고 길게 이어져, 진하기로 가른다 (2026-11-08: 실제 붉은 괘선 편지 테두리 L 41~56, 합성 바랜 띠 L 3~8)
+EDGE_RIM_LINE_MIN_DARKNESS_L = 15.0
+
+
+def local_paper_lightness(lightness: np.ndarray, paper_only: np.ndarray, window_px: int) -> np.ndarray:
+    """픽셀마다 둘레 window_px 창 안의 종이 픽셀(paper_only) 평균 밝기(L). 창 안에 종이가 없으면 0에 가깝다."""
+    weight = cv2.blur(paper_only.astype(np.float32), (window_px, window_px))
+    total = cv2.blur(np.where(paper_only, lightness, 0).astype(np.float32), (window_px, window_px))
+    return total / np.maximum(weight, 1e-3)
+
+
+def dark_enough_lines(lines: np.ndarray, lab: np.ndarray, paper: np.ndarray, ink: np.ndarray, px_per_mm: float) -> np.ndarray:
+    """곧은 선 픽셀(lines)을 이어진 덩어리로 묶어, 주변 종이보다 밝기(L)가 가운데 값으로 EDGE_RIM_LINE_MIN_DARKNESS_L 넘게 어두운 덩어리만 돌려준다."""
+    count, labels = cv2.connectedComponents(lines.astype(np.uint8), connectivity=8)
+    # CASE: 선이 없음
+    if count <= 1:
+        return lines
+    window = max(3, int(round(EDGE_WEAK_PAPER_WINDOW_MM * px_per_mm)) | 1)
+    lightness = lab[..., 0]
+    darkness = local_paper_lightness(lightness, (paper > 0) & ~ink, window) - lightness
+    keep = np.zeros(count, dtype=bool)
+    for label in range(1, count):
+        keep[label] = float(np.median(darkness[labels == label])) > EDGE_RIM_LINE_MIN_DARKNESS_L
+    return keep[labels]
+
+
+def straight_line_pixels(mask: np.ndarray, directions: list, length_px: int) -> np.ndarray:
+    """mask에서 directions 방향마다 length_px 넘게 곧게 이어지는 픽셀을 True로 돌려준다 (그 방향 직선 커널로 열기)."""
+    result = np.zeros(mask.shape, dtype=bool)
+    for direction in directions:
+        kernel = make_line_kernel(direction, length_px)
+        result |= cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel) > 0
+    return result
+
+
+# 종이 끝 가까이의 작고 외딴 잡티 (2026-11-08 실제 스캔: 갈색 반점·복사 잡티·찢긴 섬유가 종이 끝 몇 mm 안에 흩어져 변을 종이 끝까지 붙들었다)
+# 종이 끝에서 이 거리(mm) 안에 있는 잉크 덩어리(1mm 넓혀 묶음) 중, 넓이·크기가 이보다 작고 큰 내용에서 이만큼 넘게 떨어진 것은 내용으로 보지 않는다.
+# 합성 이미지 360장에서 진짜 내용(종이 끝 가까이의 짧은 낱말 "in"·숫자 "0" 2.4mm 등)이 걸리지 않게 정했다
+EDGE_SPECK_ZONE_MM = 15.0
+EDGE_SPECK_MAX_AREA_MM2 = 1.5
+EDGE_SPECK_MAX_SIZE_MM = 2.2
+EDGE_SPECK_MIN_GAP_MM = 3.0
+# 큰 내용: 넓이가 이 이상(mm²)이거나 크기가 이 이상(mm)인 덩어리
+EDGE_SPECK_SUBSTANTIAL_AREA_MM2 = 3.0
+EDGE_SPECK_SUBSTANTIAL_SIZE_MM = 4.0
+# 종이 끝 가까이의 옅은 자국 (2026-11-08 실제 스캔: 주름·접힌 선·물자국·얼룩·종이 끝 그늘이 변을 종이 끝까지 붙들었다).
+# 종이 끝에서 이 거리(mm) 안에 닿은 덩어리 중, 가장 진한 쪽(90%)도 주변 종이보다 밝기(L)가 이만큼 덜 어둡고 크기·넓이가 이보다 작으면 내용으로 보지 않는다.
+# 글자·표·도장은 종이보다 L 30 넘게 어둡다 (합성 이미지 종이 끝 내용의 90%가 L 28 이상, 실제 스캔의 주름·얼룩은 대부분 L 15 미만)
+EDGE_WEAK_ZONE_MM = 10.0
+EDGE_WEAK_MAX_DARKNESS_L = 15.0
+EDGE_WEAK_MAX_SIZE_MM = 20.0
+EDGE_WEAK_MAX_AREA_MM2 = 30.0
+# 주변 종이 밝기를 재는 창 크기 (mm)
+EDGE_WEAK_PAPER_WINDOW_MM = 5.0
+# 종이 끝 홈: 종이 끝에서 이 거리(mm) 안에 닿고 픽셀의 절반 넘게가 덮개 색(ΔE 이 값 미만)인 덩어리는 종이 끝 홈으로 보이는 덮개다
+EDGE_NICK_TOUCH_MM = 0.5
+EDGE_NICK_COVER_DELTA_E = 12.0
+
+
+def remove_isolated_edge_specks(ink: np.ndarray, paper: np.ndarray, px_per_mm: float, lab: np.ndarray | None = None,
+                                cover_lab: np.ndarray | None = None) -> np.ndarray:
+    """종이 끝 가까이에서 내용이 아닌 잉크 덩어리를 지운다 (바로 세운 좌표). 덩어리는 잉크를 1mm 넓혀 묶은 것이다 (한 낱말의 글자들은 한 덩어리).
+
+    - 작고 외딴 잡티: 종이 끝 EDGE_SPECK_ZONE_MM 안, 넓이 EDGE_SPECK_MAX_AREA_MM2 미만·크기 EDGE_SPECK_MAX_SIZE_MM 미만이고,
+      큰 내용(넓이 3mm² 이상 또는 크기 4mm 이상)에서 EDGE_SPECK_MIN_GAP_MM 넘게 떨어진 것 (큰 내용 옆의 마침표·도장 조각은 남는다)
+    - 옅은 자국 (lab을 줄 때): 종이 끝 EDGE_WEAK_ZONE_MM 안에 닿고, 가장 진한 쪽도 주변 종이보다 L EDGE_WEAK_MAX_DARKNESS_L 덜 어두우며
+      크기·넓이가 작은 것 (주름·접힌 선·물자국·얼룩·종이 끝 그늘)
+    - 종이 끝 홈 (lab·cover_lab을 줄 때): 종이 끝 EDGE_NICK_TOUCH_MM 안에 닿고 픽셀 절반 넘게가 덮개 색인 것 (홈으로 들여다보이는 덮개)
+    lab: 바로 세운 좌표의 Lab (조명을 평평하게 고친 것), cover_lab: 덮개 평균 색
+    """
+    # CASE: 잉크가 없음
+    if not ink.any():
+        return ink
+    grow = max(3, int(round(1.0 * px_per_mm)) * 2 + 1)
+    grouped = cv2.dilate(ink, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (grow, grow)))
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(grouped, connectivity=8)
+    # CASE: 덩어리가 없음
+    if count <= 1:
+        return ink
+    ink_on = ink > 0
+    ink_count = np.bincount(labels[ink_on], minlength=count)
+    mm2 = px_per_mm * px_per_mm
+    # 덩어리마다 잉크 넓이·크기 (크기는 묶은 덩어리 상자에서 넓힌 만큼 뺀 값)
+    widths = np.maximum(stats[:, cv2.CC_STAT_WIDTH] - (grow - 1), 1) / px_per_mm
+    heights = np.maximum(stats[:, cv2.CC_STAT_HEIGHT] - (grow - 1), 1) / px_per_mm
+    areas = ink_count / mm2
+    sizes = np.maximum(widths, heights)
+    substantial = (areas >= EDGE_SPECK_SUBSTANTIAL_AREA_MM2) | (sizes >= EDGE_SPECK_SUBSTANTIAL_SIZE_MM)
+    substantial[0] = False
+    small = (areas < EDGE_SPECK_MAX_AREA_MM2) & (sizes < EDGE_SPECK_MAX_SIZE_MM)
+    small[0] = False
+    substantial_ink = (substantial[labels] & ink_on).astype(np.uint8)
+    to_substantial = cv2.distanceTransform((substantial_ink == 0).astype(np.uint8), cv2.DIST_L2, 5) / px_per_mm
+    outer = np.zeros_like(paper)
+    contours, _ = cv2.findContours((paper > 0).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cv2.drawContours(outer, contours, -1, 255, thickness=cv2.FILLED)
+    to_edge = cv2.distanceTransform((outer > 0).astype(np.uint8), cv2.DIST_L2, 5) / px_per_mm
+    # 덩어리마다 큰 내용까지 가장 가까운 거리, 종이 끝까지 가장 가까운 거리
+    labels_on = labels[ink_on]
+    gap = np.full(count, np.inf)
+    np.minimum.at(gap, labels_on, to_substantial[ink_on])
+    near_edge = np.full(count, np.inf)
+    np.minimum.at(near_edge, labels_on, to_edge[ink_on])
+    remove = small & (gap > EDGE_SPECK_MIN_GAP_MM) & (near_edge <= EDGE_SPECK_ZONE_MM)
+    # CASE: Lab을 앎 → 종이 끝 가까이의 옅은 자국과 종이 끝 홈도 찾는다
+    if lab is not None:
+        lightness = lab[..., 0]
+        window = max(3, int(round(EDGE_WEAK_PAPER_WINDOW_MM * px_per_mm)) | 1)
+        local_paper = local_paper_lightness(lightness, (paper > 0) & ~ink_on, window)
+        darkness = (local_paper - lightness)[ink_on]
+        # 덩어리마다 진한 쪽 90% 값 (덩어리별로 정렬해 90% 위치를 고른다)
+        order = np.lexsort((darkness, labels_on))
+        sorted_labels, sorted_darkness = labels_on[order], darkness[order]
+        starts = np.searchsorted(sorted_labels, np.arange(count))
+        ends = np.searchsorted(sorted_labels, np.arange(count), side="right")
+        dark90 = np.full(count, np.inf)
+        has_ink = ends > starts
+        positions = starts + np.floor((ends - starts - 1) * 0.9).astype(int)
+        dark90[has_ink] = sorted_darkness[positions[has_ink]]
+        weak = (dark90 < EDGE_WEAK_MAX_DARKNESS_L) & (sizes < EDGE_WEAK_MAX_SIZE_MM) & (areas < EDGE_WEAK_MAX_AREA_MM2) & (near_edge <= EDGE_WEAK_ZONE_MM)
+        weak[0] = False
+        remove |= weak
+        # CASE: 덮개 색을 앎 → 종이 끝에 닿은 덮개 색 덩어리(종이 끝 홈)
+        if cover_lab is not None:
+            cover_like = (np.linalg.norm(lab - np.asarray(cover_lab, dtype=np.float32), axis=2) < EDGE_NICK_COVER_DELTA_E)[ink_on]
+            cover_share = np.bincount(labels_on, weights=cover_like.astype(np.float64), minlength=count) / np.maximum(ink_count, 1)
+            nick = (cover_share > 0.5) & (near_edge <= EDGE_NICK_TOUCH_MM)
+            nick[0] = False
+            remove |= nick
+    # CASE: 지울 덩어리가 없음
+    if not remove.any():
+        return ink
+    result = ink.copy()
+    result[remove[labels] & ink_on] = 0
+    return result
+
+
+def remove_edge_rim_ink(ink: np.ndarray, paper_mask: np.ndarray, px_per_mm: float, line_directions: list | None = None,
+                        lab: np.ndarray | None = None) -> np.ndarray:
     """종이 끝 테두리 띠(종이 끝에서 EDGE_RIM_MM 안)의 잉크 중, 더 안쪽 잉크에서 이어져 나오지 않은 픽셀을 지운다.
 
     띠 잉크를 남기는 경우는 둘이다.
@@ -120,6 +263,9 @@ def remove_edge_rim_ink(ink: np.ndarray, paper_mask: np.ndarray, px_per_mm: floa
       종이 끝까지 곧게(또는 비스듬히) 닿은 괘선·글자 획은 끝까지 남는다.
       종이 끝과 나란히 달리는 변색 띠는 같은 거리로만 이어지므로, 괘선과 붙어 있어도 붙은 곳 말고는 지워진다.
     - 더 안쪽 잉크에서 곧은 거리로 EDGE_RIM_LINK_MM 안의 픽셀: 종이 끝 가까이 놓인 글자의 떨어진 획
+    - line_directions(종이 변 방향들)를 주면, 종이 끝에서 EDGE_RIM_LINE_GAP_MM 넘게 떨어져 그 방향으로 EDGE_RIM_LINE_LENGTH_MM 넘게
+      곧게 이어지는 픽셀: 종이 끝 가까이 인쇄된 테두리·괘선.
+      lab(작업 이미지 Lab)을 주면 주변 종이보다 뚜렷이 어두운 선만 남긴다 (종이 끝을 따라 바랜 띠는 곧고 길어도 옅다)
     종이 끝은 종이 영역의 바깥 경계만 본다 (종이 안의 구멍 둘레나 이미지 끝에 걸린 종이의 이미지 테두리는 종이 끝이 아니다).
     """
     # CASE: 잉크가 없음 → 그대로
@@ -152,8 +298,17 @@ def remove_edge_rim_ink(ink: np.ndarray, paper_mask: np.ndarray, px_per_mm: floa
     # 안쪽 잉크에서 곧은 거리로 EDGE_RIM_LINK_MM 안
     link_size = max(3, int(round(EDGE_RIM_LINK_MM * px_per_mm)) * 2 + 1)
     deep_near = cv2.dilate(deep_ink, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (link_size, link_size))) > 0
+    keep = deep_near | (reached > 0)
+    # CASE: 종이 변 방향을 앎 → 종이 끝에서 떨어져 곧게 길게 이어지는 인쇄 선은 남긴다
+    if line_directions:
+        printed = straight_line_pixels(rim_ink.astype(np.uint8) * 255, line_directions, max(9, int(round(EDGE_RIM_LINE_LENGTH_MM * px_per_mm)) | 1))
+        printed &= distance > EDGE_RIM_LINE_GAP_MM * px_per_mm
+        # CASE: Lab을 앎 → 주변 종이보다 뚜렷이 어두운 선만 인쇄 선으로 본다
+        if lab is not None and printed.any():
+            printed = dark_enough_lines(printed, lab, outer_paper, ink > 0, px_per_mm)
+        keep |= printed
     result = ink.copy()
-    result[rim_ink & ~deep_near & (reached == 0)] = 0
+    result[rim_ink & ~keep] = 0
     return result
 
 
@@ -220,6 +375,7 @@ def detect_content_points(
     work_lab: np.ndarray | None = None,
     rough_zone: np.ndarray | None = None,
     attachment_mask: np.ndarray | None = None,
+    cover_lab: np.ndarray | None = None,
 ) -> np.ndarray:
     """문서 안 글자들을 감싸는 볼록 껍질 점들(원본 작업 좌표)을 돌려준다. 글자가 없으면 빈 배열.
 
@@ -230,6 +386,7 @@ def detect_content_points(
     (밝은 덮개 사이로 튀어나온 어두운 종이 이빨이 글자처럼 보인다. 종이 끝 가까이의 글자는 덮개에 닿지 않아 남는다)
     attachment_mask: 종이 끝을 넘어 튀어나온 부착물(포스트잇 등) 영역 (attachments.find_protruding_attachments).
         있으면 그 안의 잉크·색 덩어리(부착물 위 손글씨, 부착물 자체)는 문서 내용으로 보지 않는다 (요구사항 R1-4)
+    cover_lab: 덮개 평균 색. 있으면 종이 끝 홈으로 보이는 덮개를 내용으로 보지 않는다
     """
     frame = make_rotated_frame(paper_mask.shape, paper_angle_deg)
     inverse_linear = np.linalg.inv(frame.matrix[:, :2])
@@ -272,7 +429,8 @@ def detect_content_points(
         cover_near = cv2.dilate((paper_mask == 0).astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (touch_size, touch_size)))
         ink_original = remove_ink_touching(ink_original, cv2.bitwise_and(cover_near, rough_zone))
     # 종이 끝 테두리 띠 안에만 있는 잉크(변색된 종이 끝·물결 진 끝·닳은 끝)는 글자로 보지 않는다
-    ink_original = remove_edge_rim_ink(ink_original, paper_mask, px_per_mm)
+    ink_original = remove_edge_rim_ink(ink_original, paper_mask, px_per_mm,
+                                       [inverse_linear @ np.array([1.0, 0.0]), inverse_linear @ np.array([0.0, 1.0])], work_lab)
     ink = cv2.warpAffine(ink_original, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
 
     # 덩어리 바깥(여백)과 그 둘레 0.3mm: 가장자리 띠에서 여기에 닿은 잉크는 글자가 아니다.
@@ -367,6 +525,15 @@ def detect_content_points(
     # CASE: 종이 끝을 넘어 튀어나온 부착물이 있음 → 그 위의 잉크와 부착물 색 덩어리는 문서 내용이 아니다 (요구사항 R1-4)
     if attachment_mask is not None:
         ink[cv2.warpAffine(attachment_mask, frame.matrix, frame.size, flags=cv2.INTER_NEAREST) > 0] = 0
+    # 종이 끝 가까이의 작고 외딴 잡티, 옅은 자국(주름·물자국·얼룩·그늘), 종이 끝 홈으로 보이는 덮개는 내용으로 보지 않는다
+    upright_lab = None if work_lab is None else cv2.warpAffine(work_lab, frame.matrix, frame.size, flags=cv2.INTER_LINEAR, borderValue=(100.0, 0.0, 0.0))
+    ink = remove_isolated_edge_specks(ink, cv2.warpAffine(paper_mask, frame.matrix, frame.size, flags=cv2.INTER_NEAREST), px_per_mm,
+                                      upright_lab, cover_lab)
+    return ink_hull_points(ink, frame)
+
+
+def ink_hull_points(ink: np.ndarray, frame) -> np.ndarray:
+    """바로 세운 좌표의 잉크 표시를 감싸는 볼록 껍질 점들을 원본 작업 좌표로 돌려준다. 잉크가 없으면 빈 배열."""
     rows_with_ink = np.where(ink.any(axis=1))[0]
     # CASE: 글자가 하나도 없음 (빈 문서)
     if len(rows_with_ink) == 0:
