@@ -269,3 +269,29 @@ def test_word_outside_paper_in_darker_shadow_is_not_a_faint_mark():
     lab[30:40, 100:112, 0] = 38.0
     result = remove_isolated_edge_specks(ink, paper, PX_PER_MM, lab)
     assert result[30:40, 100:112].all()
+
+
+def test_faint_word_near_edge_is_not_a_faint_mark_but_faint_stain_is():
+    """종이 끝 가까이의 대비가 낮은 낱말(가운데 진하기 L 10 넘음, 잉크가 상자를 꽤 채움)은 옅은 자국으로 지우지 않고,
+    같은 진하기 범위라도 듬성듬성한 얼룩(가는 결)은 지운다 (2026-11-08 전체 회귀: 물결진 아래 변 가까이의 회색 낱말 "magna"를 지워 잘랐다)."""
+    from auto_image_editor.content_detector import remove_isolated_edge_specks
+
+    paper = paper_with_cover()
+    lab = np.zeros((*paper.shape, 3), dtype=np.float32)
+    lab[..., 0] = 80.0
+    ink = np.zeros_like(paper)
+    ink[150:250, 120:180] = 255  # 가운데 진한 내용
+    lab[150:250, 120:180, 0] = 20.0
+    # 아래 변(340) 1.2mm 안쪽의 회색 낱말: 높이 2mm, 글자 4개 (L 68, 종이보다 12 어두움)
+    for left in range(100, 140, 10):
+        ink[325:337, left:left + 7] = 255
+        lab[325:337, left:left + 7, 0] = 68.0
+    # 위 변(60) 1.2mm 안쪽의 가는 얼룩 결: 크기 6mm, 듬성듬성 (L 70)
+    for left in range(100, 135, 7):
+        ink[64:66, left:left + 3] = 255
+        lab[64:66, left:left + 3, 0] = 70.0
+    ink[66:76, 100:102] = 255
+    lab[66:76, 100:102, 0] = 70.0
+    result = remove_isolated_edge_specks(ink, paper, PX_PER_MM, lab)
+    assert result[325:337, 100:137].any()
+    assert not result[64:76, 100:135].any()
