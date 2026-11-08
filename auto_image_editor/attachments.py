@@ -173,13 +173,14 @@ def paper_edges_beside(paper: np.ndarray, lines: np.ndarray, along_rows: bool) -
     return float(np.median(first)), float(np.median(last)), int(has_paper.sum())
 
 
-def attachment_outside_paper_edge(attachment_mask: np.ndarray, paper_mask: np.ndarray, paper_angle_deg: float, px_per_mm: float) -> np.ndarray | None:
-    """부착물 영역 중 실제 종이 끝 바깥 부분만 돌려준다 (원본 작업 좌표, 없으면 None).
+def split_attachment_by_paper_edge(attachment_mask: np.ndarray, paper_mask: np.ndarray, paper_angle_deg: float, px_per_mm: float) -> tuple:
+    """부착물 영역을 실제 종이 끝 바깥 부분과 안쪽 부분으로 나눈다 (원본 작업 좌표, 각각 없으면 None).
 
     부착물 아래 종이 끝은 보이지 않으므로, 바로 세운 좌표에서 부착물 양옆(종이 변을 따라 ATTACHMENT_EDGE_WINDOW_MM 안) 줄의 종이 끝 위치
-    가운데 값으로 어림한다. 종이 위에 붙은 부분은 종이로 남겨, 그 자리를 덮개로 보고 종이를 잘라 들어가지 않는다
-    (2026-11-08: 포스트잇 전체를 종이에서 빼 종이를 4~12mm 잘라 냄). 찾은 종이 모양이 부착물 바깥 끝까지 넓어진 경우
-    (실제 찢긴 신문)에는 종이 끝 바깥으로 튀어나온 부분이 종이에서 빠진다.
+    가운데 값으로 어림한다. 어림한 종이 끝 바깥 부분은 종이가 아니고(2026-11-08 실제 찢긴 신문: 찾은 종이 모양이 포스트잇 바깥 끝까지 넓어졌다),
+    안쪽 부분은 포스트잇에 가려진 종이다 (종이 모양에서 빠져 있으면 그 자리를 덮개로 보고 종이를 2.5~6mm 잘라 들어갔다).
+    종이 끝을 어림하지 못한 부착물은 어느 쪽에도 넣지 않는다.
+    돌려주는 값: (종이 끝 바깥 부분, 종이 끝 안쪽 부분)
     """
     frame = make_rotated_frame(paper_mask.shape, paper_angle_deg)
     attachment = cv2.warpAffine(attachment_mask, frame.matrix, frame.size, flags=cv2.INTER_NEAREST) > 0
@@ -190,25 +191,39 @@ def attachment_outside_paper_edge(attachment_mask: np.ndarray, paper_mask: np.nd
     rows = np.arange(height)[:, None]
     columns = np.arange(width)[None, :]
     outside = np.zeros_like(paper)
+    inside = np.zeros_like(paper)
     count, labels, stats, _ = cv2.connectedComponentsWithStats(attachment.astype(np.uint8), connectivity=8)
     for label in range(1, count):
         x, y, w, h = stats[label, :4]
         blob = labels == label
+        blob_outside = np.zeros_like(blob)
+        estimated = False
         # 왼쪽·오른쪽 종이 끝: 부착물 위아래 행에서 잰다
         beside_rows = np.r_[max(0, y - window):y, min(height, y + h):min(height, y + h + window)]
         edges = paper_edges_beside(paper, beside_rows, along_rows=True) if len(beside_rows) else None
         # CASE: 위아래에 종이 줄이 충분함 → 그 종이 끝보다 바깥인 부착물 픽셀
         if edges is not None and edges[2] >= min_span:
-            outside |= blob & ((columns < edges[0]) | (columns > edges[1]))
+            blob_outside |= blob & ((columns < edges[0]) | (columns > edges[1]))
+            estimated = True
         # 위·아래 종이 끝: 부착물 양옆 열에서 잰다
         beside_columns = np.r_[max(0, x - window):x, min(width, x + w):min(width, x + w + window)]
         edges = paper_edges_beside(paper, beside_columns, along_rows=False) if len(beside_columns) else None
         # CASE: 양옆에 종이 줄이 충분함 → 그 종이 끝보다 바깥인 부착물 픽셀
         if edges is not None and edges[2] >= min_span:
-            outside |= blob & ((rows < edges[0]) | (rows > edges[1]))
-    # CASE: 종이 끝 바깥 부분이 없음
-    if not outside.any():
-        return None
+            blob_outside |= blob & ((rows < edges[0]) | (rows > edges[1]))
+            estimated = True
+        outside |= blob_outside
+        # CASE: 종이 끝을 어림함 → 나머지는 포스트잇에 가려진 종이
+        if estimated:
+            inside |= blob & ~blob_outside
     inverse = cv2.invertAffineTransform(frame.matrix)
-    back = cv2.warpAffine(outside.astype(np.uint8) * 255, inverse, (paper_mask.shape[1], paper_mask.shape[0]), flags=cv2.INTER_NEAREST)
-    return cv2.bitwise_and(back, attachment_mask)
+    shape = (paper_mask.shape[1], paper_mask.shape[0])
+    results = []
+    for part in (outside, inside):
+        # CASE: 해당 부분이 없음
+        if not part.any():
+            results.append(None)
+            continue
+        back = cv2.warpAffine(part.astype(np.uint8) * 255, inverse, shape, flags=cv2.INTER_NEAREST)
+        results.append(cv2.bitwise_and(back, attachment_mask))
+    return tuple(results)
