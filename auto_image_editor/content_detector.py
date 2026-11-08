@@ -211,6 +211,14 @@ EDGE_HUG_MAX_MEDIAN_L = 12.0
 # 종이보다는 뚜렷이 어둡다 (2026-11-08 전체 회귀: 위 그림자 아래 종이 끝 글자 "nostrud"·"duis"를 옅은 자국으로 지워 잘랐다.
 # 실제 스캔에서 지운 옅은 자국은 종이보다 L 2~31 어둡다(90%))
 EDGE_WEAK_MAX_GLOBAL_DARKNESS_L = 25.0
+# 옅은 자국(가장 진한 쪽 90%가 L 15 미만)이라도, 진하기 가운데 값이 이 값(L) 이상이고 잉크가 묶음 상자의 이 비율 이상을 채우며
+# 크기가 이 값(mm) 이상인 덩어리는 대비가 낮은 글자로 보고 지우지 않는다 (2026-11-08 전체 회귀: 물결진 아래 변 1~1.5mm 안의 회색 낱말
+# "magna"(가운데 L 10.4~11.1, 채움 0.32~0.39, 높이 2mm)를 옅은 자국으로 지워 글자 아랫부분을 잘랐다.
+# 실제 스캔에서 지운 얼룩·한지 결 중 2mm 넘는 것은 가운데 L 9.2 이하·채움 0.27 이하). 종이 끝에 딱 붙은 자국 규칙에는 쓰지 않는다
+# (실제 스캔 찢긴 끝에 붙은 자국이 이 모양이라 글자로 남기면 기울기까지 바뀌었다)
+EDGE_WEAK_TEXT_MIN_MEDIAN_L = 10.0
+EDGE_WEAK_TEXT_MIN_FILL = 0.28
+EDGE_WEAK_TEXT_MIN_SIZE_MM = 2.0
 # 종이 끝을 따라 길게 이어진 옅은 그늘 띠 (2026-11-08 실제 스캔 8번: 복사할 때 생긴 종이 아래 끝 그늘 띠가 내용으로 잡혀,
 # 기운 아래 변을 따라 덮개 띠가 1.5mm 남았다). 종이 끝에서 이 거리(mm) 안의 잉크를 1mm 닫아 묶은 덩어리가 변 방향으로 이 길이(mm) 넘게 이어지고,
 # 종이 끝에서 이 거리(mm) 안에 닿으며, 진하기(주변 종이보다 어두운 L)가 가운데 값·90% 모두 이보다 옅으면 내용으로 보지 않는다.
@@ -256,8 +264,8 @@ def remove_isolated_edge_specks(ink: np.ndarray, paper: np.ndarray, px_per_mm: f
     - 작고 외딴 잡티: 종이 끝 EDGE_SPECK_ZONE_MM 안, 넓이 EDGE_SPECK_MAX_AREA_MM2 미만·크기 EDGE_SPECK_MAX_SIZE_MM 미만이고,
       큰 내용(넓이 3mm² 이상 또는 크기 4mm 이상)에서 EDGE_SPECK_MIN_GAP_MM 넘게 떨어진 것 (큰 내용 옆의 마침표·도장 조각은 남는다)
     - 옅은 자국 (lab을 줄 때): 종이 끝 EDGE_WEAK_ZONE_MM 안에 닿고, 가장 진한 쪽도 주변 종이보다 L EDGE_WEAK_MAX_DARKNESS_L 덜 어두우며
-      크기·넓이가 작은 것 (주름·접힌 선·물자국·얼룩·종이 끝 그늘). 종이 끝 EDGE_HUG_TOUCH_MM 안에 딱 붙은 것은 진하기 가운데 값이
-      EDGE_HUG_MAX_MEDIAN_L보다 옅으면 옅은 자국으로 본다
+      크기·넓이가 작은 것 (주름·접힌 선·물자국·얼룩·종이 끝 그늘). 단, 대비가 낮은 글자처럼 생긴 것(EDGE_WEAK_TEXT_*)은 뺀다.
+      종이 끝 EDGE_HUG_TOUCH_MM 안에 딱 붙은 것은 진하기 가운데 값이 EDGE_HUG_MAX_MEDIAN_L보다 옅으면 옅은 자국으로 본다
     - 종이 끝 홈 (lab·cover_lab을 줄 때): 종이 끝 EDGE_NICK_TOUCH_MM 안에 닿고 픽셀 절반 넘게가 덮개 색인 것 (홈으로 들여다보이는 덮개)
     lab: 바로 세운 좌표의 Lab (조명을 평평하게 고친 것), cover_lab: 덮개 평균 색
     """
@@ -330,7 +338,10 @@ def remove_isolated_edge_specks(ink: np.ndarray, paper: np.ndarray, px_per_mm: f
         global_darkness = np.bincount(labels_on, weights=(paper_lightness - lightness[ink_on]).astype(np.float64), minlength=count) / np.maximum(ink_count, 1)
         faint_overall = global_darkness < EDGE_WEAK_MAX_GLOBAL_DARKNESS_L
         small_enough = (sizes < EDGE_WEAK_MAX_SIZE_MM) & (areas < EDGE_WEAK_MAX_AREA_MM2) & faint_overall
-        weak = small_enough & (dark90 < EDGE_WEAK_MAX_DARKNESS_L) & (near_edge <= EDGE_WEAK_ZONE_MM)
+        # 대비가 낮은 글자처럼 생긴 덩어리: 가운데 값이 진하고 잉크가 묶음 상자를 꽤 채우며 글자 크기 이상
+        fill = areas / np.maximum(widths * heights, 1e-6)
+        text_like = (dark50 >= EDGE_WEAK_TEXT_MIN_MEDIAN_L) & (fill >= EDGE_WEAK_TEXT_MIN_FILL) & (sizes >= EDGE_WEAK_TEXT_MIN_SIZE_MM)
+        weak = small_enough & (dark90 < EDGE_WEAK_MAX_DARKNESS_L) & (near_edge <= EDGE_WEAK_ZONE_MM) & ~text_like
         # 종이 끝에 딱 붙은 자국은 진하기 가운데 값으로 본다 (닳은 끝의 그늘·얼룩)
         weak |= small_enough & (dark50 < EDGE_HUG_MAX_MEDIAN_L) & (near_edge <= EDGE_HUG_TOUCH_MM)
         weak[0] = False
