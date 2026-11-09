@@ -28,6 +28,7 @@ import numpy as np
 
 from . import angle_selector
 from .angle_selector import AngleDecision
+from .attachments import find_protruding_attachments, split_attachment_by_paper_edge
 from .content_detector import detect_content_points
 from .crop_planner import CropPlan, RotatedFrame, make_rotated_frame, plan_crop
 from .edge_bands import extend_over_printed_bands
@@ -35,7 +36,13 @@ from .rough_edges import follow_rough_edges
 from .geometry import compose_affine, invert_affine, rotation_about, transform_points, translation
 from .image_io import LoadedImage, read_image
 from .numbering_reader import NumberingReader, NumberingResult, bottom_right_area, find_numbering
-from .search_model_choice import PRINTED_LINE_MIN_SIDES, choose_search_model, outlines_agree, printed_line_boundary_sides
+from .search_model_choice import (
+    PRINTED_LINE_MIN_SIDES,
+    choose_search_model,
+    colored_line_boundary_sides,
+    outlines_agree,
+    printed_line_boundary_sides,
+)
 from .first_search_model import PaperDetection, run_first_search
 from .settings import STATUS_DONE, STATUS_ERROR, STATUS_REVIEW, Settings
 
@@ -44,7 +51,8 @@ from .settings import STATUS_DONE, STATUS_ERROR, STATUS_REVIEW, Settings
 # (그림자·옅은 그림자는 1.7mm 이상, 보통 종이 끝의 흐린 경계는 0.2~0.6mm. 합성 이미지 측정)
 TRANSITION_BAND_MIN_MM = 0.8
 
-# 접히거나 찢어져 없어진 모서리로 보는 빈 곳의 조건 (요구사항 2026-11-01: 그 자리를 종이로 채워 계산해, 빈 종이를 잘라 내지 않는다)
+# 접히거나 찢어져 없어진 모서리로 보는 빈 곳의 조건 (요구사항 2026-11-01: 그 자리를 종이로 채워 계산해 빈 종이를 잘라 내지 않는다.
+# 2026-11-08 확인: 모서리 세모 덮개는 남아도 된다. 변을 따라 남는 덮개 띠만 잘라 낸다 — crop_planner.edge_trim_zone)
 # - 찾은 네 변 직사각형의 꼭짓점에서 이 거리(mm) 안까지 닿아 있다
 MISSING_CORNER_REACH_MM = 3.0
 # - 직사각형 변에서 이만큼(mm) 넘게 안쪽까지 비어 있다 (휜 변·종이 끝의 흐린 경계처럼 얇게 빈 곳은 채우지 않는다)
@@ -56,6 +64,9 @@ MISSING_CORNER_MAX_SIDE_RATIO = 0.45
 #    완료로 내던 것이 드러났다. 그림자·검은 띠는 얇거나 네모꼴이다)
 FLAP_SIDE_MIN_DEPTH_MM = 12.0
 FLAP_SIDE_MAX_FILL_RATIO = 0.7
+# 세모꼴은 감싸는 상자의 이 비율 이상을 채운다 (봉투 합성 12장의 덮개 옆 빈 곳 0.46~0.51).
+# 찢긴 변을 따라 가늘고 길게 빈 곳(2026-11-08 실제 찢긴 신문 0.09)은 덮개 옆이 아니다
+FLAP_SIDE_MIN_FILL_RATIO = 0.3
 # 뾰족한 덮개 끝을 변으로 쓴 꼭짓점은 이미지 끝에서 이만큼(mm) 넘게 안쪽이어야 채운다 (이미지 끝에 걸린 문서와 구별)
 FLAP_CORNER_IMAGE_MARGIN_MM = 2.0
 
@@ -234,7 +245,7 @@ def corner_inside_image(corner: np.ndarray, shape: tuple, margin_px: float) -> b
 
 
 def is_triangle_like(upright_points: np.ndarray) -> bool:
-    """빈 곳(바로 세운 좌표의 픽셀들)이 감싸는 상자의 FLAP_SIDE_MAX_FILL_RATIO 이하만 차지하는 세모꼴인지.
+    """빈 곳(바로 세운 좌표의 픽셀들)이 감싸는 상자의 FLAP_SIDE_MIN_FILL_RATIO 이상, FLAP_SIDE_MAX_FILL_RATIO 이하를 차지하는 세모꼴인지.
 
     변에서 얇게(2mm 안) 빈 픽셀은 빼고 받는다. 변을 따라 붙은 1~2픽셀 틈이 네모꼴 빈 곳(그림자 등)의 감싸는 상자를
     늘려 세모꼴처럼 보이게 하지 않도록.
@@ -243,15 +254,13 @@ def is_triangle_like(upright_points: np.ndarray) -> bool:
     if len(upright_points) == 0:
         return False
     box_area = max((np.ptp(upright_points[:, 0]) + 1) * (np.ptp(upright_points[:, 1]) + 1), 1.0)
-    return len(upright_points) <= FLAP_SIDE_MAX_FILL_RATIO * box_area
+    return FLAP_SIDE_MIN_FILL_RATIO * box_area <= len(upright_points) <= FLAP_SIDE_MAX_FILL_RATIO * box_area
 
 
-def fill_missing_corners(detection: PaperDetection, paper_angle_deg: float, px_per_mm: float) -> tuple:
-    """찾은 네 변 직사각형 안에서 모서리 쪽이 비어 있으면(접히거나 찢어져 없어진 모서리) 그 자리를 종이로 채운 마스크를 만든다.
+def find_missing_corners(detection: PaperDetection, paper_angle_deg: float, px_per_mm: float) -> tuple:
+    """찾은 네 변 직사각형 안에서 모서리 쪽이 비어 있는 곳(접히거나 찢어져 없어진 모서리, 펼친 봉투 덮개 옆)을 찾는다.
 
-    자르기 계산에 이 마스크를 쓰면, 없어진 모서리 여백을 줄이려고 반대쪽 빈 종이를 잘라 들어가지 않고
-    종이 전체를 남긴 채 자른다 (없어진 모서리 자리는 여백으로 남는다).
-    돌려주는 값: (채운 종이 마스크, 채운 모서리 수)
+    돌려주는 값: (빈 곳 마스크(bool), 펼친 봉투 덮개 옆 빈 곳인지) 목록 — 빈 곳이 없으면 []
     """
     from .first_search_model import polygon_to_mask
 
@@ -260,7 +269,7 @@ def fill_missing_corners(detection: PaperDetection, paper_angle_deg: float, px_p
     missing = cv2.bitwise_and(polygon_to_mask(quad, paper.shape), cv2.bitwise_not(paper))
     # CASE: 직사각형 안에 빈 곳이 없음
     if not missing.any():
-        return paper, 0
+        return []
     frame = make_rotated_frame(paper.shape, paper_angle_deg)
     upright_quad = transform_points(frame.matrix, quad)
     side_width = float(np.ptp(upright_quad[:, 0]))
@@ -269,8 +278,7 @@ def fill_missing_corners(detection: PaperDetection, paper_angle_deg: float, px_p
     inside_quad = polygon_to_mask(quad, paper.shape)
     depth_map = cv2.distanceTransform(inside_quad, cv2.DIST_L2, 5) / px_per_mm
     reach_px = MISSING_CORNER_REACH_MM * px_per_mm
-    filled = paper.copy()
-    filled_count = 0
+    corners = []
     # 꼭짓점 순서(위왼쪽, 위오른쪽, 아래오른쪽, 아래왼쪽)마다 그 꼭짓점에서 만나는 두 변
     corner_sides = (("top", "left"), ("top", "right"), ("bottom", "right"), ("bottom", "left"))
     count, labels, stats, _ = cv2.connectedComponentsWithStats((missing > 0).astype(np.uint8), connectivity=8)
@@ -280,33 +288,44 @@ def fill_missing_corners(detection: PaperDetection, paper_angle_deg: float, px_p
         points = np.stack([xs, ys], axis=1).astype(np.float64)
         corner_distances = [float(np.min(np.linalg.norm(points - corner, axis=1))) for corner in quad]
         nearest_corner = int(np.argmin(corner_distances))
-        # CASE: 꼭짓점 가까이에 닿지 않음 (변 가운데의 홈·구멍 등) → 채우지 않는다
+        # CASE: 꼭짓점 가까이에 닿지 않음 (변 가운데의 홈·구멍 등) → 모서리가 아니다
         if corner_distances[nearest_corner] > reach_px:
             continue
-        # CASE: 얇게 빈 곳 (휜 변·흐린 경계) → 채우지 않는다
+        # CASE: 얇게 빈 곳 (휜 변·흐린 경계) → 모서리가 아니다
         if float(depth_map[part].max()) < MISSING_CORNER_MIN_DEPTH_MM:
             continue
         upright = transform_points(frame.matrix, points)
         long_along_side = np.ptp(upright[:, 0]) > side_width * MISSING_CORNER_MAX_SIDE_RATIO or np.ptp(upright[:, 1]) > side_height * MISSING_CORNER_MAX_SIDE_RATIO
-        flap_side = float(depth_map[part].max()) >= FLAP_SIDE_MIN_DEPTH_MM and is_triangle_like(
-            upright[depth_map[ys, xs] >= MISSING_CORNER_MIN_DEPTH_MM])
+        triangle = is_triangle_like(upright[depth_map[ys, xs] >= MISSING_CORNER_MIN_DEPTH_MM])
+        deep_triangle = float(depth_map[part].max()) >= FLAP_SIDE_MIN_DEPTH_MM and triangle
         corner_valid = all(detection.sides.get(side) is not None and detection.sides[side].valid for side in corner_sides[nearest_corner])
-        # CASE: 그 꼭짓점에서 만나는 변이 울퉁불퉁한 변 → 빈 곳은 종이 끝이 들어간 곳이라 채우지 않는다 (요구사항 2026-11-07: 덮개를 줄인다)
+        # CASE: 그 꼭짓점에서 만나는 변이 울퉁불퉁한 변 → 빈 곳은 종이 끝이 들어간 곳이라 모서리로 보지 않는다 (요구사항 2026-11-07: 덮개를 줄인다)
         if any(side in detection.rough_sides for side in corner_sides[nearest_corner]):
             continue
         # CASE: 그 꼭짓점에서 만나는 두 변 중 하나라도 곧은 변으로 찾지 못함 (문서가 이미지 끝에 걸려 그 변을 이미지 끝으로 대신한 경우 등)
-        #       → 꼭짓점 위치를 믿을 수 없고, 빈 곳이 이미지 끝과 종이 사이의 여백일 수 있어 채우지 않는다.
-        #       단, 뾰족한 덮개 옆 빈 곳이고 그 꼭짓점이 이미지 안쪽(이미지 끝에서 2mm 넘게)이면 덮개 끝을 변으로 쓴 것이라 채운다
-        if not corner_valid and not (flap_side and corner_inside_image(quad[nearest_corner], paper.shape, FLAP_CORNER_IMAGE_MARGIN_MM * px_per_mm)):
+        #       → 꼭짓점 위치를 믿을 수 없고, 빈 곳이 이미지 끝과 종이 사이의 여백일 수 있어 모서리로 보지 않는다.
+        #       단, 뾰족한 덮개 옆 빈 곳이고 그 꼭짓점이 이미지 안쪽(이미지 끝에서 2mm 넘게)이면 덮개 끝을 변으로 쓴 것이라 모서리로 본다
+        if not corner_valid and not (deep_triangle and corner_inside_image(quad[nearest_corner], paper.shape, FLAP_CORNER_IMAGE_MARGIN_MM * px_per_mm)):
             continue
         # CASE: 한 변을 따라 길게 빈 곳인데 펼친 봉투 덮개 옆처럼 깊은 세모꼴이 아님 (종이 위 그림자·이미지 끝 검은 띠 등)
-        # → 모서리가 없어진 것이 아니므로 채우지 않는다
-        if long_along_side and not flap_side:
+        # → 모서리가 없어진 것이 아니다
+        if long_along_side and not deep_triangle:
             continue
-        # CASE: 접히거나 찢어져 없어진 모서리 → 종이로 채운다
+        # CASE: 접히거나 찢어져 없어진 모서리, 또는 펼친 봉투 덮개 옆 빈 곳 (한 변을 따라 길고 깊은 세모꼴)
+        corners.append((part, bool(long_along_side and deep_triangle)))
+    return corners
+
+
+def fill_missing_corners(detection: PaperDetection, paper_angle_deg: float, px_per_mm: float) -> tuple:
+    """찾은 네 변 직사각형 안에서 모서리 쪽이 비어 있으면(접히거나 찢어져 없어진 모서리) 그 자리를 모두 종이로 채운 마스크를 만든다.
+
+    돌려주는 값: (채운 종이 마스크, 채운 모서리 수, 펼친 봉투 덮개 옆 빈 곳을 채웠는지)
+    """
+    corners = find_missing_corners(detection, paper_angle_deg, px_per_mm)
+    filled = detection.paper_mask.copy()
+    for part, _ in corners:
         filled[part] = 255
-        filled_count += 1
-    return filled, filled_count
+    return filled, len(corners), any(flap_side for _, flap_side in corners)
 
 
 def margin_depth_mm(
@@ -427,12 +446,14 @@ def decide_status(
     main_corner_hidden_ratio: float = 0.0,
     margin_mm: float = 0.0,
     printed_line_sides: list | None = None,
+    colored_line_sides: list | None = None,
 ) -> None:
     """검수가 필요한 사유를 모아 결과 분류를 정한다.
 
     margin_mm: 결과에 남은 여백 중 찾은 문서 바깥까지 잘라 생긴 여백의 깊이 (margin_outside_paper_mm).
         문서 변으로 기울기를 정하지 못했으면 결과의 모든 여백 깊이
     printed_line_sides: 종이와 여백 색이 거의 같은 문서에서, 찾은 변 바로 바깥 선이 인쇄된 선(글자만큼 진함)인 변 이름들
+    colored_line_sides: 찾은 변 바로 바깥 선이 색을 띤 인쇄 선(붉은 괘선 테두리 등)이고 그 너머가 다시 종이 밝기인 변 이름들
     """
     reasons = []
     # CASE: 2장이 겹쳐 스캔된 것으로 보임
@@ -474,6 +495,10 @@ def decide_status(
     if printed_line_sides and len(printed_line_sides) >= PRINTED_LINE_MIN_SIDES:
         names = ", ".join(angle_selector.SIDE_NAMES_KO[side] for side in printed_line_sides)
         reasons.append(f"종이 끝으로 찾은 선이 인쇄된 테두리 선일 수 있음 ({names} 변) - 종이와 여백 색이 거의 같아 진짜 종이 끝은 더 바깥일 수 있음")
+    # CASE: 한 변이라도 경계선이 색을 띤 인쇄 선이고 그 너머가 다시 종이 밝기 (그림자는 색을 띠지 않는다) → 진짜 종이 끝은 더 바깥일 수 있다
+    elif colored_line_sides:
+        names = ", ".join(angle_selector.SIDE_NAMES_KO[side] for side in colored_line_sides)
+        reasons.append(f"종이 끝으로 찾은 선이 색 인쇄 선(괘선 테두리 등)일 수 있음 ({names} 변) - 그 너머도 종이와 같은 밝기라 진짜 종이 끝은 더 바깥일 수 있음")
     # CASE: 네 변으로 만든 문서 모양이 비정상
     if not detection.shape_reliable:
         reasons.append("문서 모양 인식 불확실 (변을 제대로 찾지 못함)")
@@ -559,10 +584,18 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     numbering = read_numbering(reader, full_bgr, mapping, detection.paper_mask, decision.angle_deg, work_px_per_mm, settings) or numbering
 
     # 6. 글자 영역
+    # 종이 끝을 넘어 튀어나온 부착물(포스트잇 등)을 찾아, 그 위 손글씨는 글자로 보지 않는다 (요구사항 R1-4, 2026-11-08)
+    corrected_lab = detection.corrected_lab(work_bgr)
+    attachment_mask, attachment_count = find_protruding_attachments(
+        corrected_lab, detection.paper_mask, detection.paper_lab, detection.background.mean_lab, work_px_per_mm, detection.component_mask
+    )
+    # CASE: 부착물을 찾음 → 결과 '참고'에 남긴다
+    if attachment_count:
+        result.notes.append(f"종이 밖으로 튀어나온 포스트잇 같은 부착물 {attachment_count}개: 그 위 글씨는 문서 내용으로 보지 않음")
     # 울퉁불퉁한 변의 종이 끝 띠에서는 덮개에 닿은 잉크(덮개 사이로 튀어나온 가는 종이 이빨)를 글자로 보지 않는다
     content_points = detect_content_points(
         work_bgr, detection.paper_mask, detection.edge_band_masks, decision.angle_deg, work_px_per_mm, detection.component_mask,
-        detection.paper_lab, detection.corrected_lab(work_bgr), detection.rough_zone_mask,
+        detection.paper_lab, corrected_lab, detection.rough_zone_mask, attachment_mask, detection.background.mean_lab,
     )
 
     # 7. 자를 영역
@@ -571,16 +604,34 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
         angle_selector.BASIS_SHADOW, angle_selector.BASIS_PARALLEL, angle_selector.BASIS_ADJACENT, angle_selector.BASIS_SECOND_SEARCH
     )
     crop_paper_mask = detection.paper_mask
-    # CASE: 외곽을 믿을 수 있음 → 접히거나 찢어져 없어진 모서리는 종이로 채워 계산한다 (빈 종이를 잘라 내지 않도록)
+    # 변을 따라 남는 덮개 띠를 잘라 낼 깊이 (요구사항 R3-16). 펼친 봉투는 덮개 끝까지 남겨야 해(R3-10) 아래에서 0으로 바꾼다
+    trim_max_mm = settings.edge_trim_max_mm
+    # CASE: 외곽을 믿을 수 있음 → 접히거나 찢어져 없어진 모서리는 종이로 채워 계산한다
+    # (요구사항 R3-9: 빈 종이를 잘라 내지 않고 종이 전체를 남긴다. 2026-11-08 확인: 모서리 세모 덮개는 남아도 된다)
     if outline_trusted:
-        crop_paper_mask, filled_corners = fill_missing_corners(detection, decision.angle_deg, work_px_per_mm)
+        crop_paper_mask, filled_corners, open_flap = fill_missing_corners(detection, decision.angle_deg, work_px_per_mm)
+        # CASE: 펼친 봉투 덮개 옆 빈 곳을 채움 → 덮개 띠 잘라 내기를 하지 않는다. 채운 뒤에도 덮개 끝 쪽 변에 비스듬한 쐐기가 남아,
+        # 그 쐐기를 덮개 띠로 보고 덮개 끝을 0.5~1.6mm 깎았다 (2026-11-09 전체 회귀·Windows 사전 테스트 59번: 요구사항 R3-10 위반)
+        if open_flap:
+            trim_max_mm = 0.0
         # CASE: 2차 탐색 모델로 찾았고 1차 탐색 모델도 같은 외곽을 찾음 → 2차 탐색 모델의 종이 모양은 이미 사각형 전체라 채울 곳이 없으므로,
         # 1차 탐색 모델이 찾은 빈 모서리 수로 알린다 (자르기에는 2차 탐색 모델의 사각형을 쓴다)
         if detection.found_by_second_search and outlines_agree(first_detection, detection):
-            _, filled_corners = fill_missing_corners(replace(first_detection, rough_sides=detection.rough_sides), decision.angle_deg, work_px_per_mm)
+            _, filled_corners, _ = fill_missing_corners(replace(first_detection, rough_sides=detection.rough_sides), decision.angle_deg, work_px_per_mm)
         # CASE: 채운 모서리가 있음 → 결과 '참고'에 남긴다
         if filled_corners:
             result.notes.append(f"접히거나 찢어진 모서리 {filled_corners}곳: 종이 전체를 남기고 그 자리 여백은 그대로 둠")
+    # CASE: 종이 끝을 넘어 튀어나온 부착물이 있음 → 실제 종이 끝 바깥 부분은 종이가 아니고, 안쪽 부분은 포스트잇에 가려진 종이다
+    # (찾은 종이 모양이 포스트잇 바깥 끝까지 넓어진 경우에도 튀어나온 부분은 잘라 낸다, 요구사항 R1-4.
+    #  포스트잇 색이 종이에서 빠져 생긴 빈 자리를 덮개로 보고 종이를 잘라 들어가지 않도록 종이로 채운다)
+    if attachment_mask is not None:
+        attachment_outside, attachment_inside = split_attachment_by_paper_edge(attachment_mask, crop_paper_mask, decision.angle_deg, work_px_per_mm)
+        # CASE: 종이 끝 바깥 부분이 있음 → 그 자리는 종이에서 뺀다
+        if attachment_outside is not None:
+            crop_paper_mask = cv2.bitwise_and(crop_paper_mask, cv2.bitwise_not(attachment_outside))
+        # CASE: 종이 끝 안쪽 부분이 있음 → 그 자리는 종이로 채운다
+        if attachment_inside is not None:
+            crop_paper_mask = cv2.bitwise_or(crop_paper_mask, attachment_inside)
     plan = plan_crop(
         crop_paper_mask,
         content_points,
@@ -591,6 +642,7 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
         settings.angle_search_range_deg,
         settings.angle_search_step_deg,
         shadow_band_mask(detection),
+        trim_max_mm,
     )
 
     # 8. 원본에서 한 번만 회전·자르기
@@ -634,8 +686,11 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     # CASE: 종이와 여백 색 차이 점수가 검수 기준보다 작음(흰 덮개 위 흰 종이 등) → 경계선으로 찾은 변이 인쇄된 테두리 선인지 본다
     if detection.background.paper_score < settings.low_contrast_review_score:
         printed_sides = printed_line_boundary_sides(detection, work_bgr, work_px_per_mm)
+    # 경계선으로 찾은 변이 색을 띤 인쇄 선인지는 늘 본다 (2차 탐색 모델이 붉은 괘선 테두리까지를 확실한 사각형으로 잡기도 한다.
+    # 종이와 덮개 색이 다르면 '선 너머가 다시 종이 밝기' 조건에서 걸러진다)
+    colored_sides = colored_line_boundary_sides(detection, work_bgr, work_px_per_mm)
     decide_status(result, detection, decision, numbering, settings, paper_area_ratio, off_paper_ratio, main_corner_hidden_ratio, margin_mm,
-                  printed_sides)
+                  printed_sides, colored_sides)
     result.elapsed_sec = time.perf_counter() - started
     return result
 

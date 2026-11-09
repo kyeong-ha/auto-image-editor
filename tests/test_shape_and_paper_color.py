@@ -112,7 +112,8 @@ def intact_rectangle_kept(result, truth, px_per_mm: float) -> float:
     SampleOptions(angle_deg=2.8, dog_ear=True, dog_ear_corner="top_left", dog_ear_size_mm=22, paper_color_name="white", background_color_name="mid_gray"),
 ], ids=["왼쪽아래_25mm", "왼쪽위_22mm"])
 def test_large_dog_ear_keeps_whole_paper(options, tmp_path, reader):
-    """크게 접힌 모서리: 귀퉁이 여백을 줄이려고 빈 종이를 잘라 내지 않는다 (원래 직사각형이 1mm 넘게 잘리지 않음)."""
+    """크게 접힌 모서리: 귀퉁이 여백을 줄이려고 빈 종이를 잘라 내지 않는다 (원래 직사각형이 1mm 넘게 잘리지 않음).
+    2026-11-08 확인: 모서리 세모 덮개는 남아도 된다 (변을 따라 남는 덮개 띠만 잘라 낸다)."""
     result, truth, px_per_mm = process_sample(options, 1065, tmp_path, reader)
     assert result.status == STATUS_DONE
     assert intact_rectangle_kept(result, truth, px_per_mm) < 1.0
@@ -168,11 +169,12 @@ def test_open_envelope_flap_sides_are_filled():
         return SimpleNamespace(paper_mask=mask, quad=quad, sides=sides, rough_sides=())
 
     # 덮개 끝이 이미지 안쪽 (위 끝에서 50px ≈ 8.5mm) → 양옆 두 빈 곳을 채운다
-    filled, count = fill_missing_corners(detection_for(50, 350), 0.0, PX_PER_MM)
+    filled, count, open_flap = fill_missing_corners(detection_for(50, 350), 0.0, PX_PER_MM)
     assert count == 2
+    assert open_flap  # 한 변을 따라 길고 깊은 세모꼴 → 펼친 봉투 덮개 옆 (덮개 띠 잘라 내기를 하지 않는다)
     assert filled[120, 200] == 255 and filled[120, 700] == 255
     # 덮개 끝이 이미지 위 끝에 닿음 (꼭짓점을 믿을 수 없다) → 채우지 않는다
-    _, count = fill_missing_corners(detection_for(0, 300), 0.0, PX_PER_MM)
+    _, count, _ = fill_missing_corners(detection_for(0, 300), 0.0, PX_PER_MM)
     assert count == 0
 
     # 오른쪽 변을 따라 길게 빈 네모꼴 (종이 위 그림자 등) → 채우지 않는다.
@@ -182,5 +184,44 @@ def test_open_envelope_flap_sides_are_filled():
     mask[100:700, 650:750] = 0
     quad = np.array([[150, 100], [750, 100], [750, 900], [150, 900]], dtype=np.float64)
     sides = {name: SimpleNamespace(valid=True) for name in ("top", "right", "bottom", "left")}
-    _, count = fill_missing_corners(SimpleNamespace(paper_mask=mask, quad=quad, sides=sides, rough_sides=()), 0.0, PX_PER_MM)
+    _, count, _ = fill_missing_corners(SimpleNamespace(paper_mask=mask, quad=quad, sides=sides, rough_sides=()), 0.0, PX_PER_MM)
     assert count == 0
+
+
+def test_thin_strip_along_torn_side_is_not_a_corner():
+    """찢긴 변을 따라 가늘고 길게 빈 곳은 깊은 곳이 12mm를 넘어도 세모꼴(감싸는 상자의 30% 이상)이 아니라 없어진 모서리로 채우지 않는다
+    (2026-11-08 실제 찢긴 신문: 왼쪽 변 빈 곳이 상자의 9%인데 펼친 봉투 덮개 옆으로 보고 모두 채워 덮개가 통째로 남았다. 직접 만든 마스크)."""
+    from types import SimpleNamespace
+
+    import cv2
+
+    from auto_image_editor.pipeline import fill_missing_corners
+
+    mask = np.zeros((1000, 900), dtype=np.uint8)
+    mask[100:900, 150:750] = 255
+    # 위왼쪽 꼭짓점에서 왼쪽 변을 따라 600px: 얕게(8px) 비고, 군데군데 좁고 깊게(90px ≈ 15mm) 찢긴 곳
+    mask[100:700, 150:158] = 0
+    for top in range(140, 660, 130):
+        cv2.fillPoly(mask, [np.array([[158, top], [240, top + 12], [158, top + 24]], dtype=np.int32)], 0)
+    quad = np.array([[150, 100], [750, 100], [750, 900], [150, 900]], dtype=np.float64)
+    sides = {name: SimpleNamespace(valid=True) for name in ("top", "right", "bottom", "left")}
+    _, count, _ = fill_missing_corners(SimpleNamespace(paper_mask=mask, quad=quad, sides=sides, rough_sides=()), 0.0, PX_PER_MM)
+    assert count == 0
+
+
+def test_dog_ear_corner_is_not_an_open_envelope_flap():
+    """접힌 모서리(꼭짓점의 작은 세모)는 채우되 펼친 봉투 덮개 옆으로 보지 않아, 덮개 띠 잘라 내기를 그대로 쓴다 (직접 만든 마스크)."""
+    from types import SimpleNamespace
+
+    import cv2
+
+    from auto_image_editor.pipeline import fill_missing_corners
+
+    mask = np.zeros((1000, 900), dtype=np.uint8)
+    mask[100:900, 150:750] = 255
+    cv2.fillPoly(mask, [np.array([[150, 100], [300, 100], [150, 250]], dtype=np.int32)], 0)  # 위왼쪽 모서리 25mm 세모
+    quad = np.array([[150, 100], [750, 100], [750, 900], [150, 900]], dtype=np.float64)
+    sides = {name: SimpleNamespace(valid=True) for name in ("top", "right", "bottom", "left")}
+    filled, count, open_flap = fill_missing_corners(SimpleNamespace(paper_mask=mask, quad=quad, sides=sides, rough_sides=()), 0.0, PX_PER_MM)
+    assert count == 1 and filled[120, 170] == 255
+    assert not open_flap

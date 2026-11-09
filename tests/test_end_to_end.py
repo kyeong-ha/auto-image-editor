@@ -10,7 +10,15 @@ from auto_image_editor.image_io import read_image
 from auto_image_editor.numbering_reader import NumberingReader
 from auto_image_editor.pipeline import process_loaded
 from auto_image_editor.settings import STATUS_DONE, STATUS_REVIEW, Settings
-from tools.make_synthetic import SampleOptions, generate_sample, make_mino, random_hard_options, random_varied_options, save_sample
+from tools.make_synthetic import (
+    SampleOptions,
+    generate_sample,
+    make_mino,
+    random_hard_options,
+    random_real_like_options,
+    random_varied_options,
+    save_sample,
+)
 
 CASES = {
     "기본": SampleOptions(angle_deg=3.0, paper_color_name="white", background_color_name="mid_gray", edge_text=True),
@@ -231,3 +239,35 @@ def test_numbering_outside_bottom_right_is_not_found(tmp_path, reader):
     assert result.status == STATUS_REVIEW, result.reasons
     assert result.numbering != truth["numbering"]["text"]
     assert any("넘버링" in reason for reason in result.reasons), result.reasons
+
+
+def test_red_ruled_frame_taken_as_paper_edge_goes_to_review(tmp_path, reader):
+    """흰 덮개 위 흰 종이의 붉은 괘선 테두리(종이 끝 1.5~3mm 안)를 종이 끝으로 잡으면, 색 인쇄 선이라 검수필요로 보낸다 (2026-11-08).
+
+    그림자는 색을 띠지 않으므로, 찾은 변 바로 바깥 선이 뚜렷이 붉고 그 너머가 다시 종이 밝기면 진짜 종이 끝은 더 바깥이다.
+    (실제 스캔 같은 세트 시드 931의 3번째 장면: 고치기 전에는 왼쪽 종이 끝의 잘린 붉은 글자를 자른 채 완료였다)
+    """
+    seed = 931 * 100000 + 2
+    options = random_real_like_options(2, random.Random(seed))
+    image, truth = generate_sample(options, seed)
+    path = tmp_path / "붉은괘선.jpg"
+    save_sample(image, truth, path, options.jpeg_quality)
+    result = process_loaded(read_image(path, 300), Settings(), reader, path)
+    assert result.status == STATUS_REVIEW, (result.reasons, result.notes)
+    assert any("색 인쇄 선" in reason for reason in result.reasons), result.reasons
+
+
+def test_handwriting_on_post_it_tab_does_not_widen_crop(tmp_path, reader):
+    """종이 끝을 넘어 붙은 작은 포스트잇의 분류 표시 손글씨(Ex-7 등)는 문서 내용이 아니라, 자르기를 종이 밖으로 넓히지 않는다 (요구사항 R1-4)."""
+    seed = 932 * 100000 + 30
+    options = random_real_like_options(30, random.Random(seed))
+    image, truth = generate_sample(options, seed)
+    path = tmp_path / "포스트잇.jpg"
+    save_sample(image, truth, path, options.jpeg_quality)
+    result = process_loaded(read_image(path, 300), Settings(), reader, path)
+    assert any("부착물" in note for note in result.notes), result.notes
+    # 결과 크기가 실제 종이 크기와 1.5mm 안으로 같다 (포스트잇 쪽 덮개를 남기지 않음)
+    width, height = result.geometry["output_size"]
+    px_per_mm = 300 / 25.4
+    paper_w, paper_h = options.paper_size_mm
+    assert abs(width / px_per_mm - paper_w) <= 1.5 and abs(height / px_per_mm - paper_h) <= 1.5, (width / px_per_mm, height / px_per_mm, options.paper_size_mm)
