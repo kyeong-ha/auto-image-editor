@@ -219,6 +219,11 @@ EDGE_WEAK_MAX_GLOBAL_DARKNESS_L = 25.0
 EDGE_WEAK_TEXT_MIN_MEDIAN_L = 10.0
 EDGE_WEAK_TEXT_MIN_FILL = 0.28
 EDGE_WEAK_TEXT_MIN_SIZE_MM = 2.0
+# 옅은 자국이라도 가장 가까운 종이 끝과 직각으로 뻗은 가늘고 곧은 선 조각(이 길이(mm) 이상, 길이가 두께의 이 배 이상)은 괘선·표 선의 끝으로 보고
+# 지우지 않는다 (2026-11-09 전체 회귀: 사다리꼴 문서에서 왼쪽·오른쪽 끝 가까이의 가로 괘선 조각이 150dpi 작업 이미지에서 흐려져
+# L 1~6으로 잡혀 옅은 자국으로 지워졌고, 비스듬한 변에 맞춰 자르며 괘선 끝을 최대 4mm 잘랐다. 종이 끝을 따라 생기는 그늘·주름은 끝과 나란하다)
+EDGE_WEAK_LINE_MIN_LENGTH_MM = 3.0
+EDGE_WEAK_LINE_MIN_ASPECT = 6.0
 # 종이 끝을 따라 길게 이어진 옅은 그늘 띠 (2026-11-08 실제 스캔 8번: 복사할 때 생긴 종이 아래 끝 그늘 띠가 내용으로 잡혀,
 # 기운 아래 변을 따라 덮개 띠가 1.5mm 남았다). 종이 끝에서 이 거리(mm) 안의 잉크를 1mm 닫아 묶은 덩어리가 변 방향으로 이 길이(mm) 넘게 이어지고,
 # 종이 끝에서 이 거리(mm) 안에 닿으며, 진하기(주변 종이보다 어두운 L)가 가운데 값·90% 모두 이보다 옅으면 내용으로 보지 않는다.
@@ -266,7 +271,8 @@ def remove_isolated_edge_specks(ink: np.ndarray, paper: np.ndarray, px_per_mm: f
     - 옅은 자국 (lab을 줄 때): 종이 끝 EDGE_WEAK_ZONE_MM 안에 닿고, 가장 진한 쪽도 주변 종이보다 L EDGE_WEAK_MAX_DARKNESS_L 덜 어두우며
       크기·넓이가 작은 것 (주름·접힌 선·물자국·얼룩·종이 끝 그늘). 단, 대비가 낮은 글자처럼 생긴 것(EDGE_WEAK_TEXT_*)은 뺀다.
       종이 끝 EDGE_HUG_TOUCH_MM 안에 딱 붙은 것은 진하기 가운데 값이 EDGE_HUG_MAX_MEDIAN_L보다 옅으면 옅은 자국으로 본다
-    - 종이 끝 홈 (lab·cover_lab을 줄 때): 종이 끝 EDGE_NICK_TOUCH_MM 안에 닿고 픽셀 절반 넘게가 덮개 색인 것 (홈으로 들여다보이는 덮개)
+      종이 끝과 직각으로 뻗은 가늘고 곧은 선 조각(EDGE_WEAK_LINE_*, 괘선·표 선의 끝)도 옅은 자국으로 보지 않는다.
+    - 종이 끝 홈 (lab·cover_lab을 줄 때): 종이 끝 EDGE_NICK_TOUCH_MM 안에 닿고 픽셀 절반 넘게가 덮개 색이며 잉크가 한 조각인 것 (홈으로 들여다보이는 덮개)
     lab: 바로 세운 좌표의 Lab (조명을 평평하게 고친 것), cover_lab: 덮개 평균 색
     """
     # CASE: 잉크가 없음
@@ -341,7 +347,20 @@ def remove_isolated_edge_specks(ink: np.ndarray, paper: np.ndarray, px_per_mm: f
         # 대비가 낮은 글자처럼 생긴 덩어리: 가운데 값이 진하고 잉크가 묶음 상자를 꽤 채우며 글자 크기 이상
         fill = areas / np.maximum(widths * heights, 1e-6)
         text_like = (dark50 >= EDGE_WEAK_TEXT_MIN_MEDIAN_L) & (fill >= EDGE_WEAK_TEXT_MIN_FILL) & (sizes >= EDGE_WEAK_TEXT_MIN_SIZE_MM)
-        weak = small_enough & (dark90 < EDGE_WEAK_MAX_DARKNESS_L) & (near_edge <= EDGE_WEAK_ZONE_MM) & ~text_like
+        # 종이 끝과 직각으로 뻗은 가늘고 곧은 선 조각 (괘선·표 선의 끝): 가장 가까운 종이 끝이 왼쪽·오른쪽이면 가로로, 위·아래면 세로로 길다
+        paper_rows = np.where((paper > 0).any(axis=1))[0]
+        paper_columns = np.where((paper > 0).any(axis=0))[0]
+        centers_x = stats[:, cv2.CC_STAT_LEFT] + stats[:, cv2.CC_STAT_WIDTH] / 2.0
+        centers_y = stats[:, cv2.CC_STAT_TOP] + stats[:, cv2.CC_STAT_HEIGHT] / 2.0
+        to_sides = np.stack([centers_x - paper_columns[0], paper_columns[-1] - centers_x, centers_y - paper_rows[0], paper_rows[-1] - centers_y], axis=1)
+        nearest_is_left_right = np.argmin(to_sides, axis=1) < 2
+        long_side = np.maximum(widths, heights)
+        short_side = np.maximum(np.minimum(widths, heights), 0.1)
+        thin_straight = (long_side >= EDGE_WEAK_LINE_MIN_LENGTH_MM) & (long_side >= EDGE_WEAK_LINE_MIN_ASPECT * short_side)
+        # 가장 가까운 끝이 왼쪽·오른쪽이면 가로로 긴 것, 위·아래면 세로로 긴 것이 끝과 직각이다
+        across_edge = np.where(nearest_is_left_right, widths > heights, heights > widths)
+        line_across = thin_straight & across_edge
+        weak = small_enough & (dark90 < EDGE_WEAK_MAX_DARKNESS_L) & (near_edge <= EDGE_WEAK_ZONE_MM) & ~text_like & ~line_across
         # 종이 끝에 딱 붙은 자국은 진하기 가운데 값으로 본다 (닳은 끝의 그늘·얼룩)
         weak |= small_enough & (dark50 < EDGE_HUG_MAX_MEDIAN_L) & (near_edge <= EDGE_HUG_TOUCH_MM)
         weak[0] = False
@@ -350,7 +369,12 @@ def remove_isolated_edge_specks(ink: np.ndarray, paper: np.ndarray, px_per_mm: f
         if cover_lab is not None:
             cover_like = (np.linalg.norm(lab - np.asarray(cover_lab, dtype=np.float32), axis=2) < EDGE_NICK_COVER_DELTA_E)[ink_on]
             cover_share = np.bincount(labels_on, weights=cover_like.astype(np.float64), minlength=count) / np.maximum(ink_count, 1)
-            nick = (cover_share > 0.5) & (near_edge <= EDGE_NICK_TOUCH_MM) & (sizes < EDGE_NICK_MAX_SIZE_MM)
+            # 덩어리마다 이어진 잉크 조각 수: 홈은 덮개가 들여다보이는 한 조각이고, 낱말은 글자 여러 조각이다
+            # (2026-11-09 전체 회귀: 위 그림자 아래 진한 낱말 "ad"가 덮개 색과 비슷해 홈으로 지워져 1.7mm 잘렸다)
+            _, piece_labels = cv2.connectedComponents(ink, connectivity=8)
+            group_piece_pairs = np.unique(np.stack([labels_on, piece_labels[ink_on]], axis=1), axis=0)
+            pieces = np.bincount(group_piece_pairs[:, 0], minlength=count)
+            nick = (cover_share > 0.5) & (near_edge <= EDGE_NICK_TOUCH_MM) & (sizes < EDGE_NICK_MAX_SIZE_MM) & (pieces == 1)
             nick[0] = False
             remove |= nick
     # CASE: 지울 덩어리가 없음
