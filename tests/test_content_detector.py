@@ -295,3 +295,45 @@ def test_faint_word_near_edge_is_not_a_faint_mark_but_faint_stain_is():
     result = remove_isolated_edge_specks(ink, paper, PX_PER_MM, lab)
     assert result[325:337, 100:137].any()
     assert not result[64:76, 100:135].any()
+
+
+def test_ruled_line_end_across_edge_is_not_a_faint_mark_but_line_along_edge_is():
+    """종이 끝 가까이의 옅은 가는 선 중, 끝과 직각으로 뻗은 것(괘선 끝)은 지우지 않고 끝과 나란한 것(그늘·주름)은 지운다
+    (2026-11-09 전체 회귀: 사다리꼴 문서의 가로 괘선 끝을 옅은 자국으로 지워 최대 4mm 잘랐다)."""
+    from auto_image_editor.content_detector import remove_isolated_edge_specks
+
+    paper = paper_with_cover()
+    lab = np.zeros((*paper.shape, 3), dtype=np.float32)
+    lab[..., 0] = 80.0
+    ink = np.zeros_like(paper)
+    ink[150:250, 120:180] = 255  # 가운데 진한 내용
+    lab[150:250, 120:180, 0] = 20.0
+    ink[300:302, 50:80] = 255  # 왼쪽 끝 1.7mm 안쪽에서 가로로 뻗은 괘선 끝 (5mm, 끝과 직각, L 75)
+    lab[300:302, 50:80, 0] = 75.0
+    ink[100:130, 50:52] = 255  # 왼쪽 끝을 따라 세로로 뻗은 그늘 (5mm, 끝과 나란함, L 75)
+    lab[100:130, 50:52, 0] = 75.0
+    result = remove_isolated_edge_specks(ink, paper, PX_PER_MM, lab)
+    assert result[300:302, 50:80].all()
+    assert not result[100:130, 50:52].any()
+
+
+def test_word_at_edge_in_cover_color_is_not_a_nick():
+    """종이 끝에 닿은 덮개 색 덩어리라도 글자 여러 조각이면(그림자 아래 진한 낱말) 종이 끝 홈으로 지우지 않고,
+    한 조각이면 홈으로 지운다 (2026-11-09 전체 회귀: 위 그림자 아래 낱말 "ad"를 홈으로 지워 1.7mm 잘랐다)."""
+    from auto_image_editor.content_detector import remove_isolated_edge_specks
+
+    paper = paper_with_cover()
+    cover = np.array([30.0, 0.0, 0.0], dtype=np.float32)
+    lab = np.zeros((*paper.shape, 3), dtype=np.float32)
+    lab[..., 0] = 85.0
+    ink = np.zeros_like(paper)
+    ink[150:250, 120:180] = 255  # 가운데 진한 내용
+    lab[150:250, 120:180, 0] = 20.0
+    for left in (100, 108):  # 위 끝(40)에 닿은 글자 두 조각 (덮개 색)
+        ink[40:52, left:left + 5] = 255
+        lab[40:52, left:left + 5] = cover
+    ink[40:50, 200:208] = 255  # 위 끝에 닿은 한 조각 (홈으로 들여다보이는 덮개)
+    lab[40:50, 200:208] = cover
+    result = remove_isolated_edge_specks(ink, paper, PX_PER_MM, lab, cover)
+    assert result[40:52, 100:113].any()
+    assert not result[40:50, 200:208].any()
