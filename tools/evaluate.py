@@ -155,7 +155,7 @@ def oracle_sides(truth: dict, loaded, settings: Settings) -> tuple:
 
     paper_polygon = truth["paper_polygon"]
     # CASE: 모서리가 접히거나 찢어진 종이 → 원래 직사각형 전체를 정답 자르기 기준으로 쓴다
-    # (요구사항 2026-11-01: 없어진 모서리 여백을 줄이려고 빈 종이를 잘라 내지 않고, 종이 전체를 남긴 채 완료가 정답)
+    # (요구사항 2026-11-01: 없어진 모서리 여백을 줄이려고 빈 종이를 잘라 내지 않고, 종이 전체를 남긴 채 완료가 정답. 2026-11-08 확인: 모서리 세모 덮개는 남아도 된다)
     if truth.get("paper_polygon_intact") is not None:
         paper_polygon = truth["paper_polygon_intact"]
     # CASE: 덮개를 펼친 봉투 → 덮개 끝까지 다 남기는 것이 정답 (요구사항 2026-11-01: 덮개 양옆의 비스듬한 빈 곳은 여백으로 남는다).
@@ -171,7 +171,9 @@ def oracle_sides(truth: dict, loaded, settings: Settings) -> tuple:
     words = np.concatenate([np.asarray(box, dtype=np.float64).reshape(-1, 2) for box in content_boxes]) if content_boxes else np.zeros((0, 2))
     content = transform_points(to_work, words) if len(words) else None
     numbering = transform_points(to_work, truth_numbering_points(truth))
-    plan = plan_crop_at_angle(paper, content, numbering, truth["paper_angle_deg"], work_px_per_mm, settings.numbering_margin_mm)
+    # 변을 따라 남는 덮개 띠(휜·기운 종이 끝, 사다리꼴, 이미지 끝 쐐기)는 내용이 없으면 잘라 낸다 (2026-11-08, 프로그램과 같은 기준)
+    plan = plan_crop_at_angle(paper, content, numbering, truth["paper_angle_deg"], work_px_per_mm, settings.numbering_margin_mm,
+                              trim_max_mm=settings.edge_trim_max_mm)
     return plan, mapping
 
 

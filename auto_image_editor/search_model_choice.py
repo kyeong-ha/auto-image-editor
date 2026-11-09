@@ -100,6 +100,13 @@ PRINTED_LINE_BEYOND_SAME_L = 5.0
 PRINTED_LINE_INSIDE_MM = 5.0
 PRINTED_LINE_MIN_INK_PIXELS = 200
 PRINTED_LINE_MIN_SIDES = 3
+# 색 인쇄 선 (2026-11-08): 찾은 변 바로 바깥 선이 종이보다 이만큼(L) 어둡고, 채도가 종이보다 이만큼 높으며(붉은 괘선·파란 테두리 등),
+# 그 너머가 다시 종이 밝기면 한 변이라도 인쇄된 선으로 본다 (그림자는 종이를 어둡게 할 뿐 색을 띠지 않는다.
+# 붉은 선은 검은 글자보다 밝아 위의 '글자만큼 진한 선' 조건에 걸리지 않는다)
+PRINTED_COLOR_LINE_MIN_DEPTH_L = 20.0
+PRINTED_COLOR_LINE_MIN_CHROMA = 20.0
+# 색 인쇄 선의 '너머가 다시 종이 밝기' 허용 차이 (흰 덮개는 흰 종이보다 4~6 밝다)
+PRINTED_COLOR_LINE_BEYOND_SAME_L = 7.0
 # 종이 끝이 모서리 너머로 이어지는 변 (2026-11-03, 미농지 + 덮개와 비슷한 색 + 고르지 않은 조명 + 이미지 끝에 걸린 변): 2차 탐색 모델의 변 S 옆의
 # 이웃 변 A를 모서리 너머(S 바깥)로 늘였을 때도 A의 안팎 색 차이가 이어지면, 종이가 S 너머까지 있는 것이라 S는 종이 끝이 아니다
 # (조명으로 어두워진 종이 여백을 덮개로 보고 글자 덩어리 끝을 변으로 잡은 경우. 진짜 모서리 너머는 덮개라 색 차이가 거의 없다).
@@ -523,28 +530,33 @@ def enclosed_by_paper(seed: np.ndarray, second_quad: np.ndarray, lab: np.ndarray
     return not np.isin(seeded, touching).any()
 
 
-def printed_line_boundary_sides(detection: PaperDetection, work_bgr: np.ndarray, px_per_mm: float) -> list:
-    """찾은 문서 변 바로 바깥(0~3mm)의 어두운 선이 그림자가 아니라 인쇄된 선(글자만큼 진함)이고, 그 너머가 다시 종이와 같은 색인 변 이름들.
+def boundary_line_profiles(detection: PaperDetection, work_bgr: np.ndarray, px_per_mm: float) -> dict | None:
+    """찾은 문서 변마다 바로 바깥(-0.5~3mm) 가장 어두운 선과 그 너머(3.5~5mm)의 밝기·채도를 잰다.
 
-    흰 덮개 위 흰 종이처럼 종이 끝이 거의 안 보이는 문서에서, 종이 끝 안쪽에 인쇄된 테두리 선(상장·증서)을 그림자 경계선으로 보고
-    그 선을 종이 끝으로 잡으면 이렇게 된다 (진짜 종이 끝은 더 바깥). 진짜 그림자는 글자보다 훨씬 옅다.
+    돌려주는 값: {"ink_lightness", "paper_lightness", "paper_chroma", "sides": 변 이름 → (선 밝기, 선 채도, 너머 밝기)}.
+    네 변 사각형이 없거나 안쪽 글자가 너무 적으면(글자 진하기를 알 수 없음) None
     """
     # CASE: 네 변 사각형이 없음
     if detection.quad is None:
-        return []
+        return None
     quad = np.asarray(detection.quad, dtype=np.float64)
     shape = work_bgr.shape[:2]
-    lightness = detection.corrected_lab(cv2.GaussianBlur(work_bgr, (0, 0), 1.0))[..., 0]
+    lab = detection.corrected_lab(cv2.GaussianBlur(work_bgr, (0, 0), 1.0))
+    lightness = lab[..., 0]
+    chroma = np.hypot(lab[..., 1], lab[..., 2])
     inside = polygon_to_mask(inset_quad_by(quad, PRINTED_LINE_INSIDE_MM * px_per_mm), shape) > 0
     ink = (find_ink(work_bgr, px_per_mm) > 0) & inside
     # CASE: 안쪽 글자가 너무 적음 → 글자 진하기를 알 수 없다
     if ink.sum() < PRINTED_LINE_MIN_INK_PIXELS:
-        return []
-    ink_lightness = float(np.median(lightness[ink]))
-    paper_lightness = float(np.median(lightness[inside & ~ink]))
+        return None
+    profiles = {
+        "ink_lightness": float(np.median(lightness[ink])),
+        "paper_lightness": float(np.median(lightness[inside & ~ink])),
+        "paper_chroma": float(np.median(chroma[inside & ~ink])),
+        "sides": {},
+    }
     center = quad.mean(axis=0)
     height, width = shape
-    names = []
     for name, (start_corner, end_corner) in CORNERS_OF_SIDE.items():
         start, end = quad[start_corner], quad[end_corner]
         direction = (end - start) / max(np.linalg.norm(end - start), 1e-9)
@@ -552,7 +564,7 @@ def printed_line_boundary_sides(detection: PaperDetection, work_bgr: np.ndarray,
         # CASE: 법선이 안쪽을 향함 → 바깥쪽으로 뒤집는다
         if normal @ ((start + end) / 2 - center) < 0:
             normal = -normal
-        line_values, beyond_values = [], []
+        line_values, line_chromas, beyond_values = [], [], []
         for fraction in np.linspace(SIDE_SAMPLE_RANGE[0], SIDE_SAMPLE_RANGE[1], 15):
             point = start + (end - start) * fraction
             line_steps = point[None, :] + normal[None, :] * np.arange(-0.5, 3.01, 0.25)[:, None] * px_per_mm
@@ -563,16 +575,52 @@ def printed_line_boundary_sides(detection: PaperDetection, work_bgr: np.ndarray,
             if columns.min() < 0 or rows.min() < 0 or columns.max() >= width or rows.max() >= height:
                 continue
             values = lightness[rows, columns]
-            line_values.append(float(values[:len(line_steps)].min()))
+            darkest = int(np.argmin(values[:len(line_steps)]))
+            line_values.append(float(values[darkest]))
+            line_chromas.append(float(chroma[rows[darkest], columns[darkest]]))
             beyond_values.append(float(np.median(values[len(line_steps):])))
         # CASE: 잴 수 있는 자리가 적음
         if len(line_values) < 8:
             continue
-        line_lightness = float(np.median(line_values))
-        beyond_lightness = float(np.median(beyond_values))
+        profiles["sides"][name] = (float(np.median(line_values)), float(np.median(line_chromas)), float(np.median(beyond_values)))
+    return profiles
+
+
+def printed_line_boundary_sides(detection: PaperDetection, work_bgr: np.ndarray, px_per_mm: float) -> list:
+    """찾은 문서 변 바로 바깥(0~3mm)의 어두운 선이 그림자가 아니라 인쇄된 선(글자만큼 진함)이고, 그 너머가 다시 종이와 같은 색인 변 이름들.
+
+    흰 덮개 위 흰 종이처럼 종이 끝이 거의 안 보이는 문서에서, 종이 끝 안쪽에 인쇄된 테두리 선(상장·증서)을 그림자 경계선으로 보고
+    그 선을 종이 끝으로 잡으면 이렇게 된다 (진짜 종이 끝은 더 바깥). 진짜 그림자는 글자보다 훨씬 옅다.
+    """
+    profiles = boundary_line_profiles(detection, work_bgr, px_per_mm)
+    # CASE: 잴 수 없음
+    if profiles is None:
+        return []
+    names = []
+    for name, (line_lightness, _, beyond_lightness) in profiles["sides"].items():
         # CASE: 변 바로 바깥 선이 글자만큼 진하고 종이보다 확실히 어두우며, 그 너머가 다시 종이 밝기 → 인쇄된 선
-        if (line_lightness <= ink_lightness + PRINTED_LINE_INK_MARGIN_L and line_lightness < paper_lightness - PRINTED_LINE_MIN_DEPTH_L
-                and abs(beyond_lightness - paper_lightness) <= PRINTED_LINE_BEYOND_SAME_L):
+        if (line_lightness <= profiles["ink_lightness"] + PRINTED_LINE_INK_MARGIN_L
+                and line_lightness < profiles["paper_lightness"] - PRINTED_LINE_MIN_DEPTH_L
+                and abs(beyond_lightness - profiles["paper_lightness"]) <= PRINTED_LINE_BEYOND_SAME_L):
+            names.append(name)
+    return names
+
+
+def colored_line_boundary_sides(detection: PaperDetection, work_bgr: np.ndarray, px_per_mm: float) -> list:
+    """찾은 문서 변 바로 바깥 선이 색을 띤 인쇄 선(붉은 괘선 테두리 등)이고, 그 너머가 다시 종이 밝기인 변 이름들.
+
+    그림자는 종이를 어둡게 할 뿐 색을 띠지 않으므로, 한 변이라도 이러면 인쇄된 선을 종이 끝으로 잡은 것이다 (진짜 종이 끝은 더 바깥).
+    """
+    profiles = boundary_line_profiles(detection, work_bgr, px_per_mm)
+    # CASE: 잴 수 없음
+    if profiles is None:
+        return []
+    names = []
+    for name, (line_lightness, line_chroma, beyond_lightness) in profiles["sides"].items():
+        # CASE: 선이 종이보다 어둡고 뚜렷이 색을 띠며, 그 너머가 다시 종이 밝기 → 색 인쇄 선
+        if (line_lightness < profiles["paper_lightness"] - PRINTED_COLOR_LINE_MIN_DEPTH_L
+                and line_chroma >= profiles["paper_chroma"] + PRINTED_COLOR_LINE_MIN_CHROMA
+                and abs(beyond_lightness - profiles["paper_lightness"]) <= PRINTED_COLOR_LINE_BEYOND_SAME_L):
             names.append(name)
     return names
 

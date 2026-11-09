@@ -58,6 +58,10 @@ KOREAN_WORDS = (
     "주소 성명 연락처 비고 합계 수량 단가 품목 납품 기한 내 반드시 제출 바랍니다 감사합니다"
 ).split()
 KOREAN_TITLES = ["회의 결과 보고서", "업무 협조 요청", "물품 납품 확인서", "예산 집행 내역", "자료 보존 기록부", "신청서"]
+# 세로 붓글씨·목판본용 한자 (--real-like 세트). 뜻이 없는 가상의 글이 되도록 흔한 글자를 섞어 쓴다
+HANJA_CHARS = "敎旨訓鍊院正武科第十五人及出身者萬曆二十七年八月初三日秋收記管理乙酉陰十二天地玄黃宇宙洪荒日月盈昃辰宿列張寒來暑往秋收冬藏"
+# 빨간 네모 도장 안 글자 (네 글자씩)
+SEAL_CHARS = ["官印信章", "文書之印", "記錄保存", "管理之章", "郡守之印"]
 
 # 종이 색 후보 (RGB): 흰색, 베이지색, 주황색, 갈색, 회색, 미농지(얇고 반투명한 연한 미색 종이)
 PAPER_COLORS = {
@@ -78,6 +82,10 @@ PAPER_COLORS = {
     "pale_pink": (246, 226, 230),
     "pale_green": (226, 242, 226),
     "pale_yellow": (248, 244, 212),
+    # 실제 스캔 같은 세트 (--real-like 세트에서만 쓴다): 한지(회갈색), 오래된 갈색 종이, 신문 용지
+    "hanji": (196, 182, 168),
+    "aged_brown": (180, 152, 122),
+    "newsprint": (232, 206, 142),
 }
 PALE_PAPER_COLOR_NAMES = ["pale_blue", "pale_pink", "pale_green", "pale_yellow"]
 
@@ -94,6 +102,8 @@ BACKGROUND_COLORS = {
     "mino_very_similar": (226, 223, 212),
     # 흰 종이와 거의 같은 흰 덮개 (--white-shadow 세트에서만 쓴다)
     "white_same": (244, 243, 238),
+    # 푸른빛 도는 밝은 회색 덮개 (--real-like 세트에서만 쓴다. 박물관 촬영 바탕처럼)
+    "cool_gray": (196, 198, 208),
 }
 
 # 봉투에 인쇄되는 글 (--envelope 세트, 가상의 이름·주소)
@@ -234,6 +244,23 @@ class SampleOptions:
     cover_gradient_style: str = ""
     rough_sides: tuple = ()  # 심하게 울퉁불퉁한 변들 (top / right / bottom / left)
     rough_amplitude_mm: float = 0.0  # 울퉁불퉁한 깊이 (가장 튀어나온 곳과 가장 들어간 곳의 차이, mm)
+    # 실제 스캔 같은 특징 (--real-like, 2026-11-08: 인터넷 실제 스캔 20장에서 본 특징). 기본값이면 아무것도 하지 않고 난수 흐름도 그대로다
+    real_like_kind: str = ""  # 어떤 실제 스캔을 본떴는지 (기록용)
+    edge_rim: bool = False  # 종이 끝 0.6~2.5mm가 갈색으로 변색 (폭이 변을 따라 들쭉날쭉, 끝으로 갈수록 진함)
+    crackle: bool = False  # 한지 균열 결 (4~10mm 칸 경계를 따라 가는 균열선이 그물처럼, 군데군데 끊김)
+    lining_mm: float = 0.0  # 종이 둘레로 보이는 흰 배접지 띠 폭 (0이면 없음. 종이 밖이라 정답 외곽에 넣지 않는다)
+    side_label: bool = False  # 배접지 오른쪽 위, 종이 밖에 붙은 소장 라벨 (작은 표와 글씨)
+    column_rules: str = ""  # 세로 괘선: red(붉은 괘선 용지, 테두리가 왼쪽 종이 끝 1.5~3mm 안) / black(목판본 겹테두리와 세로줄)
+    calligraphy_size_mm: float = 0.0  # content_style "calligraphy"(한자 세로줄)의 글자 크기 (0이면 12~22mm 무작위)
+    red_marks: bool = False  # 빨간 채점 동그라미와 위쪽 종이 끝 가까이의 빨간 손글씨 숫자
+    red_seals: int = 0  # 빨간 네모 도장 수 (첫 도장은 왼쪽 종이 끝 2~5mm 안)
+    old_tape: bool = False  # 누렇게 바랜 테이프 자국 2~3개 (위쪽 종이 끝에 걸쳐 붙음, 종이 안쪽만 보임)
+    thumbtack: bool = False  # 왼쪽 아래 모서리 가까이 꽂힌 압정
+    photo_cards: int = 0  # content_style "photo_card"(증명 카드)의 사진 칸 수
+    text_tint: str = ""  # 본문 글자 색: ""(검정·회색) / blue(파란 펜 원고)
+    resolution_loss_dpi: int = 0  # 이 해상도로 줄였다가 다시 키워 흐리게 (인터넷 저해상도 이미지처럼. 0이면 없음, 정답 좌표는 그대로)
+    postit_tab: bool = False  # 포스트잇을 작은 분류 표시 크기(15~30 × 30~40mm)로, 대부분 종이 밖으로 튀어나오게 붙임 (postit과 함께)
+    postit_label: bool = False  # 포스트잇에 "Ab-7" 같은 분류 표시를 펜으로 씀 (종이 밖으로 튀어나온 쪽에. 문서 내용이 아니다)
 
 
 @dataclass
@@ -697,6 +724,141 @@ def add_aging(paper: np.ndarray, rng: random.Random) -> np.ndarray:
     spots = cv2.GaussianBlur(spots, (0, 0), mm_to_px(0.6))
     aged += spots[..., None] * np.array([-20, -35, -55], dtype=np.float32)
     return np.clip(aged, 0, 255).astype(np.uint8)
+
+
+def low_frequency_noise(width: int, height: int, cell_px: float, rng: random.Random) -> np.ndarray:
+    """cell_px 크기로 천천히 바뀌는 0~1 무늬를 만든다 (변색 폭·끊김처럼 고르지 않은 변화용)."""
+    columns = max(2, int(width / cell_px) + 2)
+    rows = max(2, int(height / cell_px) + 2)
+    grid = np.array([[rng.random() for _ in range(columns)] for _ in range(rows)], dtype=np.float32)
+    return np.clip(cv2.resize(grid, (width, height), interpolation=cv2.INTER_CUBIC), 0, 1)
+
+
+def add_edge_rim(paper: np.ndarray, alpha: np.ndarray, rng: random.Random) -> np.ndarray:
+    """종이 끝을 갈색으로 변색시킨다 (실제 오래된 종이: 끝에서 0.6~2.5mm, 폭이 변을 따라 들쭉날쭉하고 끝으로 갈수록 진함).
+
+    alpha: 종이 모양 (255 = 종이). 종이 이미지 테두리 밖도 종이 끝으로 보도록 한 칸 둘레를 0으로 둘러 거리를 잰다
+    """
+    height, width = paper.shape[:2]
+    padded = cv2.copyMakeBorder((alpha > 0).astype(np.uint8), 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+    distance = cv2.distanceTransform(padded, cv2.DIST_L2, 5)[1:-1, 1:-1]
+    rim_width = mm_to_px(0.6) + low_frequency_noise(width, height, mm_to_px(rng.uniform(12, 30)), rng) * mm_to_px(rng.uniform(1.0, 1.9))
+    rim = np.clip(1 - distance / rim_width, 0, 1) ** 1.4
+    # 변색이 고르지 않게 잔 무늬를 곱한다
+    rim *= 0.65 + 0.35 * low_frequency_noise(width, height, mm_to_px(2.0), rng)
+    strength = rng.uniform(0.2, 0.38)
+    # RGB: 파랑이 가장 많이 빠져 갈색이 된다
+    factor = 1 - rim[..., None] * strength * np.array([0.55, 0.8, 1.15], dtype=np.float32)
+    return np.clip(paper.astype(np.float32) * factor, 0, 255).astype(np.uint8)
+
+
+def add_crackle(paper: np.ndarray, rng: random.Random) -> np.ndarray:
+    """한지 균열 결: 4~10mm 크기 칸(보로노이 칸)의 경계를 따라 가는 균열선이 그물처럼 보이고, 군데군데 끊긴다."""
+    height, width = paper.shape[:2]
+    scale = 0.5  # 계산량을 줄이려고 절반 크기에서 칸을 나눈다
+    small_w, small_h = max(2, int(width * scale)), max(2, int(height * scale))
+    cell = mm_to_px(rng.uniform(4, 10)) * scale
+    seeds = np.full((small_h, small_w), 255, dtype=np.uint8)
+    for _ in range(max(4, int(small_w * small_h / (cell * cell)))):
+        seeds[int(rng.uniform(0, small_h)), int(rng.uniform(0, small_w))] = 0
+    _, labels = cv2.distanceTransformWithLabels(seeds, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+    boundary = np.zeros((small_h, small_w), dtype=np.uint8)
+    boundary[:, 1:] |= (labels[:, 1:] != labels[:, :-1]).astype(np.uint8)
+    boundary[1:, :] |= (labels[1:, :] != labels[:-1, :]).astype(np.uint8)
+    cracks = cv2.resize(boundary.astype(np.float32), (width, height), interpolation=cv2.INTER_LINEAR)
+    # 군데군데 끊긴 균열: 6mm 크기 무늬가 문턱보다 낮은 곳의 균열을 지운다
+    cracks *= (low_frequency_noise(width, height, mm_to_px(6), rng) > rng.uniform(0.3, 0.45)).astype(np.float32)
+    cracks = cv2.GaussianBlur(cracks, (0, 0), 0.7)
+    darkness = rng.uniform(16, 30)
+    return np.clip(paper.astype(np.float32) - cracks[..., None] * darkness * np.array([0.9, 1.0, 1.05], dtype=np.float32), 0, 255).astype(np.uint8)
+
+
+def add_old_tape(paper: np.ndarray, rng: random.Random) -> np.ndarray:
+    """누렇게 바랜 테이프 자국 2~3개를 위쪽 종이 끝에 걸쳐 붙인다 (종이 밖 부분은 종이 이미지 밖이라 보이지 않는다)."""
+    height, width = paper.shape[:2]
+    result = paper.astype(np.float32)
+    amber = np.array([214, 180, 116], dtype=np.float32)
+    for _ in range(rng.randint(2, 3)):
+        tape_w = mm_to_px(rng.uniform(20, 45))
+        tape_h = mm_to_px(rng.uniform(6, 12))
+        x0 = int(rng.uniform(0.04, 0.96) * width - tape_w / 2)
+        y0 = int(-mm_to_px(rng.uniform(0, 2)))
+        x1, y1 = int(x0 + tape_w), int(y0 + tape_h)
+        mask = np.zeros((height, width), dtype=np.float32)
+        cv2.rectangle(mask, (x0, y0), (x1, y1), 1.0, -1)
+        edge = np.zeros((height, width), dtype=np.float32)
+        cv2.rectangle(edge, (x0, y0), (x1, y1), 1.0, max(2, int(mm_to_px(0.3))))
+        weight = (mask * rng.uniform(0.4, 0.55) + edge * 0.2)[..., None]
+        result = result * (1 - weight) + amber * weight
+    return np.clip(result, 0, 255).astype(np.uint8)
+
+
+def draw_thumbtack(paper: np.ndarray, rng: random.Random) -> tuple:
+    """왼쪽 아래 모서리 가까이에 압정 머리(금속 원판과 그림자)를 그린다. 돌려주는 값: 압정과 그림자를 감싸는 상자."""
+    height, width = paper.shape[:2]
+    radius = mm_to_px(rng.uniform(2.8, 4.0))
+    center_x = mm_to_px(rng.uniform(7, 13))
+    center_y = height - mm_to_px(rng.uniform(7, 13))
+    offset = mm_to_px(0.9)
+    shadow = np.zeros((height, width), dtype=np.float32)
+    cv2.circle(shadow, (int(center_x + offset), int(center_y + offset)), int(radius * 1.05), 1.0, -1, cv2.LINE_AA)
+    shadow = cv2.GaussianBlur(shadow, (0, 0), mm_to_px(0.5)) * 0.45
+    result = paper.astype(np.float32) * (1 - shadow[..., None])
+    rows = np.arange(height, dtype=np.float32)[:, None]
+    columns = np.arange(width, dtype=np.float32)[None, :]
+    distance = np.sqrt((columns - center_x) ** 2 + (rows - center_y) ** 2) / radius
+    disk = np.clip((1.0 - distance) * radius / 1.5, 0, 1)
+    # 금속 원판: 가장자리는 어둡고 왼쪽 위가 밝게 빛난다
+    highlight = np.exp(-(((columns - (center_x - radius * 0.35)) ** 2 + (rows - (center_y - radius * 0.35)) ** 2) / (radius * 0.45) ** 2))
+    metal = 95 + 70 * (1 - distance.clip(0, 1)) + 80 * highlight
+    result = result * (1 - disk[..., None]) + (metal[..., None] * np.array([1.0, 1.0, 1.03], dtype=np.float32)) * disk[..., None]
+    paper[:] = np.clip(result, 0, 255).astype(np.uint8)
+    return (center_x - radius, center_y - radius, center_x + radius + offset, center_y + radius + offset)
+
+
+def make_red_seal(size_px: int, rng: random.Random) -> Image.Image:
+    """빨간 네모 도장(테두리 + 네 글자, 인주가 고르지 않음)을 투명 바탕 RGBA 그림으로 만든다."""
+    layer = Image.new("RGBA", (size_px, size_px), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer)
+    color = (rng.randint(185, 215), rng.randint(30, 60), rng.randint(35, 60), rng.randint(170, 215))
+    border = max(2, int(size_px * rng.uniform(0.06, 0.09)))
+    draw.rectangle((0, 0, size_px - 1, size_px - 1), outline=color, width=border)
+    characters = rng.choice(SEAL_CHARS)
+    seal_font = ImageFont.truetype(font_path(CJK_FONT_FILES), int(size_px * 0.36))
+    cell = (size_px - 2 * border) / 2
+    # 도장 글자는 오른쪽 위부터 세로로 읽는다
+    for index, character in enumerate(characters):
+        column = 1 - index // 2
+        row = index % 2
+        box = draw.textbbox((0, 0), character, font=seal_font)
+        x = border + column * cell + (cell - (box[2] - box[0])) / 2 - box[0]
+        y = border + row * cell + (cell - (box[3] - box[1])) / 2 - box[1]
+        draw.text((x, y), character, font=seal_font, fill=color)
+    # 인주가 고르지 않게 군데군데 옅게
+    pixels = np.array(layer)
+    pixels[..., 3] = (pixels[..., 3].astype(np.float32) * (0.55 + 0.45 * low_frequency_noise(size_px, size_px, max(4.0, size_px / 6), rng))).astype(np.uint8)
+    return Image.fromarray(pixels).rotate(rng.uniform(-6, 6), resample=Image.Resampling.BICUBIC, expand=True)
+
+
+def make_side_label(rng: random.Random) -> np.ndarray:
+    """배접지에 붙은 소장 라벨 그림(RGB): 흰 종이에 가는 칸 선과 작은 글씨."""
+    label_w = int(mm_to_px(rng.uniform(18, 24)))
+    label_h = int(mm_to_px(rng.uniform(28, 38)))
+    value = rng.randint(240, 250)
+    label = Image.new("RGB", (label_w, label_h), (value, value, value - 3))
+    draw = ImageDraw.Draw(label)
+    line_color = (rng.randint(60, 100),) * 3
+    line_px = max(1, int(mm_to_px(0.15)))
+    draw.rectangle((0, 0, label_w - 1, label_h - 1), outline=line_color, width=line_px)
+    small_font = ImageFont.truetype(font_path(CJK_FONT_FILES), int(mm_to_px(1.8)))
+    rows = rng.randint(4, 5)
+    for index in range(1, rows):
+        y = label_h * index / rows
+        draw.line((0, y, label_w, y), fill=line_color, width=line_px)
+    for index in range(rows):
+        y = label_h * index / rows + mm_to_px(1.0)
+        draw.text((mm_to_px(1.2), y), rng.choice(["소장번호", "名稱", "1", "20.0 × 40.4 cm", "敎旨", "등록"]), font=small_font, fill=line_color)
+    return np.array(label)
 
 
 def punch_hole_centers(width: int, height: int) -> list:
@@ -1259,6 +1421,113 @@ def draw_envelope_content(draw, allowed_mask, reserved_boxes: list, word_boxes: 
                 y += small_size * 1.1
 
 
+def draw_column_rules(draw, options: SampleOptions, width: int, height: int, stamp_reserved: tuple, add_box, rng: random.Random) -> tuple:
+    """세로 괘선(테두리 + 세로줄)을 그리고 정답 내용에 넣는다. 테두리 아래쪽은 넘버링 자리 위에서 끝난다.
+
+    - red: 붉은 괘선 용지. 테두리 왼쪽이 종이 끝 1.5~3mm 안에 있고, 테두리 밖 왼쪽 종이 끝에 걸려 잘린 붉은 글자가 있다
+    - black: 목판본. 사방 6~12mm 안쪽에 굵은 겉 테두리와 가는 속 테두리
+    add_box: 종이 밖으로 나간 부분을 잘라 정답 상자에 넣는 함수
+    돌려주는 값: (세로줄 간격 px, 테두리 안쪽 상자)
+    """
+    # CASE 1: 붉은 괘선 용지
+    if options.column_rules == "red":
+        color = jitter_color((222, 92, 84), rng, 10)
+        left = mm_to_px(rng.uniform(1.5, 3.0))
+        top = mm_to_px(rng.uniform(15, 30))
+        right = width - mm_to_px(rng.uniform(8, 16))
+        frame_px = max(2, int(round(mm_to_px(rng.uniform(0.35, 0.6)))))
+        rule_px = max(1, int(round(mm_to_px(rng.uniform(0.12, 0.2)))))
+        pitch = mm_to_px(rng.uniform(11, 15))
+        double_frame = False
+    # CASE 2: 목판본
+    else:
+        value = rng.randint(25, 55)
+        color = (value, value, value)
+        inset = mm_to_px(rng.uniform(6, 12))
+        left, top, right = inset, inset, width - inset
+        frame_px = max(3, int(round(mm_to_px(rng.uniform(0.8, 1.2)))))
+        rule_px = max(2, int(round(mm_to_px(rng.uniform(0.2, 0.35)))))
+        pitch = mm_to_px(rng.uniform(9, 13))
+        double_frame = True
+    bottom = min(height - mm_to_px(rng.uniform(8, 14)), stamp_reserved[1] - mm_to_px(2))
+    draw.rectangle((left, top, right, bottom), outline=color, width=frame_px)
+    add_box((left, top, right, top + frame_px))
+    add_box((left, bottom - frame_px, right, bottom))
+    add_box((left, top, left + frame_px, bottom))
+    add_box((right - frame_px, top, right, bottom))
+    inner = frame_px
+    # CASE: 목판본 → 겉 테두리 안쪽 1mm에 가는 속 테두리
+    if double_frame:
+        gap = frame_px + mm_to_px(1.0)
+        draw.rectangle((left + gap, top + gap, right - gap, bottom - gap), outline=color, width=rule_px)
+        inner = gap + rule_px
+    x = right - pitch
+    while x > left + pitch * 0.5:
+        draw.line((x, top, x, bottom), fill=color, width=rule_px)
+        add_box((x - rule_px / 2, top, x + rule_px / 2, bottom))
+        x -= pitch
+    # CASE: 붉은 괘선 용지 → 테두리 밖 왼쪽 종이 끝에 걸려 잘린 붉은 글자 1~2개 (원본이 종이 끝에서 잘린 내용)
+    if options.column_rules == "red":
+        edge_font = ImageFont.truetype(font_path(CJK_FONT_FILES), int(mm_to_px(rng.uniform(6, 8))))
+        for _ in range(rng.randint(1, 2)):
+            character = rng.choice(HANJA_CHARS)
+            box = draw.textbbox((0, 0), character, font=edge_font)
+            x = -(box[2] - box[0]) * rng.uniform(0.25, 0.45) - box[0]
+            y = rng.uniform(0.5, 0.85) * height - box[1]
+            drawn = draw.textbbox((x, y), character, font=edge_font)
+            # CASE: 넘버링 자리와 겹치지 않을 때만 그린다
+            if not box_overlaps(drawn, [stamp_reserved]):
+                draw.text((x, y), character, font=edge_font, fill=color)
+                add_box(drawn)
+    return pitch, (left + inner, top + inner, right - inner, bottom - inner)
+
+
+def draw_red_marks(draw, word_boxes: list, allowed_mask: np.ndarray, stamp_reserved: tuple, width: int, rng: random.Random) -> None:
+    """빨간 채점 표시를 그리고 정답 내용에 넣는다: 글자 둘레 손그림 동그라미 3~7개와 위쪽 종이 끝 2~5mm 안의 빨간 손글씨 숫자."""
+    color = (rng.randint(200, 225), rng.randint(35, 70), rng.randint(40, 70))
+    line_px = max(2, int(round(mm_to_px(rng.uniform(0.45, 0.8)))))
+    # 동그라미는 낱말 크기 상자에만 (표 선·괘선처럼 길고 가는 상자는 뺀다: 너비 2~35mm, 높이 1.5~15mm)
+    candidates = [
+        box for box in word_boxes
+        if mm_to_px(2) < np.ptp(np.asarray(box)[:, 0]) < mm_to_px(35) and mm_to_px(1.5) < np.ptp(np.asarray(box)[:, 1]) < mm_to_px(15)
+    ]
+    rng.shuffle(candidates)
+    drawn = 0
+    for corners in candidates:
+        # CASE: 동그라미를 다 그림 → 끝
+        if drawn >= rng.randint(3, 7):
+            break
+        corners = np.asarray(corners, dtype=np.float64)
+        center = corners.mean(axis=0)
+        radius_x = np.ptp(corners[:, 0]) / 2 + mm_to_px(rng.uniform(1.5, 3.5))
+        radius_y = np.ptp(corners[:, 1]) / 2 + mm_to_px(rng.uniform(1.5, 3.5))
+        box = (center[0] - radius_x - line_px, center[1] - radius_y - line_px, center[0] + radius_x + line_px, center[1] + radius_y + line_px)
+        # CASE: 종이 밖으로 나가거나 넘버링 자리와 겹침 → 이 글자는 건너뜀
+        if not box_inside_mask(box, allowed_mask) or box_overlaps(box, [stamp_reserved]):
+            continue
+        # 손으로 그린 동그라미: 반지름이 조금씩 흔들리고, 끝이 시작점을 지나 조금 겹친다
+        start = rng.uniform(0, 2 * np.pi)
+        angles = np.linspace(start, start + 2 * np.pi * rng.uniform(1.03, 1.12), 90)
+        wobble = 1 + 0.06 * np.sin(angles * rng.uniform(2, 4) + rng.uniform(0, 6))
+        points = [(float(center[0] + radius_x * w * np.cos(a)), float(center[1] + radius_y * w * np.sin(a))) for a, w in zip(angles, wobble)]
+        draw.line(points, fill=color, width=line_px, joint="curve")
+        word_boxes.append(box_corners(box))
+        drawn += 1
+    # 위쪽 종이 끝 가까이의 빨간 손글씨 숫자 (증명 카드·시험지 위 번호처럼)
+    number_font = ImageFont.truetype(font_path(CJK_FONT_FILES), int(mm_to_px(rng.uniform(5, 8))))
+    number = str(rng.randint(100, 99999))
+    for _ in range(50):
+        box = draw.textbbox((0, 0), number, font=number_font)
+        x = rng.uniform(0.08, 0.6) * width - box[0]
+        y = mm_to_px(rng.uniform(2, 5)) - box[1]
+        placed = draw.textbbox((x, y), number, font=number_font)
+        # CASE: 종이 안이고 넘버링 자리와 겹치지 않음 → 쓴다
+        if box_inside_mask(placed, allowed_mask) and not box_overlaps(placed, [stamp_reserved]):
+            draw.text((x, y), number, font=number_font, fill=color)
+            word_boxes.append(box_corners(placed))
+            break
+
+
 def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
     """기울기 0인 종이 좌표계에서 종이 이미지(배경색, 글자, 넘버링)를 만든다."""
     width_mm, height_mm = options.paper_size_mm
@@ -1330,6 +1599,13 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
         safe_mask = cv2.bitwise_and(safe_mask, cv2.bitwise_not(flap_blocked))
         near_edge_mask = cv2.bitwise_and(near_edge_mask, cv2.bitwise_not(flap_blocked))
 
+    # CASE: 한지 균열 결
+    if options.crackle:
+        paper = add_crackle(paper, rng)
+    # CASE: 종이 끝이 갈색으로 변색
+    if options.edge_rim:
+        paper = add_edge_rim(paper, alpha, rng)
+
     pil_paper = Image.fromarray(paper)
     draw = ImageDraw.Draw(pil_paper)
     word_boxes = []
@@ -1381,6 +1657,9 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
     if options.ink == "pencil":
         pencil_value = rng.randint(105, 135)
         text_color = (pencil_value, pencil_value, pencil_value + 6)
+    # CASE: 파란 펜 원고 → 푸른 잉크
+    if options.text_tint == "blue":
+        text_color = (rng.randint(30, 60), rng.randint(55, 85), rng.randint(130, 170))
     font_file = rng.choice(BODY_FONT_FILES)
     words = FAKE_WORDS
     # CASE: 한글 문서 → 한글 글꼴과 한글 낱말 (영문 글꼴 고르기용 난수는 위에서 그대로 뽑아 난수 흐름을 맞춘다)
@@ -1477,6 +1756,38 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
         add_clipped_box(bar_box)
         reserved_boxes.append(bar_box)
         margin_top = max(margin_top, bar_bottom + mm_to_px(6))
+    # CASE: 세로 괘선 (붉은 괘선 용지 / 목판본) → 한자 세로줄은 괘선 칸에 맞춰 쓴다
+    column_pitch = None
+    script_area = (margin_left, margin_top, width - margin_right, content_bottom)
+    if options.column_rules:
+        column_pitch, script_area = draw_column_rules(draw, options, width, height, stamp_reserved, add_clipped_box, rng)
+
+    def write_vertical_script(area: tuple, pitch: float | None) -> None:
+        """한자 세로줄을 오른쪽에서 왼쪽으로 쓴다 (괘선이 있으면 칸 가운데에 맞추고 칸마다 쓴다)."""
+        x0, y0, x1, y1 = area
+        char_px = int(mm_to_px(options.calligraphy_size_mm or rng.uniform(12, 22)))
+        # CASE: 괘선 칸이 있음 → 칸 폭에 맞게 글자를 줄이고 칸 간격으로 쓴다
+        if pitch is not None:
+            char_px = min(char_px, int(pitch * 0.78))
+            step = pitch
+            column_x = x1 - pitch / 2
+        # CASE: 괘선 없음 (붓글씨) → 글자 크기의 1.4~1.9배 간격
+        else:
+            step = char_px * rng.uniform(1.4, 1.9)
+            column_x = x1 - char_px * rng.uniform(0.6, 1.2)
+        script_font = ImageFont.truetype(font_path(CJK_FONT_FILES), max(12, char_px))
+        while column_x - char_px / 2 > x0:
+            # CASE: 붓글씨는 가끔 한 줄을 비운다
+            if pitch is None and rng.random() < 0.2:
+                column_x -= step
+                continue
+            y = y0 + rng.uniform(0, char_px * 1.5)
+            line_end = y1 - rng.uniform(0, (y1 - y0) * 0.4)
+            while y + char_px < line_end:
+                place_word(column_x - char_px / 2, y, rng.choice(HANJA_CHARS), script_font, safe_mask)
+                y += char_px * rng.uniform(1.08, 1.3)
+            column_x -= step
+
     # CASE 1: 표만 있는 문서 → 위아래로 표 1~2개 (넘버링 자리는 비운다)
     if options.content_style == "table":
         table_bottom = min(height - margin_bottom, stamp_reserved[1] - mm_to_px(2))
@@ -1560,6 +1871,25 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
         table_height = mm_to_px(rng.uniform(50, 90))
         draw_table(margin_left, table_top, width - margin_right, table_top + table_height, rng.randint(5, 8), rng.randint(2, 4))
         write_paragraphs(table_top + table_height + mm_to_px(8), content_bottom)
+    # CASE 1-5: 한자 세로줄 (교지·괘선 편지·목판본)
+    elif options.content_style == "calligraphy":
+        write_vertical_script(script_area, column_pitch)
+    # CASE 1-6: 증명 카드 → 위에 두 줄 칸 표, 아래에 사진 칸 (넘버링 자리 위까지)
+    elif options.content_style == "photo_card":
+        table_bottom = margin_top + (content_bottom - margin_top) * rng.uniform(0.2, 0.28)
+        draw_table(margin_left, margin_top, width - margin_right, table_bottom, 2, rng.randint(4, 6))
+        photo_top = table_bottom + mm_to_px(rng.uniform(2, 4))
+        photo_count = max(1, options.photo_cards)
+        total_w = width - margin_left - margin_right
+        photo_w = total_w * rng.uniform(0.3, 0.36)
+        gap = (total_w - photo_count * photo_w) / max(photo_count - 1, 1)
+        for index in range(photo_count):
+            x0 = int(margin_left + index * (photo_w + gap))
+            y0 = int(photo_top)
+            photo = make_photo_block(int(photo_w), max(4, int(content_bottom - photo_top)), rng).astype(np.float32)
+            photo = np.clip(photo * np.array([1.0, 0.93, 0.8], dtype=np.float32) + 15, 0, 255).astype(np.uint8)  # 바랜 갈색 사진
+            pil_paper.paste(Image.fromarray(photo), (x0, y0))
+            add_clipped_box((x0, y0, x0 + photo.shape[1], y0 + photo.shape[0]))
     # CASE 2: 원본 자체가 내용이 종이 끝에서 잘린 문서 → 본문은 아래에서 종이 끝에서 잘린 글줄로 채운다
     elif options.content_bleed:
         pass
@@ -1693,6 +2023,28 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
         add_clipped_box((inset, inset, inset + frame_width, height - inset))
         add_clipped_box((width - inset - frame_width, inset, width - inset, height - inset))
 
+    # CASE: 빨간 네모 도장 (넘버링 자리는 피한다. 첫 도장은 왼쪽 종이 끝 가까이)
+    for seal_index in range(options.red_seals):
+        seal = make_red_seal(int(mm_to_px(rng.uniform(12, 18))), rng)
+        for _ in range(100):
+            # CASE: 첫 도장 → 왼쪽 종이 끝에서 2~5mm 안, 아래쪽 절반
+            if seal_index == 0:
+                x = mm_to_px(rng.uniform(2, 5))
+                y = rng.uniform(0.45, 0.85) * height - seal.height / 2
+            # CASE: 나머지 도장 → 종이 안 아무 곳
+            else:
+                x = rng.uniform(0.1, 0.8) * width
+                y = rng.uniform(0.1, 0.8) * height
+            box = (x, y, x + seal.width, y + seal.height)
+            # CASE: 종이 안이고 넘버링 자리와 겹치지 않음 → 찍는다
+            if box_inside_mask(box, near_edge_mask) and not box_overlaps(box, [stamp_reserved]):
+                pil_paper.paste(seal, (int(x), int(y)), seal)
+                word_boxes.append(box_corners(box))
+                break
+    # CASE: 빨간 채점 동그라미와 빨간 손글씨 숫자
+    if options.red_marks:
+        draw_red_marks(draw, word_boxes, near_edge_mask, stamp_reserved, width, rng)
+
     # CASE: 넘버링 자리에 흰 라벨을 붙임 (사진·그림 위에 바로 찍지 않음)
     if options.stamp_label:
         label_value = rng.randint(238, 248)
@@ -1718,6 +2070,12 @@ def build_paper(options: SampleOptions, rng: random.Random) -> PaperLayout:
     # CASE: 복사본처럼 종이 끝 안쪽이 어두운 띠 (변마다 1~6mm, 안쪽 끝은 조금 들쭉날쭉)
     for side in options.copy_edges:
         paper = add_copy_edge(paper, side, rng)
+    # CASE: 누렇게 바랜 테이프 자국
+    if options.old_tape:
+        paper = add_old_tape(paper, rng)
+    # CASE: 압정 → 종이 위 물체라 정답 내용에 넣는다 (잘리면 안 된다)
+    if options.thumbtack:
+        word_boxes.append(box_corners(draw_thumbtack(paper, rng)))
     # CASE: 종이 전체가 사진이고 라벨 없이 사진 위에 찍음 → 도장 자리 바탕이 어두우면 넘버링이 거의 안 보인다
     stamp_hidden = options.content_style == "photo" and not options.stamp_label and stamp_hidden_by_picture(paper, stamp_ink, stamp_ink_color, stamp_origin)
     stamp_on_paper(paper, stamp_ink, stamp_ink_color, stamp_origin)
@@ -2011,6 +2369,33 @@ def add_glass_specks(scan: np.ndarray, rng: random.Random) -> None:
         cv2.circle(scan, center, max(1, int(mm_to_px(rng.uniform(0.05, 0.15)))), (value, value, value), -1, cv2.LINE_AA)
 
 
+def draw_postit_label(scan: np.ndarray, postit_alpha: np.ndarray, center: np.ndarray, turn_deg: float, rng: random.Random) -> np.ndarray:
+    """포스트잇 위에 "Ab-7" 같은 분류 표시를 펜으로 쓴다 (글씨는 포스트잇 밖으로 나가지 않는다).
+
+    center: 글씨 가운데 (스캔 좌표), turn_deg: 글씨를 돌릴 각도 (변 옆 포스트잇은 세로로 쓴다)
+    """
+    label_font = ImageFont.truetype(font_path(BODY_FONT_FILES[0]), int(mm_to_px(rng.uniform(4, 6))))
+    label = f"Ab-{rng.randint(1, 20)}"
+    box = label_font.getbbox(label)
+    text_layer = Image.new("L", (box[2] - box[0] + 8, box[3] - box[1] + 8), 0)
+    ImageDraw.Draw(text_layer).text((4 - box[0], 4 - box[1]), label, font=label_font, fill=255)
+    text_layer = np.array(text_layer.rotate(turn_deg, expand=True, resample=Image.Resampling.BICUBIC))
+    height, width = postit_alpha.shape
+    text_alpha = np.zeros((height, width), dtype=np.uint8)
+    x0 = int(round(center[0] - text_layer.shape[1] / 2))
+    y0 = int(round(center[1] - text_layer.shape[0] / 2))
+    # 이미지 밖으로 나간 부분은 잘라 붙인다
+    left, top = max(0, x0), max(0, y0)
+    right, bottom = min(width, x0 + text_layer.shape[1]), min(height, y0 + text_layer.shape[0])
+    # CASE: 글씨가 이미지 안에 있을 때만
+    if right > left and bottom > top:
+        text_alpha[top:bottom, left:right] = text_layer[top - y0:bottom - y0, left - x0:right - x0]
+    text_alpha = np.minimum(text_alpha, postit_alpha)
+    pen = np.empty_like(scan)
+    pen[:] = jitter_color((50, 52, 70), rng, 10)
+    return composite(scan, pen, text_alpha)
+
+
 def add_tape(scan: np.ndarray, placement: np.ndarray, paper_w: int, paper_h: int, rng: random.Random) -> tuple:
     """투명 테이프를 종이 한 변에 걸쳐 붙인다 (종이 밖으로 8~25mm 튀어나옴). 테이프 아래가 옅게 비친다.
 
@@ -2109,6 +2494,22 @@ def generate_sample(options: SampleOptions, seed: int) -> tuple:
         else:
             margins[side] = mm_to_px(rng.uniform(4, 30))
 
+    # CASE: 종이 둘레의 흰 배접지 띠 → 여백이 띠보다 3mm 이상 넓어야 한다 (난수는 쓰지 않는다)
+    lining_px = mm_to_px(options.lining_mm)
+    if lining_px > 0:
+        for side in margins:
+            # CASE: 이미지 끝에 걸리지 않은 변만
+            if side not in options.cut_sides:
+                margins[side] = max(margins[side], lining_px + mm_to_px(3))
+    # CASE: 배접지 오른쪽 위에 붙은 소장 라벨 (종이 밖) → 라벨 그림과 종이 좌표의 위치를 정하고, 오른쪽 여백을 라벨보다 넓힌다
+    side_label = None
+    if options.side_label:
+        label_image = make_side_label(rng)
+        label_x = paper_w + mm_to_px(rng.uniform(0.6, 1.5))
+        label_y = mm_to_px(rng.uniform(0, 15))
+        side_label = (label_image, label_x, label_y)
+        margins["right"] = max(margins["right"], label_image.shape[1] + mm_to_px(1.5) + mm_to_px(rng.uniform(4, 15)))
+
     scan_w = int(round(max_corner[0] - min_corner[0] + margins["left"] + margins["right"]))
     scan_h = int(round(max_corner[1] - min_corner[1] + margins["top"] + margins["bottom"]))
     placement = rotation.copy()
@@ -2180,6 +2581,21 @@ def generate_sample(options: SampleOptions, seed: int) -> tuple:
             start, end = side_endpoints(rect_corners, side)
             apply_shadow(scan, start.copy(), end.copy(), paper_center, rng.uniform(0.6, 1.2), rng.uniform(0.6, 1.2), rng.uniform(0.25, 0.4), 0.0)
 
+    # CASE: 흰 배접지 띠 (종이보다 조금 큰 흰 종이가 종이 아래에 깔림)
+    if lining_px > 0:
+        lining_scan = transform_points(placement, [[-lining_px, -lining_px], [paper_w + lining_px, -lining_px],
+                                                   [paper_w + lining_px, paper_h + lining_px], [-lining_px, paper_h + lining_px]])
+        lining_layer = np.empty_like(scan)
+        lining_layer[:] = jitter_color((242, 241, 236), rng, 4)
+        scan = composite(scan, lining_layer, polygon_mask(lining_scan, scan_w, scan_h))
+    # CASE: 소장 라벨 (종이 밖, 종이와 같은 기울기)
+    if side_label is not None:
+        label_image, label_x, label_y = side_label
+        label_matrix = compose_affine(placement, np.array([[1.0, 0.0, label_x], [0.0, 1.0, label_y]]))
+        label_layer = cv2.warpAffine(label_image, label_matrix, (scan_w, scan_h), flags=cv2.INTER_LINEAR)
+        label_alpha = cv2.warpAffine(np.full(label_image.shape[:2], 255, dtype=np.uint8), label_matrix, (scan_w, scan_h), flags=cv2.INTER_LINEAR)
+        scan = composite(scan, label_layer, label_alpha)
+
     paper_image = cv2.warpAffine(layout.image, placement, (scan_w, scan_h), flags=cv2.INTER_LINEAR)
     paper_alpha = cv2.warpAffine(layout.alpha, placement, (scan_w, scan_h), flags=cv2.INTER_LINEAR)
     # CASE: 반투명 종이(미농지) → 종이를 통과한 빛이 덮개에 반사되어 덮개 색이 종이에 섞인다
@@ -2199,21 +2615,31 @@ def generate_sample(options: SampleOptions, seed: int) -> tuple:
     # 포스트잇 (종이 위에 붙어 바깥으로 튀어나옴)
     numbering_covered = False
     if options.postit:
-        size = mm_to_px(rng.uniform(50, 76))
-        side = rng.choice(["top", "right", "bottom", "left"])
-        protrude = mm_to_px(rng.uniform(8, 30))
-        along = rng.uniform(0.25, 0.75)
+        # CASE 1: 작은 분류 표시 포스트잇 → 변에 수직으로 긴 직사각형, 대부분 종이 밖으로 튀어나옴
+        if options.postit_tab:
+            side = rng.choice(["top", "right", "bottom", "left"])
+            short_px, long_px = mm_to_px(rng.uniform(15, 30)), mm_to_px(rng.uniform(30, 40))
+            protrude = short_px * rng.uniform(0.4, 0.95)
+            along = rng.uniform(0.25, 0.75)
+            tab_w, tab_h = (short_px, long_px) if side in ("left", "right") else (long_px, short_px)
+        # CASE 2: 보통 포스트잇 (정사각형 50~76mm)
+        else:
+            size = mm_to_px(rng.uniform(50, 76))
+            side = rng.choice(["top", "right", "bottom", "left"])
+            protrude = mm_to_px(rng.uniform(8, 30))
+            along = rng.uniform(0.25, 0.75)
+            tab_w = tab_h = size
         postit_paper = {
-            "top": (paper_w * along - size / 2, -protrude),
-            "bottom": (paper_w * along - size / 2, paper_h + protrude - size),
-            "left": (-protrude, paper_h * along - size / 2),
-            "right": (paper_w + protrude - size, paper_h * along - size / 2),
+            "top": (paper_w * along - tab_w / 2, -protrude),
+            "bottom": (paper_w * along - tab_w / 2, paper_h + protrude - tab_h),
+            "left": (-protrude, paper_h * along - tab_h / 2),
+            "right": (paper_w + protrude - tab_w, paper_h * along - tab_h / 2),
         }[side]
         postit_corners = np.array([
             postit_paper,
-            (postit_paper[0] + size, postit_paper[1]),
-            (postit_paper[0] + size, postit_paper[1] + size),
-            (postit_paper[0], postit_paper[1] + size),
+            (postit_paper[0] + tab_w, postit_paper[1]),
+            (postit_paper[0] + tab_w, postit_paper[1] + tab_h),
+            (postit_paper[0], postit_paper[1] + tab_h),
         ])
         local_angle = rng.uniform(-6, 6)
         center = postit_corners.mean(axis=0)
@@ -2224,6 +2650,19 @@ def generate_sample(options: SampleOptions, seed: int) -> tuple:
         postit_layer[:] = postit_color
         postit_alpha = polygon_mask(postit_scan, scan_w, scan_h)
         scan = composite(scan, postit_layer, postit_alpha)
+        # CASE: 포스트잇에 분류 표시를 씀 → 종이 밖으로 튀어나온 부분의 종이 끝 가까이에 (실제 스캔처럼 글씨가 종이 끝 몇 mm 안까지 온다.
+        # 정답 내용에는 넣지 않는다)
+        if options.postit_label:
+            gap = protrude * rng.uniform(0.15, 0.5)
+            outside_center = {
+                "top": (paper_w * along, -gap),
+                "bottom": (paper_w * along, paper_h + gap),
+                "left": (-gap, paper_h * along),
+                "right": (paper_w + gap, paper_h * along),
+            }[side]
+            center_scan = transform_points(placement, transform_points(local_rotation, [outside_center]))[0]
+            turn = (90.0 if side in ("left", "right") else 0.0) - local_angle - angle + rng.uniform(-8, 8)
+            scan = draw_postit_label(scan, postit_alpha, center_scan, turn, rng)
         # 포스트잇이 넘버링을 가리면 넘버링을 읽을 수 없으므로 정답에 표시한다
         numbering_scan = transform_points(placement, layout.numbering_box).astype(np.float32)
         covered_area, _ = cv2.intersectConvexConvex(numbering_scan, postit_scan.astype(np.float32))
@@ -2258,6 +2697,11 @@ def generate_sample(options: SampleOptions, seed: int) -> tuple:
         scan = cv2.GaussianBlur(scan, (0, 0), options.extra_blur)
     noise = np.random.default_rng(seed).normal(0, rng.uniform(1.5, 3.5), scan.shape).astype(np.float32)
     scan = np.clip(scan.astype(np.float32) + noise, 0, 255).astype(np.uint8)
+    # CASE: 인터넷 저해상도 이미지처럼 → 낮은 해상도로 줄였다가 같은 크기로 다시 키운다 (정답 좌표는 그대로)
+    if options.resolution_loss_dpi > 0:
+        factor = options.resolution_loss_dpi / DPI
+        small = cv2.resize(scan, (max(1, int(round(scan_w * factor))), max(1, int(round(scan_h * factor)))), interpolation=cv2.INTER_AREA)
+        scan = cv2.resize(small, (scan_w, scan_h), interpolation=cv2.INTER_CUBIC)
 
     # CASE: 300dpi가 아닌 스캔 → 300dpi로 만든 이미지의 크기를 바꾸고, 정답 좌표도 같은 비율로 옮긴다
     output_matrix = None
@@ -2822,6 +3266,109 @@ def random_broad_options(index: int, rng: random.Random) -> SampleOptions:
     return options
 
 
+# 실제 스캔 같은 세트의 장면 (번호 순서대로 돌린다). 괄호는 본뜬 인터넷 실제 스캔 (2026-11-08)
+REAL_LIKE_KINDS = (
+    "blue_manuscript",     # 파란 펜 원고: 종이 끝 변색, 접힌 모서리, 압정 (원고지 사진). 아래 다섯 장면에는 분류 표시 포스트잇도 붙인다
+    "hanji_calligraphy",   # 한지 교지: 균열 결, 흰 배접지 띠, 종이 밖 소장 라벨, 큰 붓글씨
+    "red_ruled_letter",    # 붉은 괘선 편지: 테두리가 왼쪽 종이 끝 가까이, 종이 끝에서 잘린 붉은 글자, 흰 덮개
+    "woodblock_page",      # 목판본: 갈색 종이, 겹테두리와 세로줄, 찢어진 모서리
+    "torn_newspaper",      # 찢긴 신문 호외: 네 변이 크게 울퉁불퉁, 두 단 본문
+    "dark_certificate",    # 어두운 바닥 위 크게 기울어진 상장, 저해상도
+    "worn_ticket",         # 작고 닳은 표: 닳은 변, 접힌 자국, 왼쪽 끝 빨간 도장
+    "photo_id_card",       # 사진 붙은 증명 카드: 사진 두 칸, 빨간 손글씨 번호, 찢어진 모서리, 저해상도
+    "exam_sheet",          # 채점한 시험지: 흰 덮개 위 흰 종이 + 그림자, 빨간 동그라미, 접힌 자국
+    "taped_certificate",   # 테이프 자국 증서: 바랜 테이프, 빨간 도장 두 개, 손글씨, 흰 덮개, 저해상도
+)
+
+
+def random_real_like_options(index: int, rng: random.Random) -> SampleOptions:
+    """인터넷 실제 스캔에서 본 특징(종이 끝 변색·한지 균열·배접지·괘선·빨간 도장 등)을 장면별로 담은 옵션을 정한다 (--real-like).
+
+    요구사항의 기본 조건은 그대로 둔다: 문서 둘레에 덮개(여백)가 있고, 넘버링 도장은 우측 하단에 찍힌다.
+    """
+    options = SampleOptions()
+    kind = REAL_LIKE_KINDS[index % len(REAL_LIKE_KINDS)]
+    options.real_like_kind = kind
+    options.angle_deg = rng.uniform(-2.0, 2.0)
+    options.jpeg_quality = rng.randint(82, 95)
+    options.language = "korean"
+    # CASE 1: 파란 펜 원고
+    if kind == "blue_manuscript":
+        options.paper_size_mm = (rng.uniform(180, 200), rng.uniform(250, 270))
+        options.paper_color_name, options.background_color_name = "beige", "blue_gray"
+        options.aged, options.edge_rim, options.text_tint, options.handwriting = True, True, "blue", True
+        options.dog_ear, options.dog_ear_corner, options.thumbtack = True, "top_left", True
+    # CASE 2: 한지 교지
+    elif kind == "hanji_calligraphy":
+        options.paper_size_mm = (rng.uniform(190, 220), rng.uniform(300, 340))
+        options.paper_color_name, options.background_color_name = "hanji", "cool_gray"
+        options.crackle, options.edge_rim = True, True
+        options.lining_mm, options.side_label = rng.uniform(1.5, 3.0), True
+        options.content_style, options.calligraphy_size_mm = "calligraphy", rng.uniform(16, 24)
+        options.angle_deg = rng.uniform(-1.0, 1.0)
+    # CASE 3: 붉은 괘선 편지
+    elif kind == "red_ruled_letter":
+        options.paper_size_mm = (rng.uniform(185, 200), rng.uniform(260, 280))
+        options.paper_color_name, options.background_color_name = "white", "white"
+        options.aged, options.edge_rim = True, True
+        options.column_rules, options.content_style, options.calligraphy_size_mm = "red", "calligraphy", rng.uniform(8, 11)
+        options.angle_deg = rng.uniform(-1.0, 1.0)
+    # CASE 4: 목판본
+    elif kind == "woodblock_page":
+        options.paper_size_mm = (rng.uniform(160, 180), rng.uniform(280, 300))
+        options.paper_color_name, options.background_color_name = "aged_brown", "white"
+        options.aged, options.edge_rim, options.shape = True, True, "torn_small"
+        options.column_rules, options.content_style, options.calligraphy_size_mm = "black", "calligraphy", rng.uniform(5, 7)
+        options.angle_deg = rng.uniform(-1.0, 1.0)
+    # CASE 5: 찢긴 신문 호외 (가로)
+    elif kind == "torn_newspaper":
+        options.paper_size_mm = (rng.uniform(280, 310), rng.uniform(200, 220))
+        options.paper_color_name, options.background_color_name = "newsprint", "white"
+        options.aged, options.edge_rim, options.content_style = True, True, "columns"
+        options.rough_sides, options.rough_amplitude_mm = ("top", "right", "bottom", "left"), rng.uniform(2.5, 5.0)
+    # CASE 6: 어두운 바닥 위 크게 기울어진 상장 (가로, 저해상도)
+    elif kind == "dark_certificate":
+        options.paper_size_mm = (rng.uniform(250, 280), rng.uniform(190, 210))
+        options.paper_color_name, options.background_color_name = "white", "black"
+        options.language, options.content_style, options.printed_frame = "latin", "sparse", True
+        options.angle_deg = rng.choice([-1, 1]) * rng.uniform(5, 10)
+        options.resolution_loss_dpi = rng.randint(85, 110)
+    # CASE 7: 작고 닳은 표 (가로)
+    elif kind == "worn_ticket":
+        options.paper_size_mm = (rng.uniform(110, 130), rng.uniform(78, 90))
+        options.paper_color_name, options.background_color_name = "beige", "mid_gray"
+        options.aged, options.edge_rim, options.fold_line, options.content_style = True, True, True, "sparse"
+        options.rough_sides, options.rough_amplitude_mm = tuple(rng.sample(["top", "right", "bottom", "left"], rng.randint(2, 3))), rng.uniform(0.6, 1.5)
+        options.red_seals, options.stamp_scale = 1, "small"
+    # CASE 8: 사진 붙은 증명 카드 (가로, 저해상도)
+    elif kind == "photo_id_card":
+        options.paper_size_mm = (rng.uniform(130, 150), rng.uniform(95, 105))
+        options.paper_color_name, options.background_color_name = "aged_brown", "white"
+        options.aged, options.edge_rim, options.shape = True, True, "torn_small"
+        options.content_style, options.photo_cards, options.tight_margins, options.red_marks = "photo_card", 2, True, True
+        options.stamp_scale, options.resolution_loss_dpi = "small", rng.randint(110, 140)
+    # CASE 9: 채점한 시험지 (흰 덮개 위 흰 종이 → 그림자로 종이 끝이 보임)
+    elif kind == "exam_sheet":
+        options.paper_size_mm = (rng.uniform(180, 190), rng.uniform(250, 265))
+        options.paper_color_name, options.background_color_name = "white", "white"
+        options.aged, options.content_style, options.red_marks, options.fold_line = True, "form", True, True
+        options.outline_shadow, options.shadow_side = True, rng.choice(["right", "bottom"])
+        options.angle_deg = rng.uniform(-3.0, 3.0)
+    # CASE 10: 테이프 자국 증서 (가로, 흰 덮개, 저해상도)
+    else:
+        options.paper_size_mm = (rng.uniform(160, 180), rng.uniform(100, 115))
+        options.paper_color_name, options.background_color_name = "beige", "white"
+        options.aged, options.edge_rim, options.old_tape, options.handwriting = True, True, True, True
+        options.content_style, options.red_seals, options.stamp_scale = "sparse", 2, "small"
+        options.resolution_loss_dpi = rng.randint(100, 130)
+    options.stamp_ink = rng.choice(["black", "black", "red", "blue"])
+    # CASE: 실제 스캔처럼 분류 표시(Ab-7 등)를 쓴 작은 포스트잇을 종이 끝에 붙인 장면 (2026-11-08 두 번째 실제 스캔 11장 중 10장)
+    if kind in ("blue_manuscript", "hanji_calligraphy", "red_ruled_letter", "torn_newspaper", "exam_sheet"):
+        options.postit, options.postit_tab, options.postit_label = True, True, True
+    options.low_contrast = color_distance_lab(PAPER_COLORS[options.paper_color_name], BACKGROUND_COLORS[options.background_color_name]) < 20
+    return options
+
+
 def save_sample(image_rgb: np.ndarray, truth: dict, path: Path, jpeg_quality: int) -> None:
     """합성 이미지를 JPG(정답의 해상도, 기본 300dpi)로, 정답을 같은 이름의 JSON으로 저장한다."""
     dpi = truth.get("dpi", DPI)
@@ -2890,6 +3437,8 @@ def main() -> None:
     parser.add_argument("--broad", action="store_true", help="옅은 색 종이·복사본 띠·좁은 여백·두 단·덮개 연 스캔·150dpi·사진 등 넓은 상황을 섞는다 (다른 세트 옵션과 함께 쓰지 않음)")
     parser.add_argument("--cover-gradient", action="store_true", help="덮개 색이 크게 바뀌는 그라데이션을 넣는다 (다른 세트 옵션에 더함)")
     parser.add_argument("--rough-edges", action="store_true", help="두 변 이상을 심하게 울퉁불퉁하게 한다 (다른 세트 옵션에 더함)")
+    parser.add_argument("--real-like", action="store_true",
+                        help="인터넷 실제 스캔에서 본 특징(종이 끝 변색·한지 균열·배접지·괘선·빨간 도장 등) 10가지 장면을 돌린다 (다른 세트 옵션과 함께 쓰지 않음)")
     args = parser.parse_args()
 
     out_dir = Path(args.out)
@@ -2909,6 +3458,9 @@ def main() -> None:
         # CASE 1-3: 넓은 상황을 섞은 세트
         elif args.broad:
             options = random_broad_options(index, rng)
+        # CASE 1-4: 실제 스캔 같은 세트
+        elif args.real_like:
+            options = random_real_like_options(index, rng)
         # CASE 2: 어려운 상황 세트
         elif args.hard:
             options = random_hard_options(index, rng)

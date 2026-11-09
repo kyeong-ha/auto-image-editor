@@ -52,23 +52,24 @@
 | `app.py` | 65 | 시작 파일. 인자 없이 실행하면 화면, 폴더를 주면 명령줄 처리 |
 | `auto_image_editor/gui.py` | 387 | 화면 (폴더 선택, 진행률, 결과표, 요약창) |
 | `auto_image_editor/batch_runner.py` | 365 | 폴더 전체 처리, 여러 장 동시 처리, 저장, 결과표(CSV), 같은 번호·빠진 번호 |
-| `auto_image_editor/pipeline.py` | 731 | **한 장 처리의 전체 흐름** + 결과 분류(`decide_status`) |
+| `auto_image_editor/pipeline.py` | 755 | **한 장 처리의 전체 흐름** + 결과 분류(`decide_status`) |
 | `auto_image_editor/first_search_model.py` | 1,530 | **1차 탐색 모델**: 덮개 색 → 종이 영역 → 네 변 → 그림자 → 겹친 문서 의심 |
 | `auto_image_editor/shadow_anchor.py` | 262 | 1차 탐색 모델의 일부: 흰 덮개 위 흰 종이를 한 변 그림자로 찾기 |
 | `auto_image_editor/second_search_model.py` | 2,123 | **2차 탐색 모델**: 곧은 변 네 개로 둘러싸인 사각형 맞추기 |
-| `auto_image_editor/search_model_choice.py` | 759 | **모델 고르기**(`choose_search_model`), 2차 결과를 문서 찾기 결과로 바꾸기, 겹친 문서 다시 판정 |
+| `auto_image_editor/search_model_choice.py` | 807 | **모델 고르기**(`choose_search_model`), 2차 결과를 문서 찾기 결과로 바꾸기, 겹친 문서 다시 판정, 인쇄된 테두리 선·색 인쇄 선 |
 | `auto_image_editor/edge_bands.py` | 198 | 종이 끝 안쪽의 진한 띠(복사본 띠)를 종이로 남기기 |
 | `auto_image_editor/rough_edges.py` | 264 | 울퉁불퉁한 종이 끝을 따라 덮개 줄이기 |
 | `auto_image_editor/angle_selector.py` | 103 | 기울기 기준 우선순위 |
 | `auto_image_editor/numbering_reader.py` | 396 | 넘버링 찾기·읽기(OCR), 본문 숫자와 구별하는 규칙 |
-| `auto_image_editor/content_detector.py` | 300 | 내용(잉크·그림) 영역 찾기, 작고 외딴 점 지우기 |
+| `auto_image_editor/content_detector.py` | 383 | 내용(잉크·그림) 영역 찾기, 작고 외딴 점·종이 끝 변색 띠 지우기 |
+| `auto_image_editor/attachments.py` | 136 | 종이 끝을 넘어 튀어나온 부착물(포스트잇 등) 찾기 |
 | `auto_image_editor/crop_planner.py` | 413 | 자를 영역 계산, 기울기 미세 재보정 |
 | `auto_image_editor/geometry.py` | 172 | 회전·이동 같은 좌표 계산, 직선, RANSAC |
 | `auto_image_editor/image_io.py` | 115 | 한글 경로 읽기, 원본과 같은 화질 설정으로 저장 |
 | `auto_image_editor/review_image.py` | 104 | 확인용 이미지 (찾은 외곽·넘버링·자른 영역을 그린 그림) |
 | `auto_image_editor/settings.py` | 179 | 기준값 모음, `settings.txt` 읽기 (옛 설정 이름도 읽음) |
 | `settings.txt` | | 사용자가 기준값을 바꾸는 파일 (exe 옆에 둠) |
-| `tools/make_synthetic.py` | 2,933 | 합성 스캔 이미지 + 정답 만들기 |
+| `tools/make_synthetic.py` | 3,485 | 합성 스캔 이미지 + 정답 만들기 (`--real-like`: 실제 스캔 같은 장면 10가지) |
 | `tools/make_pretest_set.py`, `make_picture_set.py` | 660, 328 | 사전 테스트 89장 + 정답표 / 그림·사진 진단 세트 262장 |
 | `tools/evaluate.py` | 674 | 합성 이미지로 정확도 자동 채점 |
 | `tools/evaluate_search_models.py` | 234 | 1차·2차 탐색 모델의 외곽만 mm로 비교 |
@@ -99,6 +100,8 @@ flowchart LR
     pipeline --> angle[angle_selector.py]
     pipeline --> numbering[numbering_reader.py]
     pipeline --> content[content_detector.py]
+    pipeline --> attach[attachments.py]
+    content --> attach
     pipeline --> crop[crop_planner.py]
     first --> anchor[shadow_anchor.py]
     second --> first
