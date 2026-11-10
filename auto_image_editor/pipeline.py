@@ -222,9 +222,36 @@ def numbering_surroundings_off_paper(
         # CASE: 종이 위에 있는 띠가 거의 없음 (종이 끝 바깥) → 이 변은 판단하지 않음
         if strip_pixels.sum() < 10:
             continue
-        off_paper = np.linalg.norm(lab[strip_pixels] - paper_lab, axis=1) > 15.0
-        worst = max(worst, float(off_paper.mean()))
+        # 가릴 수 있는 것(검정 영역·포스트잇)만 센다. 오래된 종이의 얼룩·잉크 번짐은 조금 어두울 뿐이라 가린 것이 아니다
+        # (2026-11-10 실제 스캔 추가 세트 01번: 넘버링 옆 얼룩 때문에 바르게 읽은 넘버링이 검수로 갔다)
+        occluder = occluder_like_pixels(lab[strip_pixels], paper_lab, picture_document_suspected(detection))
+        worst = max(worst, float(occluder.mean()))
     return worst
+
+
+def occluder_like_pixels(lab_pixels: np.ndarray, paper_lab: np.ndarray, picture_document: bool) -> np.ndarray:
+    """넘버링을 가릴 수 있는 색인지: 종이보다 훨씬 어둡거나(검정 영역) 종이와 색(a·b)이 다르다(포스트잇).
+
+    lab_pixels는 (..., 3) 모양의 Lab 값. 조금 어두운 얼룩·그늘·붓자국은 가릴 수 있는 것이 아니다.
+    picture_document: 그림·사진 문서로 보이는 경우 (picture_document_suspected 참고)
+    """
+    # CASE: 그림·사진 문서 → 종이 색이 아닌 곳은 모두 센다 (예전 기준). 잰 '종이 색'이 사진 색일 수 있고, 사진 문서의 자르기는
+    # 아직 믿을 만하지 않아 검수필요로 막아 두는 것이 맞다 (설계 8장 2026-11-05 시험: 사진 문서 100장에서 완료로 바뀐 18장 중 정답 2장)
+    if picture_document:
+        return np.linalg.norm(lab_pixels - paper_lab, axis=-1) > 15.0
+    darkness = paper_lab[0] - lab_pixels[..., 0]
+    chroma_difference = np.linalg.norm(lab_pixels[..., 1:] - paper_lab[1:], axis=-1)
+    return (darkness > HIDDEN_BLOCK_MIN_DARKNESS_L) | (chroma_difference > HIDDEN_BLOCK_MIN_CHROMA)
+
+
+def picture_document_suspected(detection: PaperDetection) -> bool:
+    """넘버링 자리의 색 판단에서 '그림·사진 문서'로 보고 예전의 엄격한 기준을 쓸지 정한다.
+
+    그림·사진이 종이 대부분을 차지해 종이 색을 종이 끝 띠에서 쟀거나(paper_color_from_edge), 잰 종이 색이 종이일 수 없게
+    어두우면(어두운 사진을 종이 색으로 잼) 그림·사진 문서다. 2026-11-10 합성 사진 문서(broad_901 330·726번): 종이 색이 L 25~29로 잡혀
+    새 기준으로는 아무것도 세지 않아 자르기가 틀린 사진 문서가 완료로 나갔다.
+    """
+    return bool(detection.paper_color_from_edge or detection.paper_lab[0] < PICTURE_PAPER_MAX_L)
 
 
 def shadow_band_mask(detection: PaperDetection) -> np.ndarray | None:
@@ -402,6 +429,16 @@ def margin_outside_paper_mm(detection: PaperDetection, plan: CropPlan, px_per_mm
     return margin_depth_mm(allowed, plan.frame, plan.rect, px_per_mm, allowed_boxes=(paper_extent, plan.numbering_box))
 
 
+# 넘버링 둘레·우측 하단 모서리 구역에서 '넘버링을 가릴 수 있는 것'으로 볼 색 조건 (2026-11-10 실제 스캔 추가 세트 09·10번: 오래된 종이의 얼룩·
+# 찢긴 끝의 때·그림 붓자국이 덩어리로 세어져 바르게 읽은 넘버링이 검수로 갔다. 가릴 수 있는 것은 검정 영역·포스트잇뿐이다)
+HIDDEN_BLOCK_MIN_DARKNESS_L = 40.0  # 종이보다 이만큼(L) 어두워야 검정 영역으로 본다 (얼룩·때는 보통 L 15~35 차이)
+HIDDEN_BLOCK_MIN_CHROMA = 20.0  # 종이와 색(a·b) 차이가 이만큼 나야 포스트잇으로 본다 (누런 얼룩은 10 안팎)
+HIDDEN_BLOCK_COVER_TOLERANCE = 15.0  # 덮개 색과 이 거리(Lab) 안이면 덮개가 비친 것으로 본다
+# 넘버링 자리가 '그림·사진 위'로 보이는 조건 → 예전 기준(종이 색이 아닌 곳 모두)으로 돌아간다 (occluder_like_pixels 참고)
+PICTURE_PAPER_MAX_L = 45.0  # 잰 종이 색이 이보다 어두우면 종이가 아니라 어두운 사진 색을 종이 색으로 잰 것이다 (종이는 바래도 L 50 넘음)
+HIDDEN_ZONE_PICTURE_RATIO = 0.5  # 모서리 구역의 절반 넘게 종이 색이 아니면 넘버링이 사진·그림 위에 찍힌 것이다
+
+
 def hidden_area_in_main_corner(
     work_bgr: np.ndarray,
     detection: PaperDetection,
@@ -409,9 +446,12 @@ def hidden_area_in_main_corner(
     px_per_mm: float,
     settings: Settings,
 ) -> float:
-    """우측 하단 모서리 구역(넘버링이 보통 찍히는 곳)에서 종이 색이 아닌 큰 덩어리가 차지하는 비율을 구한다.
+    """우측 하단 모서리 구역(넘버링이 보통 찍히는 곳)에서 넘버링을 가릴 수 있는 큰 덩어리가 차지하는 비율을 구한다.
 
-    검정 영역·포스트잇처럼 넓게 칠해진 곳만 센다. 글자 획은 가늘어서 2mm 크기로 열기(opening)하면 사라진다.
+    검정 영역(종이보다 훨씬 어두움)·포스트잇(종이와 색이 다름)처럼 넓게 칠해진 곳만 센다. 글자 획은 가늘어서 2mm 크기로
+    열기(opening)하면 사라지고, 오래된 종이의 얼룩·그늘·그림 붓자국은 종이보다 조금 어두울 뿐이라 세지 않는다.
+    찢어지거나 울퉁불퉁한 종이 끝에서 종이 모양 안으로 들어온 덮개(덮개 색이면서 종이 끝과 이어짐)도 세지 않는다.
+    그림·사진 문서로 보이거나 구역의 절반 넘게 종이 색이 아니면(넘버링이 사진 위) 예전처럼 종이 색이 아닌 곳을 모두 센다.
     조명이 고르지 않았으면 문서 찾기 때와 같게 평평하게 고친 색으로 비교한다.
     """
     paper_mask = detection.paper_mask
@@ -429,10 +469,43 @@ def hidden_area_in_main_corner(
     # CASE: 모서리 구역에 종이가 거의 없음 (찢어졌거나 잘림) → 판단하지 않음
     if zone_paper.sum() < 100:
         return 0.0
-    off_paper = (np.linalg.norm(zone_lab - paper_lab, axis=2) > 15.0).astype(np.uint8) * 255
-    kernel_size = max(3, int(round(2.0 * px_per_mm)) | 1)
-    large_blocks = cv2.morphologyEx(off_paper, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))) > 0
-    return float((large_blocks & zone_paper).sum() / zone_paper.sum())
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (max(3, int(round(2.0 * px_per_mm)) | 1),) * 2)
+    # 예전 기준: 종이 색이 아닌 곳 모두 (넓게 칠해진 곳만 남기려고 2mm 열기)
+    off_paper = occluder_like_pixels(zone_lab, paper_lab, True).astype(np.uint8) * 255
+    loose_ratio = float((cv2.morphologyEx(off_paper, cv2.MORPH_OPEN, kernel) > 0)[zone_paper].mean())
+    # CASE: 그림·사진 문서이거나 모서리 구역의 절반 넘게 종이 색이 아님(넘버링이 사진·그림·큰 라벨 위에 있음) → 예전 기준 그대로
+    # (사진 문서의 자르기는 아직 믿을 만하지 않아 검수필요로 막아 둔다. 2026-11-10 합성 사진 문서 broad_901 006·114번: 구역의 86~92%가 사진)
+    if picture_document_suspected(detection) or loose_ratio > HIDDEN_ZONE_PICTURE_RATIO:
+        return loose_ratio
+    # 보통 문서: 종이보다 훨씬 어두움(검정 영역) 또는 색이 다름(포스트잇)인 곳만 가릴 수 있는 덩어리다. 조금 어두운 얼룩·그늘은 아니다
+    occluder_like = occluder_like_pixels(zone_lab, paper_lab, False).astype(np.uint8) * 255
+    large_blocks = cv2.morphologyEx(occluder_like, cv2.MORPH_OPEN, kernel) > 0
+    leaked_cover = cover_leaking_into_paper(zone_lab, zone_paper, detection.background.mean_lab)
+    return float((large_blocks & zone_paper & ~leaked_cover).sum() / zone_paper.sum())
+
+
+def cover_leaking_into_paper(zone_lab: np.ndarray, zone_paper: np.ndarray, cover_lab: np.ndarray) -> np.ndarray:
+    """모서리 구역 안에서 '덮개 색이면서 종이 끝(종이 밖 또는 구역의 아래·오른쪽 경계)과 이어진' 곳을 돌려준다.
+
+    찢어지거나 울퉁불퉁한 종이 끝에서는 찾은 종이 모양이 실제 종이보다 1~3mm 바깥까지 나가, 그 틈으로 보이는 덮개가
+    종이 위의 어두운 덩어리처럼 세어진다. 덮개 색 덩어리가 종이 끝과 이어져 있으면 종이 위의 것이 아니라 덮개다.
+    구역 한가운데에 따로 있는 덮개 색 덩어리(검은 덮개 위 문서의 검정 영역 등)는 그대로 센다.
+    """
+    cover_like = (np.linalg.norm(zone_lab - cover_lab, axis=2) < HIDDEN_BLOCK_COVER_TOLERANCE).astype(np.uint8)
+    # CASE: 덮개 색이 구역에 없음
+    if not cover_like.any():
+        return np.zeros(zone_paper.shape, dtype=bool)
+    count, labels = cv2.connectedComponents(cover_like, connectivity=8)
+    touches_edge = np.zeros(zone_paper.shape, dtype=bool)
+    touches_edge[~zone_paper] = True
+    touches_edge[-1, :] = True
+    touches_edge[:, -1] = True
+    leaked_labels = np.unique(labels[touches_edge & (cover_like > 0)])
+    leaked_labels = leaked_labels[leaked_labels > 0]
+    # CASE: 종이 끝과 이어진 덮개 색 덩어리가 없음
+    if leaked_labels.size == 0:
+        return np.zeros(zone_paper.shape, dtype=bool)
+    return np.isin(labels, leaked_labels)
 
 
 def decide_status(
@@ -554,11 +627,16 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
         moved_text = ", ".join(f"{angle_selector.SIDE_NAMES_KO[side]} {distance:.1f}mm" for side, distance in moved_bands.items())
         result.notes.append(f"종이 끝의 어두운 띠(복사본 띠 등)를 종이로 보아 남김 ({moved_text})")
     # 심하게 울퉁불퉁한 변은 종이 모양이 실제 종이 끝을 따르게 해, 자르기가 덮개는 줄이고 내용은 남기게 한다 (요구사항 2026-11-07)
-    detection, rough_sides = follow_rough_edges(detection, work_bgr, work_px_per_mm)
+    # 찾은 변이 실제 종이 끝보다 바깥에 놓인 변(닳거나 찢긴 끝)도 같은 방법으로 종이 끝에 맞춘다 (2026-11-10 실제 스캔 추가 세트 01·09·10번)
+    detection, rough_sides, overhang_sides = follow_rough_edges(detection, work_bgr, work_px_per_mm, tuple(moved_bands))
     # CASE: 울퉁불퉁한 변이 있음 → 결과 '참고'에 남긴다
     if rough_sides:
         rough_text = ", ".join(f"{angle_selector.SIDE_NAMES_KO[side]} {depth:.1f}mm" for side, depth in rough_sides.items())
         result.notes.append(f"울퉁불퉁한 종이 끝을 따라 덮개를 줄여 자름 ({rough_text})")
+    # CASE: 종이 끝보다 바깥에 놓인 변이 있음 → 결과 '참고'에 남긴다
+    if overhang_sides:
+        overhang_text = ", ".join(f"{angle_selector.SIDE_NAMES_KO[side]} {depth:.1f}mm" for side, depth in overhang_sides.items())
+        result.notes.append(f"찾은 변이 종이 끝보다 바깥에 놓여 종이 끝에 맞춤 ({overhang_text})")
 
     # 4. 기울기 기준 정하기
     # CASE: 2차 탐색 모델로 외곽을 찾음 → 그 기울기 (더 나란한 두 변의 평균)
