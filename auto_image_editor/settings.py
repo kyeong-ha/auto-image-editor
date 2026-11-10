@@ -37,6 +37,11 @@ class Settings:
 
     # 파일에 DPI 정보가 없거나 이상할 때 쓰는 해상도
     default_dpi: float = 300.0
+    # DPI 정보가 없거나 이상한데 이미지가 작으면(긴 변이 이 픽셀 수 미만) 스캐너 출력이 아니라 줄인 사본으로 보고,
+    # 긴 변을 아래 길이(mm)로 가정해 해상도를 어림한다 (0이면 어림하지 않고 default_dpi를 쓴다).
+    # 2026-11-10 실제 스캔: 970×686·382×512픽셀 사본을 300dpi로 보아 mm 기준(덮개 띠 10mm, 포스트잇 크기 8mm 등)이 실제의 3~7배가 됐다
+    small_image_max_px: int = 1500
+    small_image_assumed_long_mm: float = 297.0
     # 문서를 찾을 때 쓰는 축소 이미지의 해상도
     work_dpi: float = 150.0
 

@@ -137,7 +137,7 @@ flowchart LR
 
 | 단계 | 함수 (파일) | 하는 일 | 설계 |
 |---|---|---|---|
-| 0. 불러오기 | `image_io.read_image`, `make_work_image` | 바이트로 읽어 한글 경로 대응, DPI 읽기(없으면 300), 150dpi 작업 이미지 | [2](design.md#2-불러오기) |
+| 0. 불러오기 | `image_io.read_image`, `make_work_image` | 바이트로 읽어 한글 경로 대응, DPI 읽기(없으면 300, 긴 변 1,500픽셀 미만의 작은 사본은 긴 변 297mm 가정으로 어림), 150dpi 작업 이미지 | [2](design.md#2-불러오기) |
 | 1. 1차 탐색 모델 | `first_search_model.run_first_search` | 스캐너 띠 덮기 → 조명 고치기 → 덮개 색(k-평균) → 덮개 색과 다른 곳 칠하기(마할라노비스 거리) → 네 변 RANSAC → 종이 끝 정밀 재기·그림자 판정 → 찢어진 곳 → 겹친 문서 의심. 색 차이가 아주 작으면 한 변 그림자 기준(`shadow_anchor`) | [3](design.md#3-1차-탐색-모델-first_search_modelpy) |
 | 2. 2차 탐색 모델 | `second_search_model.run_second_search` | 덮개 색 가설마다, 기울기 후보마다 8mm 토막의 밝기·색 계단을 변 방향으로 더해 변 후보를 찾고, 변 검사를 통과한 가장 큰 사각형을 고른 뒤 '확실함' 판정 | [4-2](design.md#4-2-찾는-방법-second_search_modelrun_second_search-2026-11-01-1단계-2026-11-02-빠른-판처리-흐름에-넣음) |
 | 3. 모델 고르기 | `search_model_choice.choose_search_model` | 2차가 확실하고, 변 너머 글자·모서리 너머 종이가 없고, 1차와 변마다 견주어 2차가 맞을 때만 2차 결과로 바꿈 | [4-3](design.md#4-3-모델-고르기-search_model_choicechoose_search_model-설정-use_second_search_model-기본-켬) |
