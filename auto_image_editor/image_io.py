@@ -29,8 +29,9 @@ class LoadedImage:
     """읽어 들인 이미지와 원본 정보."""
 
     bgr: np.ndarray
-    dpi: float  # 처리에 쓸 DPI (파일에 없으면 기본값)
+    dpi: float  # 처리에 쓸 DPI (파일에 없으면 기본값 또는 어림값)
     source: SourceInfo
+    dpi_estimated: bool = False  # DPI 정보가 없는 작은 이미지라 긴 변 길이를 가정해 어림했는지
 
 
 def read_source_info(path: Path) -> SourceInfo:
@@ -68,21 +69,31 @@ def read_source_info(path: Path) -> SourceInfo:
         return SourceInfo(image_format=image_format, mode=image.mode, dpi=dpi, save_options=save_options)
 
 
-def choose_dpi(file_dpi: tuple | None, default_dpi: float) -> float:
-    """파일에 적힌 DPI가 믿을 만하면 쓰고, 아니면 기본값을 쓴다."""
-    # CASE 1: DPI 정보가 없음
-    if not file_dpi:
-        return default_dpi
-    dpi = float(file_dpi[0])
-    # CASE 2: 스캐너 해상도로 보기 어려운 값 (72dpi 기본값 등)
-    if dpi < 100 or dpi > 1200:
-        return default_dpi
-    # CASE 3: 정상
-    return dpi
+# 어림한 해상도의 아래 한계 (dpi). 이보다 낮게 나오면 줄인 사본으로도 보기 어렵다
+ESTIMATED_DPI_MIN = 30.0
 
 
-def read_image(path: Path, default_dpi: float) -> LoadedImage:
-    """이미지 파일을 읽는다. 한글 경로도 지원한다."""
+def choose_dpi(file_dpi: tuple | None, default_dpi: float, image_size: tuple | None = None,
+               small_image_max_px: int = 0, assumed_long_mm: float = 297.0) -> tuple:
+    """처리에 쓸 DPI를 정한다. 돌려주는 값: (dpi, 어림했는지).
+
+    파일에 적힌 DPI가 믿을 만하면 쓴다. 아니면 기본값을 쓰되, 이미지가 작으면(긴 변이 small_image_max_px 미만) 스캐너 출력이
+    아니라 줄인 사본으로 보고 긴 변을 assumed_long_mm로 가정해 어림한다 (small_image_max_px가 0이면 어림하지 않는다).
+    image_size: (너비, 높이) 픽셀.
+    """
+    # CASE 1: 믿을 만한 DPI 정보가 있음 (스캐너 해상도 범위)
+    if file_dpi and 100 <= float(file_dpi[0]) <= 1200:
+        return float(file_dpi[0]), False
+    # CASE 2: DPI 정보가 없거나 이상한데(72dpi 기본값 등) 이미지가 작음 → 줄인 사본으로 보고 긴 변 길이를 가정해 어림한다
+    if image_size is not None and small_image_max_px > 0 and max(image_size) < small_image_max_px:
+        estimated = max(image_size) / assumed_long_mm * 25.4
+        return float(min(default_dpi, max(ESTIMATED_DPI_MIN, estimated))), True
+    # CASE 3: 그 밖에는 기본값
+    return default_dpi, False
+
+
+def read_image(path: Path, default_dpi: float, small_image_max_px: int = 0, assumed_long_mm: float = 297.0) -> LoadedImage:
+    """이미지 파일을 읽는다. 한글 경로도 지원한다. small_image_max_px를 주면 DPI 정보가 없는 작은 이미지의 해상도를 어림한다 (choose_dpi)."""
     data = np.fromfile(str(path), dtype=np.uint8)
     # CASE: 빈 파일 (0바이트) → OpenCV의 영어 오류 대신 알기 쉬운 문장으로 알린다
     if data.size == 0:
@@ -92,7 +103,8 @@ def read_image(path: Path, default_dpi: float) -> LoadedImage:
     if bgr is None:
         raise ValueError("이미지를 열 수 없습니다 (파일이 손상되었거나 이미지 파일이 아님)")
     source = read_source_info(path)
-    return LoadedImage(bgr=bgr, dpi=choose_dpi(source.dpi, default_dpi), source=source)
+    dpi, estimated = choose_dpi(source.dpi, default_dpi, (bgr.shape[1], bgr.shape[0]), small_image_max_px, assumed_long_mm)
+    return LoadedImage(bgr=bgr, dpi=dpi, source=source, dpi_estimated=estimated)
 
 
 def save_image(path: Path, bgr: np.ndarray, source: SourceInfo) -> None:

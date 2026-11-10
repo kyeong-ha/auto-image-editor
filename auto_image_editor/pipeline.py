@@ -601,6 +601,9 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     """불러온 이미지 1장을 처리한다."""
     started = time.perf_counter()
     result = ProcessResult(source_path=source_path, status=STATUS_DONE)
+    # CASE: DPI 정보가 없는 작은 이미지라 해상도를 어림함 → 결과 '참고'에 남긴다 (mm 기준 규칙이 이 해상도로 적용된다)
+    if loaded.dpi_estimated:
+        result.notes.append(f"DPI 정보가 없는 작은 이미지라 긴 변을 {settings.small_image_assumed_long_mm:.0f}mm로 가정해 {loaded.dpi:.0f}dpi로 처리")
     full_bgr = loaded.bgr
     work_bgr = make_work_image(full_bgr, loaded.dpi, settings.work_dpi)
     mapping = ScaleMapping(full_bgr.shape, work_bgr.shape)
@@ -849,7 +852,7 @@ def process_file(path: Path, settings: Settings, reader: NumberingReader) -> tup
     """
     started = time.perf_counter()
     try:
-        loaded = read_image(path, settings.default_dpi)
+        loaded = read_image(path, settings.default_dpi, settings.small_image_max_px, settings.small_image_assumed_long_mm)
     except Exception as error:  # 파일을 열 수 없음
         result = ProcessResult(source_path=path, status=STATUS_ERROR, reasons=[f"파일 읽기 실패: {error}"])
         result.error_detail = traceback.format_exc()
