@@ -111,3 +111,20 @@ def test_nothing_in_bottom_right_means_not_found():
     result, calls = run_find(PORTRAIT, [])
     assert result is None
     assert calls == 3
+
+
+def test_isolated_below_vertical_text_column():
+    """세로쓰기 문서: 본문 글 기둥(넘버링보다 훨씬 높은 덩어리) 바로 아래 여백에 찍힌 넘버링은 외따로 찍힌 것이다.
+
+    2026-11-10 실제 스캔 추가 세트 01번: 글 기둥이 넘버링 2.5mm 위에서 끝나 '윗줄에 겹친 글자'로 봤다.
+    """
+    stamp = OcrItem(box(100, 100, 160, 120), "5192", 0.99)
+    column = OcrItem(box(110, 0, 126, 92), "一二三四五", 0.6)
+    assert is_isolated(stamp, [stamp, column])
+
+
+def test_not_isolated_with_tall_but_not_column_line_above():
+    """윗줄 글자가 넘버링의 3배 높이 안이면 여전히 문단 안의 숫자로 본다 (큰 제목 바로 아래 숫자)."""
+    number = OcrItem(box(100, 100, 160, 120), "2019", 0.99)
+    title_above = OcrItem(box(80, 40, 300, 95), "dolor sit amet", 0.99)
+    assert not is_isolated(number, [number, title_above])
