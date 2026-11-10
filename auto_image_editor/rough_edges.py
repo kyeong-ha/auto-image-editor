@@ -58,6 +58,15 @@ ROUGH_ZONE_SEED_MM = 0.75
 # 덮개 색으로 보여 덮개와 이어지면 글자가 종이에서 빠져 잘렸다. 가는 덮개 틈은 종이로 남지만, 거기 닿은 잉크는 글자 찾기에서 지운다)
 ROUGH_COVER_MIN_WIDTH_MM = 0.6
 
+# 변이 실제 종이 끝보다 바깥에 놓인 변(닳거나 찢겨 들쭉날쭉한 끝, 2026-11-10 실제 스캔 추가 세트 01·09·10번: 변이 종이 끝보다 0.9~1.6mm 바깥에 놓여
+# 종이 모양 안에 덮개가 1~2.4mm 들어왔고, 그 덮개가 글자로 잡혀 자르기가 덮개를 남겼다):
+# 울퉁불퉁하지 않아도 잰 종이 끝의 가운데 값이 변에서 이만큼(mm) 넘게 안쪽이면 그 변의 종이 끝 띠에서 픽셀마다 종이·덮개를 가른다.
+# 곧은 변은 가운데 값이 ±0.4mm 안이다. 이보다 깊이(mm) 들어간 것은 종이 끝이 아니라 복사본 띠·사진 테두리 같은 종이 위 띠일 수 있어 하지 않는다
+EDGE_OVERHANG_MIN_MM = 0.6
+EDGE_OVERHANG_MAX_MM = 3.0
+# 들어간 변 판정에 필요한 잰 곳의 비율 (가운데 값만 보므로 울퉁불퉁 판정보다 적어도 된다)
+EDGE_OVERHANG_MIN_VALID_RATIO = 0.5
+
 
 def outward_normal(start: np.ndarray, end: np.ndarray, center: np.ndarray) -> np.ndarray:
     """start → end 변의 사각형 바깥쪽 단위 법선."""
@@ -163,6 +172,29 @@ def rough_profile(edges: np.ndarray) -> np.ndarray | None:
     return smoothed
 
 
+def overhang_profile(edges: np.ndarray) -> np.ndarray | None:
+    """울퉁불퉁하지는 않지만 변이 실제 종이 끝보다 바깥에 놓인 변이면 다듬은 종이 끝 거리 배열을, 아니면 None을 돌려준다.
+
+    잰 종이 끝 거리의 가운데 값이 EDGE_OVERHANG_MIN_MM 넘게 안쪽(음수)이고 EDGE_OVERHANG_MAX_MM 안이어야 한다.
+    종이 끝이 두 값 사이를 뛰어다니면(종이 끝 가까이의 무늬·다른 종이) 아니다.
+    """
+    valid = np.isfinite(edges) & (np.abs(edges) <= ROUGH_MAX_OFFSET_MM)
+    # CASE: 잰 곳이 적음 → 판단하지 않는다
+    if valid.mean() < EDGE_OVERHANG_MIN_VALID_RATIO:
+        return None
+    median = float(np.median(edges[valid]))
+    # CASE: 변이 종이 끝에 맞음 (곧은 변), 또는 너무 깊이 들어감 (종이 위 띠일 수 있음)
+    if median > -EDGE_OVERHANG_MIN_MM or median < -EDGE_OVERHANG_MAX_MM:
+        return None
+    jumps = np.abs(np.diff(edges[valid]))
+    # CASE: 종이 끝이 이어지지 않고 뛰어다님 → 종이 끝이 아니다
+    if len(jumps) and (jumps > ROUGH_MAX_JUMP_MM).mean() > ROUGH_MAX_JUMP_RATIO:
+        return None
+    positions = np.arange(len(edges), dtype=np.float64)
+    filled = np.interp(positions, positions[valid], edges[valid])
+    return cv2.medianBlur(filled.astype(np.float32).reshape(1, -1), 5).ravel().astype(np.float64)
+
+
 def cover_in_zone(lab: np.ndarray, quad: np.ndarray, side: str, normal: np.ndarray, profile: np.ndarray, covers: np.ndarray,
                   paper: np.ndarray, px_per_mm: float) -> tuple:
     """울퉁불퉁한 변의 종이 끝 띠에서 덮개인 픽셀을 가른다. 돌려주는 값: (띠 마스크, 덮개 마스크)
@@ -207,17 +239,21 @@ def cover_in_zone(lab: np.ndarray, quad: np.ndarray, side: str, normal: np.ndarr
     return zone, cover
 
 
-def follow_rough_edges(detection: PaperDetection, work_bgr: np.ndarray, px_per_mm: float) -> tuple:
-    """찾은 변 중 심하게 울퉁불퉁한 변은 종이 모양이 실제 종이 끝을 따르게 바꾼다.
+def follow_rough_edges(detection: PaperDetection, work_bgr: np.ndarray, px_per_mm: float, skip_overhang_sides: tuple = ()) -> tuple:
+    """찾은 변 중 심하게 울퉁불퉁한 변과, 실제 종이 끝보다 바깥에 놓인 변은 종이 모양이 실제 종이 끝을 따르게 바꾼다.
 
-    돌려주는 값: (바꾼 문서 찾기 결과, 바꾼 변 이름 → 울퉁불퉁한 깊이(mm, 5~95% 폭)). 바꾼 변이 없으면 받은 결과 그대로.
+    돌려주는 값: (바꾼 문서 찾기 결과, 울퉁불퉁한 변 이름 → 깊이(mm, 5~95% 폭), 종이 끝보다 바깥에 놓인 변 이름 → 들어간 깊이(mm)).
+    바꾼 변이 없으면 받은 결과 그대로.
     이미지 끝을 변으로 쓴 변(기울기 기준으로 쓰지 않는 변)은 보지 않는다. 네 변 사각형(quad)과 기울기는 그대로 둔다.
-    울퉁불퉁한 변의 종이 끝 띠 안에서는 픽셀마다 종이·덮개를 갈라(바깥 덮개와 이어진 덮개 색만 덮개) 종이 모양을 정하고,
+    두 종류 변 모두 종이 끝 띠 안에서는 픽셀마다 종이·덮개를 갈라(바깥 덮개와 이어진 덮개 색만 덮개) 종이 모양을 정하고,
     띠 밖은 받은 종이 모양 그대로 둔다. 그 변은 그림자로 보지 않는다.
+    skip_overhang_sides: 종이 끝보다 바깥에 놓였는지 보지 않을 변 (종이 끝의 어두운 띠를 종이로 보아 변을 옮긴 변: 그 띠는 덮개 색이라
+        종이 끝이 안쪽에 있는 것처럼 재어진다). 울퉁불퉁 판정은 그대로 한다.
+    rough_sides(접히거나 찢어진 모서리 판정에 쓰임)에는 울퉁불퉁한 변만 넣는다: 바깥에 놓인 변의 찢어진 모서리는 그대로 모서리로 본다.
     """
     # CASE: 네 변 사각형이 없음
     if detection.quad is None:
-        return detection, {}
+        return detection, {}, {}
     quad = np.asarray(detection.quad, dtype=np.float64)
     center = quad.mean(axis=0)
     lab = detection.corrected_lab(cv2.GaussianBlur(work_bgr, (0, 0), 1.0))
@@ -225,6 +261,7 @@ def follow_rough_edges(detection: PaperDetection, work_bgr: np.ndarray, px_per_m
     zones = np.zeros(shape, dtype=np.uint8)
     covers_found = np.zeros(shape, dtype=np.uint8)
     rough = {}
+    overhang = {}
     for side, (first, second) in CORNERS_OF_SIDE.items():
         side_line = detection.sides.get(side)
         # CASE: 기울기 기준으로 쓰지 않는 변(이미지 끝 등) → 보지 않는다
@@ -233,32 +270,42 @@ def follow_rough_edges(detection: PaperDetection, work_bgr: np.ndarray, px_per_m
         normal = outward_normal(quad[first], quad[second], center)
         _, edges, covers, paper = measure_paper_edge(lab, quad[first], quad[second], normal, px_per_mm)
         profile = rough_profile(edges)
-        # CASE: 울퉁불퉁하지 않은 변 → 그대로
+        is_rough = profile is not None
+        # CASE: 울퉁불퉁하지 않음 → 변이 실제 종이 끝보다 바깥에 놓였는지 본다 (어두운 띠를 종이로 본 변은 보지 않는다)
+        if profile is None and side not in skip_overhang_sides:
+            profile = overhang_profile(edges)
+        # CASE: 곧게 종이 끝에 맞는 변 → 그대로
         if profile is None or paper is None:
             continue
         zone, cover = cover_in_zone(lab, quad, side, normal, profile, covers, paper, px_per_mm)
         zones = cv2.bitwise_or(zones, zone)
         covers_found = cv2.bitwise_or(covers_found, cover)
-        low, high = np.percentile(profile, [5, 95])
-        rough[side] = round(float(high - low), 1)
-    # CASE: 울퉁불퉁한 변이 없음
-    if not rough:
-        return detection, {}
+        # CASE 1: 울퉁불퉁한 변 → 깊이(5~95% 폭)를 적는다
+        if is_rough:
+            low, high = np.percentile(profile, [5, 95])
+            rough[side] = round(float(high - low), 1)
+        # CASE 2: 종이 끝보다 바깥에 놓인 변 → 들어간 깊이(가운데 값)를 적는다
+        else:
+            overhang[side] = round(float(-np.median(profile)), 1)
+    # CASE: 바꿀 변이 없음
+    if not rough and not overhang:
+        return detection, {}, {}
     zone_paper = cv2.bitwise_and(zones, cv2.bitwise_not(covers_found))
     paper = cv2.bitwise_or(cv2.bitwise_and(detection.paper_mask, cv2.bitwise_not(zones)), zone_paper)
     # 울퉁불퉁한 변은 그림자로 보지 않는다: 어두운 덮개가 들어간 곳마다 보이면 그 변 안쪽이 그림자 띠로 잡히고,
     # 띠 안 잔 들쭉날쭉이 글자로 보여 자르기가 덮개를 남겼다. 픽셀마다 가른 종이 끝이 그 띠를 대신한다
+    changed = set(rough) | set(overhang)
     sides = dict(detection.sides)
-    for side in rough:
+    for side in changed:
         sides[side] = replace(sides[side], has_shadow=False, shadow_width_mm=0.0, shadow_outer_line=None)
     return replace(
         detection,
         paper_mask=paper,
         component_mask=cv2.bitwise_or(cv2.bitwise_and(detection.component_mask, cv2.bitwise_not(zones)), zone_paper),
         sides=sides,
-        edge_band_masks={side: band for side, band in detection.edge_band_masks.items() if side not in rough},
-        transition_band_masks={side: band for side, band in detection.transition_band_masks.items() if side not in rough},
+        edge_band_masks={side: band for side, band in detection.edge_band_masks.items() if side not in changed},
+        transition_band_masks={side: band for side, band in detection.transition_band_masks.items() if side not in changed},
         rough_sides=tuple(rough),
         rough_zone_mask=zones,
-    ), rough
+    ), rough, overhang
 
