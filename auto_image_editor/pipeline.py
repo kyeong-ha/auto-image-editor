@@ -627,11 +627,16 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
         moved_text = ", ".join(f"{angle_selector.SIDE_NAMES_KO[side]} {distance:.1f}mm" for side, distance in moved_bands.items())
         result.notes.append(f"종이 끝의 어두운 띠(복사본 띠 등)를 종이로 보아 남김 ({moved_text})")
     # 심하게 울퉁불퉁한 변은 종이 모양이 실제 종이 끝을 따르게 해, 자르기가 덮개는 줄이고 내용은 남기게 한다 (요구사항 2026-11-07)
-    detection, rough_sides = follow_rough_edges(detection, work_bgr, work_px_per_mm)
+    # 찾은 변이 실제 종이 끝보다 바깥에 놓인 변(닳거나 찢긴 끝)도 같은 방법으로 종이 끝에 맞춘다 (2026-11-10 실제 스캔 추가 세트 01·09·10번)
+    detection, rough_sides, overhang_sides = follow_rough_edges(detection, work_bgr, work_px_per_mm, tuple(moved_bands))
     # CASE: 울퉁불퉁한 변이 있음 → 결과 '참고'에 남긴다
     if rough_sides:
         rough_text = ", ".join(f"{angle_selector.SIDE_NAMES_KO[side]} {depth:.1f}mm" for side, depth in rough_sides.items())
         result.notes.append(f"울퉁불퉁한 종이 끝을 따라 덮개를 줄여 자름 ({rough_text})")
+    # CASE: 종이 끝보다 바깥에 놓인 변이 있음 → 결과 '참고'에 남긴다
+    if overhang_sides:
+        overhang_text = ", ".join(f"{angle_selector.SIDE_NAMES_KO[side]} {depth:.1f}mm" for side, depth in overhang_sides.items())
+        result.notes.append(f"찾은 변이 종이 끝보다 바깥에 놓여 종이 끝에 맞춤 ({overhang_text})")
 
     # 4. 기울기 기준 정하기
     # CASE: 2차 탐색 모델로 외곽을 찾음 → 그 기울기 (더 나란한 두 변의 평균)
