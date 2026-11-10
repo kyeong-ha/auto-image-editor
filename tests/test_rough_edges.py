@@ -90,3 +90,26 @@ def test_skipped_side_keeps_dark_band_as_paper():
     fitted, rough, overhang = follow_rough_edges(detection, image, PX_PER_MM, skip_overhang_sides=("bottom",))
     assert rough == {} and overhang == {}
     assert np.array_equal(fitted.paper_mask, detection.paper_mask)
+
+
+def test_shadowed_paper_strip_is_not_cover():
+    """변 안쪽의 띠가 덮개 색이 아니라 어두워진 종이(종이 위 그림자, 종이와 덮개의 중간 색)면 종이 모양을 바꾸지 않는다.
+
+    2026-11-10 합성 broad_901 313번: 종이 위 그림자 띠를 덮개로 보아 위를 4.9mm 잘라 낱말이 잘렸다.
+    """
+    image, detection = make_detection((40, 40, 440, 526), (40, 40, 440, 526))
+    image[518:526, 40:440] = (150, 155, 157)  # 아래 2mm가 그림자로 어두워진 종이 (덮개 L 29, 종이 L 95, 띠 L 63)
+    fitted, rough, overhang = follow_rough_edges(detection, image, PX_PER_MM)
+    assert rough == {} and overhang == {}
+    assert np.array_equal(fitted.paper_mask, detection.paper_mask)
+
+
+def test_side_with_shadow_band_is_not_fitted():
+    """그림자 띠가 있는 변은 바깥에 놓였는지 보지 않는다 (종이 위 그림자가 종이 끝처럼 재어진다)."""
+    from dataclasses import replace
+    image, detection = make_detection((40, 40, 440, 520), (40, 40, 440, 526))
+    sides = dict(detection.sides)
+    sides["bottom"] = replace(sides["bottom"], has_shadow=True, shadow_width_mm=1.5)
+    detection = replace(detection, sides=sides)
+    fitted, rough, overhang = follow_rough_edges(detection, image, PX_PER_MM)
+    assert overhang == {} and np.array_equal(fitted.paper_mask, detection.paper_mask)
