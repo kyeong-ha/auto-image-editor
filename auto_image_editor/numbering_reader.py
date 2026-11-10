@@ -192,6 +192,10 @@ def enhanced_variants(image_bgr: np.ndarray, stroke_px: float) -> list:
     return [("원본", image_bgr), ("선 강조", strokes_image), ("대비 강화", contrast_image)]
 
 
+# 윗줄·아랫줄 판단에서 글자 줄로 볼 이웃 덩어리의 최대 높이 (넘버링 높이의 배수). 이보다 높으면 세로쓰기 글 기둥·그림이다
+ISOLATION_MAX_NEIGHBOR_HEIGHT_RATIO = 3.0
+
+
 def is_isolated(item: OcrItem, items: list) -> bool:
     """글자 덩어리 주변(같은 줄 옆, 바로 윗줄·아랫줄)에 다른 글자가 없는지 확인한다.
 
@@ -213,6 +217,10 @@ def is_isolated(item: OcrItem, items: list) -> bool:
         # CASE: 같은 줄에 바로 붙은 글자가 있음 → 본문 일부일 수 있음
         if same_row and horizontal_gap < height * 1.5:
             return False
+        # CASE: 넘버링보다 훨씬 높은 덩어리(세로쓰기 글 기둥·큰 그림) → 문단의 윗줄·아랫줄이 아니므로 아래 판단에서 뺀다
+        # (2026-11-10 실제 스캔: 세로쓰기 문서에서 본문 기둥 바로 아래 여백에 찍힌 넘버링을 본문 숫자로 봤다)
+        if other_y1 - other_y0 > height * ISOLATION_MAX_NEIGHBOR_HEIGHT_RATIO:
+            continue
         # CASE: 바로 윗줄·아랫줄에 겹쳐 놓인 글자가 있음 → 문단 안의 숫자일 수 있음
         if horizontal_gap < height * 0.5 and vertical_gap < height * 0.8:
             return False
