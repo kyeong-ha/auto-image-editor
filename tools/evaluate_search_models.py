@@ -100,7 +100,7 @@ def evaluate_one(image_path: str, use_hint: bool = False) -> dict:
         record["skipped"] = "겹친 문서"
         return record
     settings = Settings()
-    loaded = read_image(path, settings.default_dpi)
+    loaded = read_image(path, settings.default_dpi, settings.small_image_max_px, settings.small_image_assumed_long_mm)
     work_bgr = make_work_image(loaded.bgr, loaded.dpi, settings.work_dpi)
     mapping = ScaleMapping(loaded.bgr.shape, work_bgr.shape)
     px_per_mm = loaded.dpi / 25.4 / mapping.factor

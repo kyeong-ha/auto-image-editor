@@ -108,7 +108,7 @@ def join_panels(panels: list, header: str) -> np.ndarray:
 
 def make_pipeline_steps(path: Path, reader: NumberingReader, settings: Settings) -> np.ndarray:
     """한 장이 처리되는 단계를 네 칸 그림으로 만든다."""
-    loaded = read_image(path, settings.default_dpi)
+    loaded = read_image(path, settings.default_dpi, settings.small_image_max_px, settings.small_image_assumed_long_mm)
     result = process_loaded(loaded, settings, reader, path)
     geometry = result.geometry
     original, scale = fit_height(loaded.bgr, PANEL_HEIGHT)
@@ -151,8 +151,8 @@ def search_model_panel(loaded: LoadedImage, settings: Settings, title: str) -> n
 
 def make_search_model_cases(pretest: Path, settings: Settings) -> np.ndarray:
     """1차·2차 탐색 모델 비교 그림 (세 칸)을 만든다."""
-    same = read_image(pretest / SAME_OUTLINE_IMAGE, settings.default_dpi)
-    white = read_image(pretest / WHITE_ON_WHITE_IMAGE, settings.default_dpi)
+    same = read_image(pretest / SAME_OUTLINE_IMAGE, settings.default_dpi, settings.small_image_max_px, settings.small_image_assumed_long_mm)
+    white = read_image(pretest / WHITE_ON_WHITE_IMAGE, settings.default_dpi, settings.small_image_max_px, settings.small_image_assumed_long_mm)
     # 그림이 종이 대부분을 차지하고 위·왼쪽이 이미지 끝에 걸린 문서 (새 상황 세트 시드 107의 274번, 종단 테스트와 같은 이미지)
     seed = 107 * 100000 + 274
     options = random_varied_options(274, random.Random(seed))

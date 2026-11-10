@@ -276,7 +276,7 @@ def evaluate_one(image_path: str, failure_dir: str | None, use_second_search_mod
         settings.use_second_search_model = use_second_search_model
     path = Path(image_path)
     truth = json.loads(truth_path_for(path).read_text(encoding="utf-8"))
-    loaded = read_image(path, settings.default_dpi)
+    loaded = read_image(path, settings.default_dpi, settings.small_image_max_px, settings.small_image_assumed_long_mm)
     result = process_loaded(loaded, settings, get_reader(), path)
     options = truth["options"]
 

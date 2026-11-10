@@ -58,7 +58,7 @@ def add_caption(panel_bgr: np.ndarray, caption: str) -> np.ndarray:
 
 def make_comparison(path: Path, title: str, reader: NumberingReader, settings: Settings) -> np.ndarray:
     """한 장을 처리해 처리 전·후를 나란히 놓은 그림을 만든다."""
-    loaded = read_image(path, settings.default_dpi)
+    loaded = read_image(path, settings.default_dpi, settings.small_image_max_px, settings.small_image_assumed_long_mm)
     result = process_loaded(loaded, settings, reader, path)
     before = add_caption(fit_height(loaded.bgr, PANEL_HEIGHT), "처리 전 (스캔 원본)")
     # CASE 1: 완료 → 잘라 낸 결과 이미지
