@@ -27,7 +27,7 @@
 | 1 | 이 문서의 1~3장 | 전체 그림과 파일 관계 |
 | 2 | `auto_image_editor/pipeline.py`의 `process_loaded` | 한 장을 처리하는 "목차" 같은 함수. 단계마다 어떤 함수를 부르는지만 먼저 훑기 |
 | 3 | 이 문서의 4장을 보며 단계별 파일 | 처리 순서대로 한 파일씩 (아래 순서) |
-| 4 | `second_search_model.py`, `edge_bands.py`, `rough_edges.py` | 어려운 경우를 보완하는 부분 (처음에는 건너뛰어도 됨) |
+| 4 | `second_search_model.py`, `edge_bands.py`, `rough_edges.py`, `whole_image.py` | 어려운 경우를 보완하는 부분 (처음에는 건너뛰어도 됨) |
 | 5 | `batch_runner.py`, `gui.py` | 여러 장 처리·저장, 화면 |
 | 6 | `tools/`, `tests/` | 합성 이미지·채점, 자동 테스트 |
 
@@ -83,6 +83,7 @@
 | `auto_image_editor/numbering_reader.py` | 404 | 넘버링 찾기·읽기(OCR), 본문 숫자와 구별하는 규칙 |
 | `auto_image_editor/content_detector.py` | 806 | 내용(잉크·그림) 영역 찾기, 작고 외딴 점·종이 끝 변색 띠 지우기 |
 | `auto_image_editor/attachments.py` | 229 | 종이 끝을 넘어 튀어나온 부착물(포스트잇 등) 찾기 |
+| `auto_image_editor/whole_image.py` | 118 | 흰 바탕을 가득 채운 복사본처럼 이미지 전체가 문서인 경우 알아보기 |
 | `auto_image_editor/crop_planner.py` | 556 | 자를 영역 계산, 기울기 미세 재보정 |
 | `auto_image_editor/geometry.py` | 172 | 회전·이동 같은 좌표 계산, 직선, RANSAC |
 | `auto_image_editor/image_io.py` | 127 | 한글 경로 읽기, 원본과 같은 화질 설정으로 저장 |
@@ -125,6 +126,7 @@ flowchart LR
     pipeline --> numbering[numbering_reader.py]
     pipeline --> content[content_detector.py]
     pipeline --> attach[attachments.py]
+    pipeline --> whole[whole_image.py]
     content --> attach
     pipeline --> crop[crop_planner.py]
     first --> anchor[shadow_anchor.py]
@@ -166,6 +168,7 @@ flowchart LR
 | 1. 1차 탐색 모델 | `first_search_model.run_first_search` | 덮개 색을 알아내 종이 영역을 가려내고 네 변·그림자를 찾음 | [3](design.md#3-1차-탐색-모델-first_search_modelpy) |
 | 2. 2차 탐색 모델 | `second_search_model.run_second_search` | 곧은 변 네 개로 둘러싸인 사각형을 직접 맞추고 '확실함' 판정 | [4-2](design.md#4-2-찾는-방법-second_search_modelrun_second_search-2026-11-01-1단계-2026-11-02-빠른-판처리-흐름에-넣음) |
 | 3. 모델 고르기 | `search_model_choice.choose_search_model` | 2차가 확실하고 1차보다 맞을 때만 2차 결과로 바꿈 | [4-3](design.md#4-3-모델-고르기-search_model_choicechoose_search_model-설정-use_second_search_model-기본-켬) |
+| 3-1. 이미지 전체 판정 | `whole_image.document_fills_image` | 종이·덮개 색이 같아 못 찾았고 찾은 종이 밖에 잉크가 넓으면 이미지 전체를 문서로 (자르지 않음) | [4-6](design.md#4-6-이미지-전체가-문서인-경우-whole_imagepy-2026-11-11) |
 | 4. 종이 끝 다듬기 | `edge_bands.extend_over_printed_bands`, `rough_edges.follow_rough_edges` | 복사본 띠는 종이로, 울퉁불퉁한 변은 실제 종이 끝을 따라 | [6](design.md#6-종이-끝-다듬기) |
 | 5. 기울기 | `angle_selector.choose_angle_from_sides` | 기준 우선순위대로 기울기를 정함 | [7](design.md#7-기울기-기준-angle_selectorpy) |
 | 6. 넘버링 | `numbering_reader.find_numbering` | 우측 하단만 원본 해상도로 OCR, 본문 숫자 구별 | [8](design.md#8-넘버링-numbering_readerpy) |
