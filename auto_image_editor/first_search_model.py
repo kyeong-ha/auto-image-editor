@@ -132,6 +132,8 @@ class PaperDetection:
     rough_sides: tuple = ()
     # 울퉁불퉁한 변의 종이 끝 띠 (rough_edges.follow_rough_edges). 글자 찾기에서 이 띠 안 종이를 더 깎는다
     rough_zone_mask: np.ndarray | None = None
+    # 종이와 덮개 색이 같아 외곽을 못 찾아 이미지 전체를 문서로 봤으면 그 이유 (whole_image.document_fills_image). 아니면 ""
+    whole_image_reason: str = ""
 
     def corrected_lab(self, work_bgr: np.ndarray) -> np.ndarray:
         """작업 이미지(BGR)를 Lab으로 바꾸고, 고르지 않은 조명을 문서 찾기 때와 같게 평평하게 고친다."""
