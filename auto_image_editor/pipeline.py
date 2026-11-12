@@ -898,7 +898,8 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
         # 종이와 덮개 색이 다르면 '선 너머가 다시 종이 밝기' 조건에서 걸러진다)
         colored_sides = colored_line_boundary_sides(detection, work_bgr, work_px_per_mm)
         # 검산: 찾은 외곽의 변과 '바깥 여백이 끝나는 곳'(다른 방법으로 잰 것)이 크게 다른 변이 있는지 본다
-        outline_mismatch = outline_margin_mismatch(detection, work_bgr, work_px_per_mm)
+        # (자르기선이 여백 끝까지 닿아 있는 변은 빼도록 실제로 자를 사각형도 넘긴다)
+        outline_mismatch = outline_margin_mismatch(detection, work_bgr, work_px_per_mm, transform_points(mapping.full_to_work, crop_polygon))
     decide_status(result, detection, decision, numbering, settings, paper_area_ratio, off_paper_ratio, main_corner_hidden_ratio, margin_mm,
                   printed_sides, colored_sides,
                   [] if margin_frame is None else margin_frame.faint_sides, [] if margin_frame is None else margin_frame.lone_sides,
