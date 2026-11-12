@@ -160,3 +160,19 @@ def test_really_wavy_edge_on_low_contrast_paper_is_still_followed():
     fitted, rough, _ = follow_rough_edges(detection, image, PX_PER_MM)
     assert "top" in rough, rough
     assert fitted.paper_mask[84, 131] == 0   # 물결 골짜기(덮개가 14px 들어온 곳)는 종이에서 빠진다
+
+
+def test_edge_stains_are_not_cover_even_on_side_with_shadow_band():
+    """그림자 띠를 찾은 변에서도 종이 가장자리의 어두운 때는 덮개가 아니다 → 종이를 깎지 않는다.
+
+    2026-11-12 실제 4차 11번: 위 변에 그림자 띠가 잡히는데, 그 변에서만 '덮개에 가까운 색은 덮개'로 보면 위 빈 종이 약 7mm를 깎았다.
+    (종이 밖 그림자와 종이 가장자리의 때는 색만으로 가를 수 없어, 그림자 띠를 조금 남기더라도 종이를 지키는 쪽을 택했다)
+    """
+    from dataclasses import replace
+    image, detection = make_low_contrast_detection(stains=True)
+    sides = dict(detection.sides)
+    sides["top"] = replace(sides["top"], has_shadow=True, shadow_width_mm=2.0)
+    detection = replace(detection, sides=sides)
+    fitted, rough, overhang = follow_rough_edges(detection, image, PX_PER_MM)
+    assert rough == {} and overhang == {}, (rough, overhang)
+    assert (fitted.paper_mask == detection.paper_mask).all()
