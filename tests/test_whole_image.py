@@ -11,7 +11,7 @@ from auto_image_editor.image_io import read_image
 from auto_image_editor.numbering_reader import NumberingReader
 from auto_image_editor.pipeline import ScaleMapping, make_work_image, process_loaded, run_first_search
 from auto_image_editor.settings import STATUS_REVIEW, Settings
-from auto_image_editor.whole_image import apply_copy_frame, document_fills_image, find_copy_frame, whole_image_detection
+from auto_image_editor.whole_image import apply_margin_frame, document_fills_image, find_margin_frame, whole_image_detection
 from tools.make_synthetic import SampleOptions, generate_sample, save_sample
 
 WIDTH, HEIGHT = 1792, 2400  # 300dpi 기준 약 152×203mm (실제 복사본과 같은 크기)
@@ -78,17 +78,17 @@ def test_whole_image_result_is_cut_at_copy_frame(tmp_path):
     result = process_loaded(read_image(path, 300), Settings(), NumberingReader(), path)
     assert not any("이미지 전체" in reason or "여백" in reason or "테두리 선" in reason for reason in result.reasons), result.reasons
     note = next(n for n in result.notes if "이미지 전체를 문서로 봄" in n)
-    assert "복사 테두리에 맞춰 바깥 여백을 잘라냄" in note and "위" in note and "왼쪽" in note and "아래" in note and "오른쪽" not in note, note
+    assert "테두리에 맞춰 바깥 여백을 잘라냄" in note and "위" in note and "왼쪽" in note and "아래" in note and "오른쪽" not in note, note
     assert abs(result.paper_angle_deg) < 0.3  # 합성 복사본은 기울지 않았다
     width, height = result.geometry["output_size"]
-    # 위·아래·왼쪽 테두리는 이미지 끝에서 60px(5mm)에서 시작한다 → 그만큼만 잘려 나간다 (1mm 안에서)
-    assert abs(width - (WIDTH - 60)) <= 12 and abs(height - (HEIGHT - 120)) <= 12, (width, height)
-    # 띠(위 60~150, 아래 2250~2340, 왼쪽 60~110)가 결과에 남아 있고(바깥 끝이 결과 가장자리에서 0.5mm 안), 글줄·표는 모두 안에 있다
+    # 위·아래·왼쪽 테두리는 이미지 끝에서 60px(5mm)에서 시작한다 → 그 바깥 여백만 잘려 나간다 (테두리 바깥으로 변마다 1mm 안에서)
+    assert 0 <= width - (WIDTH - 60) <= 12 and 0 <= height - (HEIGHT - 120) <= 24, (width, height)
+    # 띠(위 60~150, 아래 2250~2340, 왼쪽 60~110)가 통째로 결과에 남아 있고(바깥 끝이 결과 가장자리에서 0~1mm 안쪽), 글줄·표도 모두 안에 있다
     from auto_image_editor.geometry import transform_points
-    half_mm = 6
+    one_mm = 12
     band_corners = transform_points(result.geometry["output_matrix"], [[60, 60], [1700, 60], [1700, 2340], [60, 2340]])
-    assert abs(band_corners[:, 0].min()) <= half_mm and abs(band_corners[:, 1].min()) <= half_mm, band_corners
-    assert abs(band_corners[:, 1].max() - height) <= half_mm, (band_corners, height)
+    assert 0 <= band_corners[:, 0].min() <= one_mm and 0 <= band_corners[:, 1].min() <= one_mm, band_corners
+    assert 0 <= height - band_corners[:, 1].max() <= one_mm, (band_corners, height)
     content = transform_points(result.geometry["output_matrix"], [[300, 400], [1600, 400], [1600, 1900], [300, 1900]])
     assert content[:, 0].min() >= 0 and content[:, 1].min() >= 0 and content[:, 0].max() <= width and content[:, 1].max() <= height
 
@@ -97,8 +97,8 @@ def copy_frame_of(image: np.ndarray, reader_function=None):
     """이미지를 '이미지 전체' 문서로 놓고 복사 테두리를 찾는다. 돌려주는 값: (테두리, 테두리를 적용한 문서 찾기 결과, mm당 픽셀)."""
     detection, work, px_per_mm = first_search_of(image)
     whole = whole_image_detection(detection, work, px_per_mm, "시험")
-    frame = find_copy_frame(whole, work, px_per_mm, reader_function)
-    return frame, apply_copy_frame(whole, frame), px_per_mm
+    frame = find_margin_frame(whole, work, px_per_mm, reader_function)
+    return frame, apply_margin_frame(whole, frame, 0.0), px_per_mm
 
 
 def test_text_outside_frame_keeps_that_side():
@@ -121,7 +121,7 @@ def test_small_footer_outside_frame_is_found_by_reading(tmp_path):
     cv2.imwrite(str(path), image, [cv2.IMWRITE_JPEG_QUALITY, 92])
     result = process_loaded(read_image(path, 300), Settings(), NumberingReader(), path)
     note = next(n for n in result.notes if "이미지 전체를 문서로 봄" in n)
-    cut_text, _, kept_text = note.partition("테두리 바깥에 글자가 있어 남김")
+    cut_text, _, kept_text = note.partition("자르지 않고 남김")
     assert "아래" in kept_text and "아래" not in cut_text.split("바깥 여백을 잘라냄")[-1], note
     assert "위" in cut_text and "왼쪽" in cut_text, note
     # 바닥글(y 2350~2378)이 결과 안에 남아 있다
@@ -154,26 +154,40 @@ def draw_text_lines(image: np.ndarray, left: int, rows: range) -> None:
         cv2.putText(image, "Report on the copied paper 2015-12-16 page", (left, row), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (0, 0, 0), 2, cv2.LINE_AA)
 
 
-def make_framed_copy(top_line_start: float = 0.0, top_line_end: float = 1.0, top_line_y: int = FRAME_TOP) -> np.ndarray:
+def make_framed_copy(top_line_start: float = 0.0, top_line_end: float = 1.0, top_line_y: int = FRAME_TOP,
+                     frame_bgr: tuple = (0, 0, 0), paper_bgr: tuple = (255, 255, 255)) -> np.ndarray:
     """신규 세트 01번을 본뜬 복사본: 네 변의 복사 테두리(가는 선·왼쪽 띠), 그 안쪽의 검은 얼룩(위)·굵은 띠(아래)·띠 밑 바닥글, 본문 글줄.
 
     top_line_start, top_line_end: 위 선이 이어진 구간 (테두리 폭에 대한 비율). 실제 복사본은 위 선이 절반쯤만 이어져 있다.
     top_line_y: 위 선의 높이 (기본은 왼쪽·오른쪽 테두리의 위 끝과 같은 높이).
+    frame_bgr: 테두리의 색 (검정이 아닐 수 있다). paper_bgr: 종이와 여백의 색 (흰색이 아닐 수 있다. 종이 끝이 안 보이므로 둘은 같은 색이다).
     """
     image = np.full((HEIGHT, WIDTH, 3), 255, np.uint8)
     frame_width = FRAME_RIGHT - FRAME_LEFT
-    cv2.rectangle(image, (FRAME_LEFT + int(top_line_start * frame_width), top_line_y),
-                  (FRAME_LEFT + int(top_line_end * frame_width), top_line_y + 5), (0, 0, 0), -1)                       # 위: 가는 선
-    cv2.rectangle(image, (FRAME_LEFT, FRAME_TOP), (FRAME_LEFT + 30, FRAME_BOTTOM), (0, 0, 0), -1)                      # 왼쪽: 띠 (2.5mm)
-    cv2.rectangle(image, (FRAME_RIGHT - 13, FRAME_TOP), (FRAME_RIGHT, FRAME_BOTTOM), (0, 0, 0), -1)                    # 오른쪽: 선 (1.1mm)
-    cv2.rectangle(image, (FRAME_LEFT, FRAME_BOTTOM - 9), (FRAME_RIGHT, FRAME_BOTTOM), (0, 0, 0), -1)                   # 아래: 선 (0.8mm)
-    # 테두리 안쪽: 위의 비스듬한 검은 얼룩, 아래의 굵은 띠와 띠 밑 바닥글
+    # 테두리 안쪽: 위의 비스듬한 검은 얼룩, 아래의 굵은 띠와 띠 밑 바닥글, 본문 글줄
     smear = np.array([[FRAME_LEFT + 40, 210], [FRAME_RIGHT - 20, 330], [FRAME_RIGHT - 20, 480], [900, 400], [FRAME_LEFT + 40, 290]])
     cv2.fillPoly(image, [smear], (0, 0, 0))
     cv2.rectangle(image, (245, 2080), (1640, 2200), (0, 0, 0), -1)
     cv2.putText(image, "NOTICE-1111-22222-33333-44444", (250, 2232), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 2, cv2.LINE_AA)
     draw_text_lines(image, 330, range(620, 1900, 75))
+    # 종이·여백 색을 입힌다 (흰색 → paper_bgr, 검정은 그대로)
+    image = (image.astype(np.float32) * (np.array(paper_bgr, np.float32) / 255.0)).astype(np.uint8)
+    # 테두리 (frame_bgr)
+    cv2.rectangle(image, (FRAME_LEFT + int(top_line_start * frame_width), top_line_y),
+                  (FRAME_LEFT + int(top_line_end * frame_width), top_line_y + 5), frame_bgr, -1)                       # 위: 가는 선
+    cv2.rectangle(image, (FRAME_LEFT, FRAME_TOP), (FRAME_LEFT + 30, FRAME_BOTTOM), frame_bgr, -1)                      # 왼쪽: 띠 (2.5mm)
+    cv2.rectangle(image, (FRAME_RIGHT - 13, FRAME_TOP), (FRAME_RIGHT, FRAME_BOTTOM), frame_bgr, -1)                    # 오른쪽: 선 (1.1mm)
+    cv2.rectangle(image, (FRAME_LEFT, FRAME_BOTTOM - 9), (FRAME_RIGHT, FRAME_BOTTOM), frame_bgr, -1)                   # 아래: 선 (0.8mm)
     return image
+
+
+def assert_cut_at_frame(frame) -> None:
+    """네 변 모두 테두리(FRAME_LEFT 등)에서 0.5mm 안에 잘리는지 확인한다."""
+    assert set(frame.lines) == {"top", "bottom", "left", "right"}, (frame.lines, frame.skipped)
+    full_px_per_mm = 300 / 25.4
+    expected_px = {"top": FRAME_TOP, "left": FRAME_LEFT, "bottom": HEIGHT - FRAME_BOTTOM, "right": WIDTH - FRAME_RIGHT}
+    for side, depth_px in expected_px.items():
+        assert abs(frame.depths_mm[side] - depth_px / full_px_per_mm) < 0.5, (side, frame.depths_mm[side], depth_px / full_px_per_mm)
 
 
 def test_frame_is_the_first_dark_line_and_inner_bands_stay():
@@ -182,11 +196,8 @@ def test_frame_is_the_first_dark_line_and_inner_bands_stay():
     (신규 세트 01번 사용자 정답. 굵은 띠의 안쪽 끝에서 자르면 띠 밑의 바닥글과 얼룩에 가린 제목을 잘라 내거나 아예 자르지 못한다)
     """
     frame, framed, px_per_mm = copy_frame_of(make_framed_copy())
-    assert set(frame.lines) == {"top", "bottom", "left", "right"}, (frame.lines, frame.skipped)
-    full_px_per_mm = 300 / 25.4
-    expected_mm = {"top": FRAME_TOP, "left": FRAME_LEFT, "bottom": HEIGHT - FRAME_BOTTOM, "right": WIDTH - FRAME_RIGHT}
-    for side, depth_px in expected_mm.items():
-        assert abs(frame.depths_mm[side] - depth_px / full_px_per_mm) < 0.5, (side, frame.depths_mm[side], depth_px / full_px_per_mm)
+    assert_cut_at_frame(frame)
+    assert frame.faint_sides == [] and frame.lone_sides == []
     scale = framed.paper_mask.shape[1] / WIDTH
     # 테두리 안쪽(얼룩·굵은 띠·바닥글 자리)은 종이, 테두리 바깥 여백은 종이가 아니다
     for x, y in ((900, 350), (900, 2140), (600, 2225), (FRAME_LEFT + 15, 1200)):
@@ -216,6 +227,82 @@ def test_aligned_text_is_not_a_frame():
     assert framed.paper_mask.min() == 255
 
 
+@pytest.mark.parametrize("frame_bgr, paper_bgr, is_faint", [
+    ((120, 120, 120), (255, 255, 255), False),   # 진한 회색 테두리 (그림자 선)
+    ((205, 205, 205), (255, 255, 255), True),    # 옅은 회색 테두리 → 자르되 '옅음'으로 알린다
+    ((150, 150, 235), (255, 255, 255), False),   # 붉은 테두리
+    ((0, 0, 0), (190, 222, 240), False),         # 베이지색 종이·여백 + 검은 테두리
+    ((60, 60, 60), (170, 170, 170), False),      # 회색 종이·여백 + 짙은 테두리
+    ((255, 255, 255), (150, 150, 150), False),   # 회색 종이·여백 + 흰 테두리 (여백보다 밝은 테두리)
+])
+def test_frame_of_any_color_on_margin_of_any_color(frame_bgr, paper_bgr, is_faint):
+    """테두리는 검지 않아도 되고 여백은 흰색이 아니어도 된다: 변마다 여백 색을 재고, 그 여백과 뚜렷이 다른 줄이 시작되는 곳에서 자른다."""
+    frame, _, _ = copy_frame_of(make_framed_copy(frame_bgr=frame_bgr, paper_bgr=paper_bgr))
+    assert_cut_at_frame(frame)
+    assert (len(frame.faint_sides) == 4) == is_faint and len(frame.faint_sides) in (0, 4), frame.faint_sides
+
+
+def test_dark_margin_ends_where_the_page_begins():
+    """여백이 검정인 변(이미지 끝부터 검은 띠)은 그 띠가 끝나고 종이가 시작되는 곳이 여백의 끝이다. 선이 아니라 계단이라 테두리 자국은 없다."""
+    image = np.full((HEIGHT, WIDTH, 3), 255, np.uint8)
+    cv2.rectangle(image, (0, 0), (140, HEIGHT), (0, 0, 0), -1)   # 왼쪽 여백: 이미지 끝부터 11.9mm까지 검정
+    draw_text_lines(image, 330, range(400, 2100, 75))
+    frame, framed, px_per_mm = copy_frame_of(image)
+    assert set(frame.lines) == {"left"}, (frame.lines, frame.skipped)
+    assert abs(frame.depths_mm["left"] - 141 / (300 / 25.4)) < 0.5, frame.depths_mm
+    assert frame.mark_mask.max() == 0
+    assert frame.lone_sides == ["left"]  # 한 변에만 있는 테두리 → 자르되 검수로 보낸다
+    scale = framed.paper_mask.shape[1] / WIDTH
+    assert framed.paper_mask[600, int(70 * scale)] == 0 and framed.paper_mask[600, int(200 * scale)] == 255
+
+
+def test_gradual_shade_is_not_a_frame():
+    """이미지 끝에서 서서히 어두워지는 그늘(비네팅)은 어디서 끝나는지 알 수 없으므로 여백의 끝으로 쓰지 않는다."""
+    image = np.full((HEIGHT, WIDTH, 3), 255, np.uint8)
+    ramp = np.clip((np.arange(WIDTH) - 60) / 400.0, 0, 1)        # 왼쪽 5mm부터 39mm까지 서서히 어두워짐 (흰색 → 밝은 회색)
+    image = (image.astype(np.float32) - (ramp * 70)[None, :, None]).astype(np.uint8)
+    draw_text_lines(image, 700, range(400, 2100, 75))
+    frame, framed, _ = copy_frame_of(image)
+    assert "left" not in frame.lines, (frame.lines, frame.depths_mm)
+
+
+def test_blurred_text_rows_never_lose_text_and_are_flagged():
+    """심하게 번져 글자끼리 이어 붙은 글줄은 '긴 줄'처럼 보여 테두리로 잡힐 수 있다. 그래도 잘리는 것은 글줄 바깥의 여백뿐이고
+    (테두리 안쪽은 자르지 않는다), 다른 변의 테두리와 이어지지 않는 줄이므로 검수로 보낸다 (조용히 완료로 내지 않는다)."""
+    image = np.full((HEIGHT, WIDTH, 3), 255, np.uint8)
+    for row in range(170, 2300, 60):
+        cv2.putText(image, "MMMMMHHHHHMMMMMHHHHHMMMMMHHHHHMMMMMHHHHHMMMMMHHHHHMMMMMHHHHHMMMMM", (150, row), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (0, 0, 0), 3, cv2.LINE_AA)
+    image = cv2.GaussianBlur(image, (0, 0), 3.0)
+    frame, framed, _ = copy_frame_of(image)
+    assert set(frame.lines) <= set(frame.lone_sides), (frame.lines, frame.lone_sides)
+    # 글자(어두운 픽셀)는 한 점도 종이 밖으로 나가지 않는다
+    work_ink = cv2.resize(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), framed.paper_mask.shape[::-1], interpolation=cv2.INTER_AREA) < 128
+    assert not (work_ink & (framed.paper_mask == 0)).any()
+
+
+def test_side_without_plain_margin_is_left_alone():
+    """이미지 끝에 내용이 닿아 있어 고른 여백이 없는 변은 재지 않는다 (그 변은 이미지 끝 그대로)."""
+    image = make_framed_copy()
+    rng = np.random.default_rng(7)
+    noise = rng.integers(0, 256, (40, 1200, 3), dtype=np.uint8)   # 위 이미지 끝 3.4mm가 폭의 2/3에 걸쳐 얼룩덜룩함
+    image[:40, 300:1500] = cv2.GaussianBlur(noise, (0, 0), 4.0)
+    frame, _, _ = copy_frame_of(image)
+    assert "top" not in frame.lines and {"bottom", "left", "right"} <= set(frame.lines), (frame.lines, frame.skipped)
+
+
+def test_faint_frame_is_cut_but_sent_to_review(tmp_path, monkeypatch):
+    """옅은 테두리에 맞춰 자른 파일은 완료가 아니라 검수필요로 보낸다 (자른 자리를 사람이 확인)."""
+    from auto_image_editor import pipeline
+
+    monkeypatch.setattr(pipeline, "document_fills_image", lambda *arguments: (True, "시험"))
+    path = tmp_path / "옅은테두리.jpg"
+    cv2.imwrite(str(path), make_framed_copy(frame_bgr=(205, 205, 205)), [cv2.IMWRITE_JPEG_QUALITY, 92])
+    result = process_loaded(read_image(path, 300), Settings(), NumberingReader(), path)
+    assert result.status == STATUS_REVIEW
+    assert any("테두리가 옅어" in reason for reason in result.reasons), result.reasons
+    assert any("테두리에 맞춰 바깥 여백을 잘라냄" in note for note in result.notes), result.notes
+
+
 def test_tilted_copy_keeps_text_angle_and_is_cut_at_frame(tmp_path):
     """기울어진 복사본도 테두리(비스듬한 직선)를 찾아 자르고, 글줄로 잰 기울기 보정이 자르기에서 되돌려지지 않는다."""
     image = make_copy_like_image()
@@ -225,7 +312,7 @@ def test_tilted_copy_keeps_text_angle_and_is_cut_at_frame(tmp_path):
     cv2.imwrite(str(path), tilted, [cv2.IMWRITE_JPEG_QUALITY, 92])
     result = process_loaded(read_image(path, 300), Settings(), NumberingReader(), path)
     note = next(n for n in result.notes if "이미지 전체를 문서로 봄" in n)
-    assert "복사 테두리에 맞춰 바깥 여백을 잘라냄" in note and "위" in note and "왼쪽" in note and "아래" in note, note
+    assert "테두리에 맞춰 바깥 여백을 잘라냄" in note and "위" in note and "왼쪽" in note and "아래" in note, note
     assert abs(abs(result.paper_angle_deg) - 1.5) < 0.3, result.paper_angle_deg
     assert not any("기울기 재보정" in n for n in result.notes), result.notes
     # 바로 세운 결과의 위·왼쪽·아래 가장자리 1mm 안에서 테두리(검은 띠)가 시작한다 (바깥 흰 여백이 남지 않았다)
