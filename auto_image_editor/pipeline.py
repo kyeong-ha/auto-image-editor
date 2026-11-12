@@ -29,7 +29,10 @@ import numpy as np
 from . import angle_selector
 from .angle_selector import AngleDecision
 from .attachments import find_protruding_attachments, split_attachment_by_paper_edge
-from .whole_image import document_fills_image, whole_image_detection
+from .whole_image import (
+    TEXT_ANGLE_MIN_PEAK_RATIO, document_fills_image, estimate_text_angle, find_copy_bands, remove_copy_band_strips,
+    text_ink_mask, whole_image_detection,
+)
 from .content_detector import detect_content_points
 from .crop_planner import CropPlan, RotatedFrame, make_rotated_frame, plan_crop
 from .edge_bands import extend_over_printed_bands
@@ -530,9 +533,6 @@ def decide_status(
     colored_line_sides: 찾은 변 바로 바깥 선이 색을 띤 인쇄 선(붉은 괘선 테두리 등)이고 그 너머가 다시 종이 밝기인 변 이름들
     """
     reasons = []
-    # CASE: 종이와 덮개 색이 같아 외곽을 못 찾아 이미지 전체를 문서로 봄 → 자르지 않은 결과이므로 사람이 확인한다
-    if detection.whole_image_reason:
-        reasons.append(f"종이와 덮개 색이 같아 문서 외곽을 찾지 못함 - 이미지 전체를 자르지 않고 둠 ({detection.whole_image_reason})")
     # CASE: 2장이 겹쳐 스캔된 것으로 보임
     if detection.overlap_suspected:
         reasons.append(f"겹친 문서 의심 - {detection.overlap_detail}")
@@ -631,11 +631,31 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     # 흰 바탕을 가득 채운 복사본처럼 이미지 전체가 문서다 → 자르지 않고 그대로 두어 검수로 보낸다 (2026-11-11 신규 세트 01번)
     whole_image, whole_image_detail = document_fills_image(detection, work_bgr, work_px_per_mm)
     moved_bands, rough_sides, overhang_sides = {}, {}, {}
-    # CASE 1: 이미지 전체가 문서 → 네 변은 이미지 끝, 기울기 0. 변이 없으므로 종이 끝 다듬기는 하지 않는다
+    copy_band_depths, copy_band_mask = {}, None
+    # CASE 1: 이미지 전체가 문서 → 네 변은 이미지 끝. 변이 없으므로 종이 끝 다듬기는 하지 않는다.
+    # 복사 띠(검은 복사 자국)는 띠의 안쪽 끝에서 잘라 내되 띠와 이미지 끝 사이에 글자가 있으면 그 변은 자르지 않고,
+    # 기울기는 글줄로 재서 바로 세운다 (사용자 결정 2026-11-12, 요구사항 R1-8)
     if whole_image:
         detection = whole_image_detection(detection, work_bgr, work_px_per_mm, whole_image_detail)
         first_detection = detection
-        second_decision = AngleDecision(0.0, angle_selector.BASIS_WHOLE_IMAGE, "자르지 않고 원본 방향 그대로", True)
+        copy_band_depths, copy_band_mask, copy_band_skipped = find_copy_bands(detection, work_bgr, work_px_per_mm)
+        text_angle, angle_peak = estimate_text_angle(text_ink_mask(detection, work_bgr, work_px_per_mm), work_px_per_mm)
+        angle_known = angle_peak >= TEXT_ANGLE_MIN_PEAK_RATIO
+        # CASE 1-1: 글줄 기울기를 또렷하게 쟀음 → 그 기울기로 바로 세운다
+        if angle_known:
+            second_decision = AngleDecision(text_angle, angle_selector.BASIS_WHOLE_IMAGE, f"글줄 기울기 (또렷함 {angle_peak:.1f}배)", True)
+        # CASE 1-2: 글줄 기울기를 재지 못함 → 돌리지 않고 검수로 보낸다
+        else:
+            second_decision = AngleDecision(0.0, angle_selector.BASIS_WHOLE_IMAGE, f"글줄 기울기를 재지 못함 (또렷함 {angle_peak:.1f}배)", False)
+        note = f"종이 끝이 보이지 않아 이미지 전체를 문서로 봄 ({whole_image_detail})"
+        # CASE: 자를 복사 띠가 있음
+        if copy_band_depths:
+            note += ". 복사 띠를 안쪽 끝에서 잘라냄: " + ", ".join(
+                f"{angle_selector.SIDE_NAMES_KO[side]} {depth / work_px_per_mm:.1f}mm" for side, depth in copy_band_depths.items())
+        # CASE: 글자 때문에 남긴 복사 띠가 있음
+        if copy_band_skipped:
+            note += ". 띠와 이미지 끝 사이에 글자가 있어 남김: " + ", ".join(angle_selector.SIDE_NAMES_KO[side] for side in copy_band_skipped)
+        result.notes.append(note)
     # CASE 2: 보통 → 종이 끝을 다듬는다
     else:
         # 종이 끝의 인쇄된 어두운 띠(복사본 띠 등)는 그림자가 아니라 종이로 보아, 변을 띠 바깥 끝으로 옮긴다
@@ -689,9 +709,13 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     if attachment_count:
         result.notes.append(f"종이 밖으로 튀어나온 포스트잇 같은 부착물 {attachment_count}개: 그 위 글씨는 문서 내용으로 보지 않음")
     # 울퉁불퉁한 변의 종이 끝 띠에서는 덮개에 닿은 잉크(덮개 사이로 튀어나온 가는 종이 이빨)를 글자로 보지 않는다
+    content_ignore_mask = attachment_mask
+    # CASE: 잘라 낼 복사 띠가 있음 → 띠는 문서 내용이 아니다 (부착물과 같이 내용에서 뺀다)
+    if copy_band_mask is not None and copy_band_depths:
+        content_ignore_mask = copy_band_mask if attachment_mask is None else cv2.bitwise_or(attachment_mask, copy_band_mask)
     content_points = detect_content_points(
         work_bgr, detection.paper_mask, detection.edge_band_masks, decision.angle_deg, work_px_per_mm, detection.component_mask,
-        detection.paper_lab, corrected_lab, detection.rough_zone_mask, attachment_mask, detection.background.mean_lab,
+        detection.paper_lab, corrected_lab, detection.rough_zone_mask, content_ignore_mask, detection.background.mean_lab,
     )
 
     # 7. 자를 영역
@@ -700,6 +724,9 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
         angle_selector.BASIS_SHADOW, angle_selector.BASIS_PARALLEL, angle_selector.BASIS_ADJACENT, angle_selector.BASIS_SECOND_SEARCH
     )
     crop_paper_mask = detection.paper_mask
+    # CASE: 복사 띠를 잘라 냄 → 변에서 띠 안쪽 끝까지는 종이가 아닌 것으로 보아 덮개처럼 잘려 나가게 한다
+    if copy_band_depths:
+        crop_paper_mask = remove_copy_band_strips(crop_paper_mask, copy_band_depths)
     # 변을 따라 남는 덮개 띠를 잘라 낼 깊이 (요구사항 R3-16). 펼친 봉투는 덮개 끝까지 남겨야 해(R3-10) 아래에서 0으로 바꾼다
     trim_max_mm = settings.edge_trim_max_mm
     # CASE: 외곽을 믿을 수 있음 → 접히거나 찢어져 없어진 모서리는 종이로 채워 계산한다
