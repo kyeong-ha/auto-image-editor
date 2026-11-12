@@ -200,6 +200,15 @@ READABLE_TEXT_MIN_SCORE = 0.8
 READABLE_TEXT_MIN_SCORE_LONG = 0.6
 READABLE_TEXT_LONG_LENGTH = 3
 
+# ---- 보통 문서의 검산 ----
+# 종이 끝을 찾은 보통 문서에서도 변마다 바깥 여백이 끝나는 곳을 따로 재어, 찾은 외곽의 변과 이만큼(mm) 넘게 다르면 검수로 보낸다.
+# 서로 다른 방법 둘이 같은 자리를 가리키면 믿을 만하고, 다르면 둘 중 하나가 틀렸거나 그림자·겹친 종이 같은 것이 있다.
+# (2026-11-12 실제 49장: 두 방법이 모두 나온 77변 중 67변이 1mm 안에서 같았고, 2mm 넘게 다른 변은 5개였다)
+OUTLINE_CHECK_MAX_DIFFERENCE_MM = 2.0
+# 종이와 덮개 색 차이가 이보다(ΔE) 작은 문서는 검산하지 않는다: 여백 재기는 여백과 ΔE 12 넘게 다른 것만 보므로 그런 종이 끝은 보지 못하고,
+# 종이 안쪽의 표 테두리·괘선을 '여백이 끝나는 곳'으로 잡아 엉뚱한 차이를 낸다
+OUTLINE_CHECK_MIN_CONTRAST = 15.0
+
 # ---- 글줄 기울기 ----
 # 종이·덮개 중 밝은 쪽보다 이만큼 어둡고(잉크 기준 35보다 엄격), 1mm 닫기로 메운 뒤 3mm 열기에 남으며, 메운 영역의 70% 이상이 원래
 # 짙은 덩어리는 복사 얼룩·굵은 띠·사진이다 → 글줄 기울기를 잴 때 뺀다 (글줄은 높이 2.5~4mm에 글자 사이 틈이 있어 남지 않는다)
@@ -646,6 +655,42 @@ def apply_margin_frame(detection: PaperDetection, frame: MarginFrame, paper_angl
     outside = cv2.warpAffine(upright_outside, invert_affine(upright.matrix), (width, height), flags=cv2.INTER_NEAREST)
     paper_mask = cv2.bitwise_and(detection.paper_mask, cv2.bitwise_not(outside))
     return replace(detection, paper_mask=paper_mask, component_mask=paper_mask.copy(), quad=quad)
+
+
+def outline_margin_mismatch(detection: PaperDetection, work_bgr: np.ndarray, px_per_mm: float) -> dict:
+    """검산: 찾은 문서 외곽의 변과 '바깥 여백이 끝나는 곳'이 크게 다른 변을 찾는다.
+
+    돌려주는 값: {변: 차이(mm)}. 차이가 +면 여백이 찾은 외곽보다 안쪽에서 끝나고(외곽이 여백까지 넓게 잡힘),
+    -면 바깥에서 끝난다(외곽 바깥에 여백이 아닌 것이 변을 따라 이어짐: 못 찾은 종이·겹친 종이·그림자).
+    견주지 않는 변: 이미지 끝을 변으로 쓴 변, 그림자가 있는 변(여백은 그림자 바깥 끝에서 끝난다), 여백 끝을 못 찾았거나
+    여백에 글자·그림이 있는 변. 종이와 덮개 색이 비슷한 문서는 통째로 견주지 않는다.
+    """
+    # CASE: 네 변 사각형이 없음 → 견줄 것이 없다
+    if detection.quad is None:
+        return {}
+    contrast = float(np.linalg.norm(np.asarray(detection.paper_lab, dtype=float) - np.asarray(detection.background.mean_lab, dtype=float)))
+    # CASE: 종이와 덮개 색이 비슷함 → 여백 재기로는 종이 끝을 볼 수 없어 검산하지 않는다
+    if contrast < OUTLINE_CHECK_MIN_CONTRAST:
+        return {}
+    frame = find_margin_frame(detection, work_bgr, px_per_mm)
+    height, width = work_bgr.shape[:2]
+    quad = np.asarray(detection.quad, dtype=np.float64)
+    # 찾은 외곽의 변마다 이미지 끝에서의 평균 깊이 (px). 꼭짓점 순서: 왼쪽 위, 오른쪽 위, 오른쪽 아래, 왼쪽 아래
+    outline_depth = {
+        "top": quad[[0, 1], 1].mean(), "bottom": height - 1 - quad[[2, 3], 1].mean(),
+        "left": quad[[0, 3], 0].mean(), "right": width - 1 - quad[[1, 2], 0].mean(),
+    }
+    mismatch = {}
+    for side, margin_depth_mm in frame.depths_mm.items():
+        side_line = detection.sides.get(side)
+        # CASE: 이미지 끝을 변으로 쓴 변, 그림자가 있는 변 → 견주지 않는다
+        if side_line is None or not side_line.valid or side_line.has_shadow:
+            continue
+        difference_mm = margin_depth_mm - outline_depth[side] / px_per_mm
+        # CASE: 두 방법이 가리키는 자리가 크게 다름
+        if abs(difference_mm) > OUTLINE_CHECK_MAX_DIFFERENCE_MM:
+            mismatch[side] = round(float(difference_mm), 1)
+    return mismatch
 
 
 def text_ink_mask(detection: PaperDetection, work_bgr: np.ndarray, px_per_mm: float, ignore_mask: np.ndarray | None = None) -> np.ndarray:
