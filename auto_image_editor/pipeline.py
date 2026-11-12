@@ -30,8 +30,8 @@ from . import angle_selector
 from .angle_selector import AngleDecision
 from .attachments import find_protruding_attachments, split_attachment_by_paper_edge
 from .whole_image import (
-    TEXT_ANGLE_MIN_PEAK_RATIO, document_fills_image, estimate_text_angle, find_copy_bands, image_edge_offset_px, is_readable_text,
-    remove_cut_zone, text_ink_mask, whole_image_detection,
+    TEXT_ANGLE_MIN_PEAK_RATIO, apply_copy_frame, document_fills_image, estimate_text_angle, find_copy_frame, is_readable_text,
+    text_ink_mask, whole_image_detection,
 )
 from .content_detector import detect_content_points
 from .crop_planner import CropPlan, RotatedFrame, make_rotated_frame, plan_crop
@@ -74,10 +74,9 @@ FLAP_SIDE_MIN_FILL_RATIO = 0.3
 # 뾰족한 덮개 끝을 변으로 쓴 꼭짓점은 이미지 끝에서 이만큼(mm) 넘게 안쪽이어야 채운다 (이미지 끝에 걸린 문서와 구별)
 FLAP_CORNER_IMAGE_MARGIN_MM = 2.0
 
-# 복사 띠와 이미지 끝 사이의 글자를 OCR로 확인할 때, 자를 깊이보다 이만큼(mm) 더 깊이까지 읽는다
-# (자를 선에 걸치거나 바로 안쪽에 붙은 글자도 알아내 그 글자를 자르지 않게 한다)
+# 복사 테두리 바깥의 글자를 OCR로 확인할 때, 테두리보다 이만큼(mm) 더 깊이까지 읽는다 (테두리에 걸친 글자도 통째로 읽히게)
 READ_ZONE_CONTEXT_MM = 10.0
-# OCR은 짧은 변이 이 크기(px)보다 작은 이미지를 그만큼 늘려 읽는다 (가로 190px 띠 구역 1장에 7초). 구역을 이 크기 이상으로 잘라 온다
+# OCR은 짧은 변이 이 크기(px)보다 작은 이미지를 그만큼 늘려 읽는다 (가로 190px 구역 1장에 7초). 구역을 이 크기 이상으로 잘라 온다
 READ_ZONE_MIN_PX = 736
 
 
@@ -181,53 +180,51 @@ def read_numbering(
     return result
 
 
-def readable_text_starts(reader: NumberingReader, full_bgr: np.ndarray, mapping: ScaleMapping, frame: RotatedFrame, side: str,
-                         depth_px: int, work_px_per_mm: float) -> list:
-    """바로 세운 좌표계(frame)의 한 변에서 depth_px(작업 좌표)까지의 구역에 OCR로 읽히는 글자가 있는지 본다.
+def readable_text_boxes(reader: NumberingReader, full_bgr: np.ndarray, mapping: ScaleMapping, side: str, depth_px: int,
+                        work_px_per_mm: float) -> list:
+    """이미지 한 변에서 depth_px(작업 좌표)까지의 구역에 OCR로 읽히는 글자가 있는지 본다.
 
-    돌려주는 값: 읽힌 글자마다 그 변에서 글자가 시작하는 깊이(바로 세운 작업 좌표 px)의 목록. 자를 선 바로 안쪽에 붙은 글자도
-    알 수 있게 구역보다 조금 더 깊이(READ_ZONE_CONTEXT_MM)까지 읽고, 그 안에서 시작하는 글자를 모두 돌려준다.
+    돌려주는 값: 읽힌 글자마다 (그 변에서 글자가 시작하는 깊이, 변 방향 위치) — 작업 좌표 px. 테두리에 걸친 글자도 통째로 읽히게
+    구역보다 조금 더 깊이(READ_ZONE_CONTEXT_MM)까지 잘라 와 읽고, depth_px 안에서 시작하는 글자만 읽는다.
     원본 해상도로 읽는다 (작업 이미지 150dpi에서는 높이 2mm 바닥글이 12픽셀이라 잘 읽히지 않는다).
     """
     factor = mapping.factor
-    frame_width, frame_height = frame.size
-    across = frame_height if side in ("top", "bottom") else frame_width
-    limit = depth_px + READ_ZONE_CONTEXT_MM * work_px_per_mm   # 이 깊이 안에서 시작하는 글자만 읽는다 (작업 좌표 px)
+    full_height, full_width = full_bgr.shape[:2]
+    across = full_height if side in ("top", "bottom") else full_width
+    limit = depth_px * factor   # 이 깊이 안에서 시작하는 글자만 읽는다 (원본 px)
     # OCR은 짧은 변이 READ_ZONE_MIN_PX보다 작은 이미지를 크게 늘려 읽어 느려지므로, 구역이 좁으면 그만큼 더 깊이 잘라 온다
-    zone_depth = min(float(across), max(limit + 1.0, READ_ZONE_MIN_PX / factor))
+    zone_depth = int(min(across, max(math.ceil(limit + READ_ZONE_CONTEXT_MM * work_px_per_mm * factor), READ_ZONE_MIN_PX)))
     # CASE 1: 위 변
     if side == "top":
-        x0, y0, x1, y1 = 0.0, 0.0, float(frame_width), zone_depth
+        zone = full_bgr[:zone_depth]
     # CASE 2: 아래 변
     elif side == "bottom":
-        x0, y0, x1, y1 = 0.0, frame_height - zone_depth, float(frame_width), float(frame_height)
+        zone = full_bgr[full_height - zone_depth:]
     # CASE 3: 왼쪽 변
     elif side == "left":
-        x0, y0, x1, y1 = 0.0, 0.0, zone_depth, float(frame_height)
+        zone = full_bgr[:, :zone_depth]
     # CASE 4: 오른쪽 변
     else:
-        x0, y0, x1, y1 = frame_width - zone_depth, 0.0, float(frame_width), float(frame_height)
-    # 바로 세운 구역을 원본 해상도로 잘라 온다 (이미지 밖 쐐기는 이미지 끝 픽셀로 채운다)
-    size = (max(1, int(math.ceil((x1 - x0) * factor))), max(1, int(math.ceil((y1 - y0) * factor))))
-    matrix = compose_affine(translation(-x0 * factor, -y0 * factor), mapping.rotated_full_matrix(frame))
-    zone = cv2.warpAffine(full_bgr, matrix, size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        zone = full_bgr[:, full_width - zone_depth:]
 
-    def start_depth(box: np.ndarray) -> float:
-        """글자 상자가 그 변에서 시작하는 깊이 (작업 좌표 px)."""
+    def depth_and_position(box: np.ndarray) -> tuple:
+        """글자 상자가 그 변에서 시작하는 깊이와 변 방향 위치(상자 가운데) — 원본 px."""
+        center_x, center_y = float(box[:, 0].mean()), float(box[:, 1].mean())
         # CASE 1: 위 변 → 상자의 위 끝
         if side == "top":
-            return float(box[:, 1].min()) / factor
+            return float(box[:, 1].min()), center_x
         # CASE 2: 왼쪽 변 → 상자의 왼쪽 끝
         if side == "left":
-            return float(box[:, 0].min()) / factor
+            return float(box[:, 0].min()), center_y
         # CASE 3: 아래 변 → 구역의 아래 끝에서 상자의 아래 끝까지
         if side == "bottom":
-            return (size[1] - float(box[:, 1].max())) / factor
+            return zone_depth - float(box[:, 1].max()), center_x
         # CASE 4: 오른쪽 변 → 구역의 오른쪽 끝에서 상자의 오른쪽 끝까지
-        return (size[0] - float(box[:, 0].max())) / factor
+        return zone_depth - float(box[:, 0].max()), center_y
 
-    items = reader.read_items(zone, should_read=lambda box: start_depth(box) < limit)
-    return [start_depth(item.box) for item in items if is_readable_text(item.text, item.score)]
+    items = reader.read_items(np.ascontiguousarray(zone), should_read=lambda box: depth_and_position(box)[0] < limit)
+    readable = [depth_and_position(item.box) for item in items if is_readable_text(item.text, item.score)]
+    return [(depth / factor, position / factor) for depth, position in readable]
 
 
 def shadow_segments(detection: PaperDetection, mapping: ScaleMapping) -> list:
@@ -683,17 +680,23 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
             weakest = min(side.support for side in second_fit.sides.values())
             second_decision = AngleDecision(second_fit.angle_deg, angle_selector.BASIS_SECOND_SEARCH, f"네 변 지지율 최소 {weakest:.2f}", True)
     # 종이와 덮개 색이 같아 색으로 외곽을 못 찾았고(2차 탐색·그림자 기준도 실패) 찾은 종이 밖에 잉크가 넓고 멀리 남아 있으면
-    # 흰 바탕을 가득 채운 복사본처럼 이미지 전체가 문서다 → 자르지 않고 그대로 두어 검수로 보낸다 (2026-11-11 신규 세트 01번)
+    # 흰 바탕을 가득 채운 복사본처럼 이미지 전체가 문서다 (2026-11-11 신규 세트 01번)
     whole_image, whole_image_detail = document_fills_image(detection, work_bgr, work_px_per_mm)
     moved_bands, rough_sides, overhang_sides = {}, {}, {}
-    copy_band_depths, copy_band_mask = {}, None
+    copy_frame = None
     # CASE 1: 이미지 전체가 문서 → 네 변은 이미지 끝. 변이 없으므로 종이 끝 다듬기는 하지 않는다.
-    # 복사 띠(검은 복사 자국)는 띠의 안쪽 끝에서 잘라 내되 띠와 이미지 끝 사이에 글자가 있으면 그 변은 자르지 않고,
-    # 기울기는 글줄로 재서 바로 세운다 (사용자 결정 2026-11-12, 요구사항 R1-8)
+    # 복사 테두리(이미지 끝에서 처음 만나는 검은 선·띠)가 있는 변은 테두리가 시작되는 곳을 종이 끝으로 보아 바깥 여백만 잘라 내고
+    # (테두리 바깥에 글자가 있으면 그 변은 자르지 않는다), 기울기는 글줄로 재서 바로 세운다 (사용자 결정 2026-11-12, 요구사항 R1-8)
     if whole_image:
         detection = whole_image_detection(detection, work_bgr, work_px_per_mm, whole_image_detail)
+        copy_frame = find_copy_frame(
+            detection, work_bgr, work_px_per_mm,
+            lambda side, depth_px: readable_text_boxes(reader, full_bgr, mapping, side, depth_px, work_px_per_mm),
+        )
+        detection = apply_copy_frame(detection, copy_frame)
         first_detection = detection
-        text_angle, angle_peak = estimate_text_angle(text_ink_mask(detection, work_bgr, work_px_per_mm), work_px_per_mm)
+        # 글줄 기울기는 테두리 안쪽의 글자로 잰다 (테두리는 글줄과 다른 각도로 놓일 수 있다)
+        text_angle, angle_peak = estimate_text_angle(text_ink_mask(detection, work_bgr, work_px_per_mm, copy_frame.mark_mask), work_px_per_mm)
         angle_known = angle_peak >= TEXT_ANGLE_MIN_PEAK_RATIO
         # CASE 1-1: 글줄 기울기를 또렷하게 쟀음 → 그 기울기로 바로 세운다
         if angle_known:
@@ -701,22 +704,14 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
         # CASE 1-2: 글줄 기울기를 재지 못함 → 돌리지 않고 검수로 보낸다
         else:
             second_decision = AngleDecision(0.0, angle_selector.BASIS_WHOLE_IMAGE, f"글줄 기울기를 재지 못함 (또렷함 {angle_peak:.1f}배)", False)
-        # 복사 띠는 바로 세운 좌표계에서 찾아 자른다 (결과물의 변과 나란하게). 띠와 이미지 끝 사이의 글자는 OCR로도 확인한다
-        band_angle = second_decision.angle_deg
-        band_frame = make_rotated_frame(work_bgr.shape, band_angle)
-        copy_band_depths, copy_band_mask, copy_band_skipped = find_copy_bands(
-            detection, work_bgr, work_px_per_mm, band_angle,
-            lambda side, depth_px: readable_text_starts(reader, full_bgr, mapping, band_frame, side, depth_px, work_px_per_mm),
-        )
         note = f"종이 끝이 보이지 않아 이미지 전체를 문서로 봄 ({whole_image_detail})"
-        # CASE: 자를 복사 띠가 있음 → 이미지 끝에서 잰 깊이로 알린다 (바로 세운 좌표계의 변과 이미지 끝 사이 쐐기는 뺀다)
-        if copy_band_depths:
-            note += ". 복사 띠를 안쪽 끝에서 잘라냄: " + ", ".join(
-                f"{angle_selector.SIDE_NAMES_KO[side]} {max(0.0, depth - image_edge_offset_px(work_bgr.shape, side, band_angle)) / work_px_per_mm:.1f}mm"
-                for side, depth in copy_band_depths.items())
-        # CASE: 글자 때문에 남긴 복사 띠가 있음
-        if copy_band_skipped:
-            note += ". 띠와 이미지 끝 사이에 글자가 있어 남김: " + ", ".join(angle_selector.SIDE_NAMES_KO[side] for side in copy_band_skipped)
+        # CASE: 복사 테두리에 맞춰 자른 변이 있음 → 이미지 끝에서 테두리까지의 깊이를 알린다
+        if copy_frame.lines:
+            note += ". 복사 테두리에 맞춰 바깥 여백을 잘라냄: " + ", ".join(
+                f"{angle_selector.SIDE_NAMES_KO[side]} {depth_mm:.1f}mm" for side, depth_mm in copy_frame.depths_mm.items())
+        # CASE: 테두리 바깥에 글자가 있어 자르지 않은 변이 있음
+        if copy_frame.skipped:
+            note += ". 테두리 바깥에 글자가 있어 남김: " + ", ".join(angle_selector.SIDE_NAMES_KO[side] for side in copy_frame.skipped)
         result.notes.append(note)
     # CASE 2: 보통 → 종이 끝을 다듬는다
     else:
@@ -772,9 +767,10 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
         result.notes.append(f"종이 밖으로 튀어나온 포스트잇 같은 부착물 {attachment_count}개: 그 위 글씨는 문서 내용으로 보지 않음")
     # 울퉁불퉁한 변의 종이 끝 띠에서는 덮개에 닿은 잉크(덮개 사이로 튀어나온 가는 종이 이빨)를 글자로 보지 않는다
     content_ignore_mask = attachment_mask
-    # CASE: 잘라 낼 복사 띠가 있음 → 자를 구역(변에서 띠 안쪽 끝까지)은 문서 내용이 아니다 (부착물과 같이 내용에서 뺀다)
-    if copy_band_mask is not None and copy_band_depths:
-        content_ignore_mask = copy_band_mask if attachment_mask is None else cv2.bitwise_or(attachment_mask, copy_band_mask)
+    # CASE: 복사 테두리에 맞춰 자름 → 테두리 자국(검은 선·띠 자체)은 문서 내용이 아니다 (부착물과 같이 내용에서 뺀다).
+    # 내용으로 두면 글줄로 바로 세운 뒤 테두리가 비스듬해 생기는 쐐기 여백을 자르지 못한다
+    if copy_frame is not None and copy_frame.lines:
+        content_ignore_mask = copy_frame.mark_mask if attachment_mask is None else cv2.bitwise_or(attachment_mask, copy_frame.mark_mask)
     content_points = detect_content_points(
         work_bgr, detection.paper_mask, detection.edge_band_masks, decision.angle_deg, work_px_per_mm, detection.component_mask,
         detection.paper_lab, corrected_lab, detection.rough_zone_mask, content_ignore_mask, detection.background.mean_lab,
@@ -786,9 +782,6 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
         angle_selector.BASIS_SHADOW, angle_selector.BASIS_PARALLEL, angle_selector.BASIS_ADJACENT, angle_selector.BASIS_SECOND_SEARCH
     )
     crop_paper_mask = detection.paper_mask
-    # CASE: 복사 띠를 잘라 냄 → 변에서 띠 안쪽 끝까지는 종이가 아닌 것으로 보아 덮개처럼 잘려 나가게 한다
-    if copy_band_depths:
-        crop_paper_mask = remove_cut_zone(crop_paper_mask, copy_band_mask)
     # 변을 따라 남는 덮개 띠를 잘라 낼 깊이 (요구사항 R3-16). 펼친 봉투는 덮개 끝까지 남겨야 해(R3-10) 아래에서 0으로 바꾼다
     trim_max_mm = settings.edge_trim_max_mm
     # CASE: 외곽을 믿을 수 있음 → 접히거나 찢어져 없어진 모서리는 종이로 채워 계산한다
@@ -817,6 +810,9 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
         # CASE: 종이 끝 안쪽 부분이 있음 → 그 자리는 종이로 채운다
         if attachment_inside is not None:
             crop_paper_mask = cv2.bitwise_or(crop_paper_mask, attachment_inside)
+    # 글줄로 기울기를 잰 '이미지 전체' 문서는 자르기에서 기울기를 다시 맞추지 않는다: 복사 테두리가 글줄과 다른 각도로 놓여 있으면
+    # 재보정이 테두리에 맞추려고 글줄 기울기 보정을 되돌린다 (신규 세트 01번: +0.65° → +0.05°)
+    angle_search_range_deg = 0.0 if whole_image else settings.angle_search_range_deg
     plan = plan_crop(
         crop_paper_mask,
         content_points,
@@ -824,7 +820,7 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
         decision.angle_deg,
         work_px_per_mm,
         settings.numbering_margin_mm,
-        settings.angle_search_range_deg,
+        angle_search_range_deg,
         settings.angle_search_step_deg,
         shadow_band_mask(detection),
         trim_max_mm,
@@ -865,15 +861,20 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     if numbering is not None:
         off_paper_ratio = numbering_surroundings_off_paper(work_bgr, numbering.polygon, detection, work_px_per_mm)
         main_corner_hidden_ratio = hidden_area_in_main_corner(work_bgr, detection, plan.frame.paper_angle_deg, work_px_per_mm, settings)
-    # 찾은 외곽을 믿을 수 있을 때만(위 7단계) 문서 모양 때문에 남는 여백을 빼고 잰다
-    margin_mm = margin_outside_paper_mm(detection, plan, work_px_per_mm, outline_trusted)
-    printed_sides = []
-    # CASE: 종이와 여백 색 차이 점수가 검수 기준보다 작음(흰 덮개 위 흰 종이 등) → 경계선으로 찾은 변이 인쇄된 테두리 선인지 본다
-    if detection.background.paper_score < settings.low_contrast_review_score:
-        printed_sides = printed_line_boundary_sides(detection, work_bgr, work_px_per_mm)
-    # 경계선으로 찾은 변이 색을 띤 인쇄 선인지는 늘 본다 (2차 탐색 모델이 붉은 괘선 테두리까지를 확실한 사각형으로 잡기도 한다.
-    # 종이와 덮개 색이 다르면 '선 너머가 다시 종이 밝기' 조건에서 걸러진다)
-    colored_sides = colored_line_boundary_sides(detection, work_bgr, work_px_per_mm)
+    margin_mm = 0.0
+    printed_sides, colored_sides = [], []
+    # CASE: 보통 문서 → 문서 밖 여백이 남았는지, 종이 끝으로 찾은 선이 인쇄된 선은 아닌지 확인한다.
+    # '이미지 전체' 문서는 확인하지 않는다: 복사 테두리 바깥도 덮개가 아니라 빈 종이라서 테두리와 글줄의 각도가 달라 남는 쐐기는 문서 밖
+    # 여백이 아니고, 복사 테두리는 본래 검은 선이다 (진짜 종이 끝이 더 바깥인 것을 알고 테두리에서 자른다)
+    if not whole_image:
+        # 찾은 외곽을 믿을 수 있을 때만(위 7단계) 문서 모양 때문에 남는 여백을 빼고 잰다
+        margin_mm = margin_outside_paper_mm(detection, plan, work_px_per_mm, outline_trusted)
+        # CASE: 종이와 여백 색 차이 점수가 검수 기준보다 작음(흰 덮개 위 흰 종이 등) → 경계선으로 찾은 변이 인쇄된 테두리 선인지 본다
+        if detection.background.paper_score < settings.low_contrast_review_score:
+            printed_sides = printed_line_boundary_sides(detection, work_bgr, work_px_per_mm)
+        # 경계선으로 찾은 변이 색을 띤 인쇄 선인지는 늘 본다 (2차 탐색 모델이 붉은 괘선 테두리까지를 확실한 사각형으로 잡기도 한다.
+        # 종이와 덮개 색이 다르면 '선 너머가 다시 종이 밝기' 조건에서 걸러진다)
+        colored_sides = colored_line_boundary_sides(detection, work_bgr, work_px_per_mm)
     decide_status(result, detection, decision, numbering, settings, paper_area_ratio, off_paper_ratio, main_corner_hidden_ratio, margin_mm,
                   printed_sides, colored_sides)
     result.elapsed_sec = time.perf_counter() - started
