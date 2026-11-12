@@ -31,7 +31,7 @@ from .angle_selector import AngleDecision
 from .attachments import find_protruding_attachments, split_attachment_by_paper_edge
 from .whole_image import (
     TEXT_ANGLE_MIN_PEAK_RATIO, apply_margin_frame, document_fills_image, estimate_text_angle, find_margin_frame, is_readable_text,
-    text_ink_mask, whole_image_detection,
+    outline_margin_mismatch, text_ink_mask, whole_image_detection,
 )
 from .content_detector import detect_content_points
 from .crop_planner import CropPlan, RotatedFrame, make_rotated_frame, plan_crop
@@ -578,6 +578,7 @@ def decide_status(
     colored_line_sides: list | None = None,
     faint_frame_sides: list | None = None,
     lone_frame_sides: list | None = None,
+    outline_mismatch: dict | None = None,
 ) -> None:
     """검수가 필요한 사유를 모아 결과 분류를 정한다.
 
@@ -587,6 +588,7 @@ def decide_status(
     colored_line_sides: 찾은 변 바로 바깥 선이 색을 띤 인쇄 선(붉은 괘선 테두리 등)이고 그 너머가 다시 종이 밝기인 변 이름들
     faint_frame_sides: '이미지 전체' 문서에서 바깥 여백이 끝나는 테두리가 옅은(여백과 조금만 다른) 변 이름들
     lone_frame_sides: '이미지 전체' 문서에서 테두리가 다른 변의 테두리와 모서리에서 이어지지 않는(한 변에만 따로 있는) 변 이름들
+    outline_mismatch: 찾은 외곽의 변과 '바깥 여백이 끝나는 곳'이 크게 다른 변 → 차이(mm, +면 여백이 외곽 안쪽까지, -면 외곽 바깥에서 끝남)
     """
     reasons = []
     # CASE: 2장이 겹쳐 스캔된 것으로 보임
@@ -611,6 +613,9 @@ def decide_status(
     # (진짜 넘버링이 그 안에 가려져 못 읽었고, 근처의 다른 숫자를 넘버링으로 잘못 골랐을 수 있음)
     elif main_corner_hidden_ratio > settings.numbering_hidden_corner_limit:
         reasons.append(f"우측 하단에 검정 영역·포스트잇 같은 덩어리가 있어 진짜 넘버링이 가려졌을 수 있음 ({numbering.text})")
+    # CASE: 또렷한 도장인데 한 글자 칸만 잉크가 흩어져 있음 → 뭉개진 자국을 숫자로 읽었을 수 있다 (다른 넘버링 사유와 따로 본다)
+    if numbering is not None and numbering.smudged_character:
+        reasons.append(f"넘버링의 한 글자가 뭉개진 자국임 - 숫자가 아닌 자국을 숫자로 읽었을 수 있음 ({numbering.text})")
     # CASE: 길고 곧은 변 중 기울기 기준과 각도가 크게 다른 변이 있음 → 겹친 종이의 테두리이거나 심한 사다리꼴
     deviating = [
         angle_selector.SIDE_NAMES_KO[side]
@@ -640,6 +645,11 @@ def decide_status(
     if lone_frame_sides:
         names = ", ".join(angle_selector.SIDE_NAMES_KO[side] for side in lone_frame_sides)
         reasons.append(f"테두리가 다른 변의 테두리와 이어지지 않아 자른 자리가 불확실함 ({names} 변)")
+    # CASE: 검산에서 찾은 외곽과 바깥 여백이 끝나는 곳이 크게 다름 → 외곽을 잘못 찾았거나 그림자·겹친 종이가 있을 수 있다
+    if outline_mismatch:
+        details = ", ".join(
+            f"{angle_selector.SIDE_NAMES_KO[side]} {abs(difference):.1f}mm {'안쪽' if difference > 0 else '바깥'}" for side, difference in outline_mismatch.items())
+        reasons.append(f"찾은 문서 외곽이 바깥 여백이 끝나는 곳과 다름 ({details}) - 문서 외곽을 잘못 찾았거나 그림자·겹친 종이가 있을 수 있음")
     # CASE: 네 변으로 만든 문서 모양이 비정상
     if not detection.shape_reliable:
         reasons.append("문서 모양 인식 불확실 (변을 제대로 찾지 못함)")
@@ -874,6 +884,7 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
         main_corner_hidden_ratio = hidden_area_in_main_corner(work_bgr, detection, plan.frame.paper_angle_deg, work_px_per_mm, settings)
     margin_mm = 0.0
     printed_sides, colored_sides = [], []
+    outline_mismatch = {}
     # CASE: 보통 문서 → 문서 밖 여백이 남았는지, 종이 끝으로 찾은 선이 인쇄된 선은 아닌지 확인한다.
     # '이미지 전체' 문서는 확인하지 않는다: 테두리 바깥도 덮개가 아니라 빈 종이라서 테두리와 글줄의 각도가 달라 남는 쐐기는 문서 밖
     # 여백이 아니고, 테두리는 본래 인쇄된 선처럼 보인다 (진짜 종이 끝이 더 바깥인 것을 알고 테두리에서 자른다)
@@ -886,9 +897,12 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
         # 경계선으로 찾은 변이 색을 띤 인쇄 선인지는 늘 본다 (2차 탐색 모델이 붉은 괘선 테두리까지를 확실한 사각형으로 잡기도 한다.
         # 종이와 덮개 색이 다르면 '선 너머가 다시 종이 밝기' 조건에서 걸러진다)
         colored_sides = colored_line_boundary_sides(detection, work_bgr, work_px_per_mm)
+        # 검산: 찾은 외곽의 변과 '바깥 여백이 끝나는 곳'(다른 방법으로 잰 것)이 크게 다른 변이 있는지 본다
+        outline_mismatch = outline_margin_mismatch(detection, work_bgr, work_px_per_mm)
     decide_status(result, detection, decision, numbering, settings, paper_area_ratio, off_paper_ratio, main_corner_hidden_ratio, margin_mm,
                   printed_sides, colored_sides,
-                  [] if margin_frame is None else margin_frame.faint_sides, [] if margin_frame is None else margin_frame.lone_sides)
+                  [] if margin_frame is None else margin_frame.faint_sides, [] if margin_frame is None else margin_frame.lone_sides,
+                  outline_mismatch)
     result.elapsed_sec = time.perf_counter() - started
     return result
 

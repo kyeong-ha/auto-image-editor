@@ -30,6 +30,12 @@ ROUGH_PAPER_RANGE_MM = (-10.0, -7.0)
 ROUGH_COVER_RANGE_MM = (5.0, 8.0)
 # 그 자리의 종이와 덮개 색이 이만큼(ΔE) 넘게 달라야 종이 끝을 잴 수 있다
 ROUGH_MIN_CONTRAST = 6.0
+# 종이·덮개 색 차이가 이보다(ΔE) 작은 자리에서는 '종이보다 덮개에 가까운 색'만으로 덮개라고 하지 않는다: 덮개 색에서 그 차이의
+# 이 비율 안이어야 덮개다. 종이와 덮개 색이 비슷하면 종이 가장자리의 누런 얼룩·때(덮개보다도 어두움)가 종이보다 덮개에 가까워,
+# 곧은 종이 끝을 '덮개가 들어온 울퉁불퉁한 끝'으로 읽고 빈 종이를 4~6mm 깎았다 (2026-11-12 사용자가 보낸 2장: 색 차이 ΔE 7~8,
+# 얼룩은 덮개 색에서 그 차이의 0.75~0.79배 떨어져 있었다. 같은 색 차이의 진짜 울퉁불퉁한 변에서는 덮개 픽셀의 76~100%가 0.6배 안이다)
+ROUGH_LOW_CONTRAST = 12.0
+ROUGH_LOW_CONTRAST_COVER_RATIO = 0.6
 # 바깥에서 안쪽으로 오며 종이 색에 더 가까운 점이 이만큼(mm) 이어지는 첫 곳을 종이 끝으로 본다 (글자·잡티 한두 점에 속지 않게)
 ROUGH_PAPER_RUN_MM = 0.75
 # 울퉁불퉁한 변: 잰 곳이 이 비율 이상이고, 곧은 선을 뺀 나머지의 폭(5~95% 사이)이 이만큼(mm) 이상이며,
@@ -84,11 +90,23 @@ def outward_normal(start: np.ndarray, end: np.ndarray, center: np.ndarray) -> np
     return normal if normal @ ((start + end) / 2 - center) > 0 else -normal
 
 
+def looks_like_cover(distance_to_cover: np.ndarray, distance_to_paper: np.ndarray, contrast: np.ndarray | float) -> np.ndarray:
+    """색이 그 자리의 덮개 색인지 가른다. 받는 값: 덮개 색과의 거리, 종이 색과의 거리, 그 자리 종이·덮개 색 차이 (모두 ΔE).
+
+    종이보다 덮개에 가까우면 덮개다. 다만 종이와 덮개 색이 비슷한 자리(차이 ROUGH_LOW_CONTRAST 미만)에서는 덮개 색에서
+    그 차이의 ROUGH_LOW_CONTRAST_COVER_RATIO배 안이어야 한다 (덮개보다 어두운 얼룩·때를 덮개로 보지 않게).
+    """
+    nearer_to_cover = distance_to_cover < distance_to_paper
+    close_to_cover = distance_to_cover <= ROUGH_LOW_CONTRAST_COVER_RATIO * np.asarray(contrast)
+    # CASE: 색 차이가 큰 자리는 가까운 쪽만 보고, 작은 자리는 덮개 색에 충분히 가까운지도 본다
+    return nearer_to_cover & (close_to_cover | (np.asarray(contrast) >= ROUGH_LOW_CONTRAST))
+
+
 def measure_paper_edge(lab: np.ndarray, start: np.ndarray, end: np.ndarray, normal: np.ndarray, px_per_mm: float) -> tuple:
     """변(start → end)을 따라 1mm마다 실제 종이 끝이 변에서 얼마나 떨어져 있는지(mm, +면 바깥) 잰다.
 
     돌려주는 값: (변 위 점들, 종이 끝 거리 배열(잴 수 없는 곳은 NaN), 자리마다 덮개 색(잴 수 없는 곳은 NaN), 종이 색(없으면 None))
-    그 자리 안쪽 7~10mm를 종이 색, 바깥 5~8mm를 덮개 색으로 보고, 바깥에서 안쪽으로 오며 종이 색에 더 가까운 점이
+    그 자리 안쪽 7~10mm를 종이 색, 바깥 5~8mm를 덮개 색으로 보고, 바깥에서 안쪽으로 오며 덮개 색이 아닌 점(looks_like_cover)이
     0.75mm 넘게 이어지는 첫 곳을 종이 끝으로 본다. 덮개 색이 이미지 위치에 따라 바뀌어도(그라데이션) 그 자리 색으로 견준다.
     """
     height, width = lab.shape[:2]
@@ -122,7 +140,8 @@ def measure_paper_edge(lab: np.ndarray, start: np.ndarray, end: np.ndarray, norm
         # CASE: 그 자리의 종이와 덮개 색이 비슷함 → 종이 끝을 잴 수 없다
         if np.linalg.norm(paper - cover) < ROUGH_MIN_CONTRAST:
             continue
-        paper_like = np.linalg.norm(colors - paper, axis=1) < np.linalg.norm(colors - cover, axis=1)
+        paper_like = ~looks_like_cover(np.linalg.norm(colors - cover, axis=1), np.linalg.norm(colors - paper, axis=1),
+                                       float(np.linalg.norm(paper - cover)))
         # 바깥(끝)에서 안쪽으로 오며 종이 색 점이 run개 이어지는 첫 곳
         for position in range(len(offsets) - 1, run - 2, -1):
             # CASE: 여기서부터 안쪽으로 run개가 모두 종이 색 → 그 바깥 경계가 종이 끝
@@ -209,7 +228,7 @@ def cover_in_zone(lab: np.ndarray, quad: np.ndarray, side: str, normal: np.ndarr
     """울퉁불퉁한 변의 종이 끝 띠에서 덮개인 픽셀을 가른다. 돌려주는 값: (띠 마스크, 덮개 마스크, 흐린 경계를 더하기 전 덮개 마스크)
 
     띠는 잰 끝 중 가장 들어간 곳 1mm 안쪽부터 가장 튀어나온 곳 1.5mm 바깥까지다. 픽셀마다 그 자리(변을 따라 가장 가까운 잰 곳)의
-    덮개 색과 변의 종이 색 중 가까운 쪽으로 가르고, 덮개 색 픽셀 중 띠 바깥 끝(0.75mm)과 이어진 것만 덮개로 본다.
+    덮개 색인지 가르고(looks_like_cover), 덮개 색 픽셀 중 띠 바깥 끝(0.75mm)과 이어진 것만 덮개로 본다.
     strict_cover_ratio: 주면 세 번째 값으로, 그 자리 덮개 색과의 거리가 종이·덮개 색 거리의 이 비율 안인 픽셀만으로 가른 덮개도 돌려준다
         (바깥에 놓인 변의 판정용. 종이 위 그림자·비네팅처럼 어두워진 종이는 여기에 들어가지 않는다). 안 주면 세 번째 값은 두 번째와 같다
     """
@@ -233,7 +252,8 @@ def cover_in_zone(lab: np.ndarray, quad: np.ndarray, side: str, normal: np.ndarr
     local_cover = np.stack([np.interp(fractions, sample_fractions[valid], covers[valid, channel]) for channel in range(3)], axis=1)
     colors = lab[rows, columns].astype(np.float64)
     distance_to_cover = np.linalg.norm(colors - local_cover, axis=1)
-    nearer_to_cover = distance_to_cover < np.linalg.norm(colors - paper, axis=1)
+    nearer_to_cover = looks_like_cover(distance_to_cover, np.linalg.norm(colors - paper, axis=1),
+                                       np.linalg.norm(local_cover - paper[None, :], axis=1))
     thin_size = max(3, int(round(ROUGH_COVER_MIN_WIDTH_MM * px_per_mm)) | 1)
     thin_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (thin_size, thin_size))
     distance_out = (points - start) @ normal  # 변에서 바깥으로 떨어진 거리 (px)

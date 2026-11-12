@@ -336,3 +336,19 @@ def test_text_angle_matches_known_tilt():
         angle, peak = estimate_text_angle(ink, 150.0 / 25.4)
         assert abs(angle - truth["paper_angle_deg"]) < 0.3, (angle, truth["paper_angle_deg"])
         assert peak > 1.5
+
+
+def test_outline_and_margin_end_agree_on_plain_document():
+    """검산: 종이 끝을 바르게 찾은 보통 문서는 '바깥 여백이 끝나는 곳'도 같은 자리라 다르다고 나오는 변이 없다.
+    찾은 외곽이 한 변에서 3mm 어긋나 있으면 그 변이 걸린다."""
+    from dataclasses import replace
+
+    from auto_image_editor.whole_image import outline_margin_mismatch
+
+    image, truth = generate_sample(SampleOptions(angle_deg=1.0, paper_color_name="white", background_color_name="black"), seed=5)
+    detection, work, px_per_mm = first_search_of(image)
+    assert outline_margin_mismatch(detection, work, px_per_mm) == {}
+    shifted = np.asarray(detection.quad, dtype=np.float64).copy()
+    shifted[[0, 3], 0] += 3.0 * px_per_mm   # 왼쪽 변을 3mm 안쪽으로 (외곽이 종이를 3mm 덜 잡음)
+    mismatch = outline_margin_mismatch(replace(detection, quad=shifted), work, px_per_mm)
+    assert set(mismatch) == {"left"} and abs(mismatch["left"] + 3.0) < 0.7, mismatch

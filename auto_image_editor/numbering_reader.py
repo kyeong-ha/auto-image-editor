@@ -70,6 +70,7 @@ class NumberingResult:
     angle_deg: float  # 넘버링 글자줄의 기울기 (넘겨 준 이미지 기준)
     isolated: bool = True  # 주변(옆·위·아래)에 다른 글자가 없는지 (본문 숫자와 구별)
     in_corner_zone: bool = True  # 문서 모서리 구역(도장이 찍히는 자리) 안에 있는지
+    smudged_character: bool = False  # 또렷한 도장에서 한 글자 칸만 잉크가 흩어져 있는지 (뭉개진 자국을 숫자로 읽었을 수 있음)
 
     @property
     def trustworthy(self) -> bool:
@@ -292,6 +293,42 @@ def tighten_to_ink(image_bgr: np.ndarray, box: np.ndarray, stroke_px: float) -> 
     return np.array([[left, top], [right, top], [right, bottom], [left, bottom]], dtype=np.float64) + [x0, y0]
 
 
+# 넘버링 상자를 글자 수만큼 같은 폭의 칸으로 나눴을 때, 한 칸만 잉크가 흩어져 있고(가장 큰 덩어리가 그 칸 잉크의 이 비율 미만)
+# 나머지 칸은 모두 또렷하면(이 비율 이상) 그 칸은 숫자가 아니라 뭉개진 자국일 수 있다.
+# (2026-11-12 실제 스캔 추가 세트 11번: '3579' 앞의 뭉개진 자국이 '1'로 읽혀 '13579'(확신도 0.89~0.97)이 됐다. 그 칸은 0.45, 나머지는 0.98~1.0.
+#  또렷한 실제 도장은 모든 칸이 0.8 이상이고, 연한 도장은 여러 칸이 함께 낮아 이 판정에 걸리지 않는다)
+SMUDGE_MAX_MAIN_SHARE = 0.5
+SMUDGE_MIN_OTHER_SHARE = 0.9
+
+
+def has_smudged_character(image_bgr: np.ndarray, box: np.ndarray, text: str) -> bool:
+    """읽은 넘버링 가운데 한 글자 칸만 잉크가 흩어져 있는지 본다 (또렷한 숫자 옆의 뭉개진 자국을 숫자로 읽은 경우).
+
+    box는 잉크에 맞춘 넘버링 상자(네 꼭짓점), text는 읽은 문자열. 도장 숫자는 간격이 일정하므로 상자를 글자 수만큼 같은 폭으로 나눈다.
+    """
+    # CASE: 줄표가 든 넘버링('1234-1')은 칸 폭이 같지 않아 보지 않는다
+    if not text.isdigit() or len(text) < 3:
+        return False
+    crop = crop_text_box(image_bgr, np.asarray(box, dtype=np.float64))
+    # CASE: 상자가 너무 작음 → 판단하지 않는다
+    if crop.shape[0] < 8 or crop.shape[1] < 8 * len(text):
+        return False
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    _, ink = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    width = ink.shape[1]
+    main_shares = []
+    for index in range(len(text)):
+        cell = ink[:, int(round(index * width / len(text))):int(round((index + 1) * width / len(text)))]
+        _, _, stats, _ = cv2.connectedComponentsWithStats(cell, connectivity=8)
+        areas = stats[1:, cv2.CC_STAT_AREA]
+        # CASE: 칸에 잉크가 없음 → 몫 0 (흩어진 것으로 본다)
+        main_shares.append(float(areas.max()) / float(areas.sum()) if len(areas) and areas.sum() > 0 else 0.0)
+    scattered = [share < SMUDGE_MAX_MAIN_SHARE for share in main_shares]
+    others_clear = all(share >= SMUDGE_MIN_OTHER_SHARE for share, is_scattered in zip(main_shares, scattered) if not is_scattered)
+    # CASE: 흩어진 칸이 꼭 하나이고 나머지 칸은 모두 또렷함 → 그 칸은 뭉개진 자국일 수 있다
+    return sum(scattered) == 1 and others_clear
+
+
 def pick_candidate(items: list, core_box: tuple, anchor_point: tuple, zone_box: tuple) -> tuple | None:
     """형식에 맞는 글자 덩어리 중 넘버링으로 가장 그럴듯한 것을 고른다.
 
@@ -394,13 +431,15 @@ def find_numbering(
         if picked is None:
             continue
         item, text, isolated, in_zone = picked
+        ink_box = tighten_to_ink(region_image, item.box, stroke_px)
         result = NumberingResult(
             text=text,
             score=item.score,
-            polygon=to_caller(tighten_to_ink(region_image, item.box, stroke_px)),
+            polygon=to_caller(ink_box),
             angle_deg=text_line_angle(region_image, item.box),
             isolated=isolated,
             in_corner_zone=in_zone,
+            smudged_character=has_smudged_character(region_image, ink_box, text),
         )
         # CASE 1: 도장답고 확신도도 충분함 → 바로 끝낸다
         if result.trustworthy and item.score >= min_score:

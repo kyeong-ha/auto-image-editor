@@ -1,5 +1,6 @@
 """넘버링을 본문 숫자와 구별하는 규칙 테스트 (OCR 없이 가짜 결과로)."""
 
+import cv2
 import numpy as np
 
 from auto_image_editor.numbering_reader import SEARCH_CONTEXT_MM, OcrItem, bottom_right_area, find_numbering, is_isolated
@@ -128,3 +129,40 @@ def test_not_isolated_with_tall_but_not_column_line_above():
     number = OcrItem(box(100, 100, 160, 120), "2019", 0.99)
     title_above = OcrItem(box(80, 40, 300, 95), "dolor sit amet", 0.99)
     assert not is_isolated(number, [number, title_above])
+
+
+def draw_stamp(digits: str, smudge_at: int | None = None, faint: bool = False) -> np.ndarray:
+    """간격이 일정한 도장 숫자를 그린다. smudge_at 자리의 글자는 숫자 대신 흩어진 잉크 조각(뭉개진 자국)으로 그린다."""
+    cell_width, height = 44, 64
+    image = np.full((height, cell_width * len(digits), 3), 235, np.uint8)
+    rng = np.random.default_rng(4)
+    for index, digit in enumerate(digits):
+        x0 = index * cell_width
+        # CASE: 뭉개진 자국 → 작은 조각 여럿
+        if index == smudge_at:
+            for _ in range(14):
+                x, y = int(rng.integers(x0 + 6, x0 + cell_width - 10)), int(rng.integers(8, height - 12))
+                cv2.rectangle(image, (x, y), (x + int(rng.integers(2, 5)), y + int(rng.integers(2, 6))), (40, 40, 40), -1)
+            continue
+        cv2.putText(image, digit, (x0 + 6, height - 12), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (40, 40, 40), 4, cv2.LINE_AA)
+    # CASE: 연한 도장 → 모든 글자가 군데군데 끊긴다
+    if faint:
+        image[rng.random(image.shape[:2]) < 0.45] = 235
+    return image
+
+
+def test_smudge_read_as_digit_is_detected():
+    """또렷한 도장에서 한 글자 칸만 잉크가 흩어져 있으면 뭉개진 자국을 숫자로 읽은 것일 수 있다 (추가 세트 11번: '3579' 앞 자국 → '13579')."""
+    from auto_image_editor.numbering_reader import has_smudged_character
+
+    def whole_box(image: np.ndarray) -> np.ndarray:
+        height, width = image.shape[:2]
+        return np.array([[0, 0], [width, 0], [width, height], [0, height]], dtype=np.float64)
+
+    smudged = draw_stamp("13579", smudge_at=0)
+    assert has_smudged_character(smudged, whole_box(smudged), "13579")
+    clear = draw_stamp("13579")
+    assert not has_smudged_character(clear, whole_box(clear), "13579")
+    faint = draw_stamp("13579", faint=True)        # 모든 글자가 끊긴 연한 도장은 이 판정에 걸리지 않는다 (확신도로 따로 본다)
+    assert not has_smudged_character(faint, whole_box(faint), "13579")
+    assert not has_smudged_character(smudged, whole_box(smudged), "1472-1")   # 줄표가 있으면 보지 않는다
