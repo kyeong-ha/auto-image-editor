@@ -29,6 +29,7 @@ import numpy as np
 from . import angle_selector
 from .angle_selector import AngleDecision
 from .attachments import find_protruding_attachments, split_attachment_by_paper_edge
+from .whole_image import document_fills_image, whole_image_detection
 from .content_detector import detect_content_points
 from .crop_planner import CropPlan, RotatedFrame, make_rotated_frame, plan_crop
 from .edge_bands import extend_over_printed_bands
@@ -529,6 +530,9 @@ def decide_status(
     colored_line_sides: 찾은 변 바로 바깥 선이 색을 띤 인쇄 선(붉은 괘선 테두리 등)이고 그 너머가 다시 종이 밝기인 변 이름들
     """
     reasons = []
+    # CASE: 종이와 덮개 색이 같아 외곽을 못 찾아 이미지 전체를 문서로 봄 → 자르지 않은 결과이므로 사람이 확인한다
+    if detection.whole_image_reason:
+        reasons.append(f"종이와 덮개 색이 같아 문서 외곽을 찾지 못함 - 이미지 전체를 자르지 않고 둠 ({detection.whole_image_reason})")
     # CASE: 2장이 겹쳐 스캔된 것으로 보임
     if detection.overlap_suspected:
         reasons.append(f"겹친 문서 의심 - {detection.overlap_detail}")
@@ -623,15 +627,26 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
             detection = second_detection
             weakest = min(side.support for side in second_fit.sides.values())
             second_decision = AngleDecision(second_fit.angle_deg, angle_selector.BASIS_SECOND_SEARCH, f"네 변 지지율 최소 {weakest:.2f}", True)
-    # 종이 끝의 인쇄된 어두운 띠(복사본 띠 등)는 그림자가 아니라 종이로 보아, 변을 띠 바깥 끝으로 옮긴다
-    detection, moved_bands = extend_over_printed_bands(detection, work_bgr, work_px_per_mm)
+    # 종이와 덮개 색이 같아 색으로 외곽을 못 찾았고(2차 탐색·그림자 기준도 실패) 찾은 종이 밖에 잉크가 넓고 멀리 남아 있으면
+    # 흰 바탕을 가득 채운 복사본처럼 이미지 전체가 문서다 → 자르지 않고 그대로 두어 검수로 보낸다 (2026-11-11 신규 세트 01번)
+    whole_image, whole_image_detail = document_fills_image(detection, work_bgr, work_px_per_mm)
+    moved_bands, rough_sides, overhang_sides = {}, {}, {}
+    # CASE 1: 이미지 전체가 문서 → 네 변은 이미지 끝, 기울기 0. 변이 없으므로 종이 끝 다듬기는 하지 않는다
+    if whole_image:
+        detection = whole_image_detection(detection, work_bgr, work_px_per_mm, whole_image_detail)
+        first_detection = detection
+        second_decision = AngleDecision(0.0, angle_selector.BASIS_WHOLE_IMAGE, "자르지 않고 원본 방향 그대로", True)
+    # CASE 2: 보통 → 종이 끝을 다듬는다
+    else:
+        # 종이 끝의 인쇄된 어두운 띠(복사본 띠 등)는 그림자가 아니라 종이로 보아, 변을 띠 바깥 끝으로 옮긴다
+        detection, moved_bands = extend_over_printed_bands(detection, work_bgr, work_px_per_mm)
+        # 심하게 울퉁불퉁한 변은 종이 모양이 실제 종이 끝을 따르게 해, 자르기가 덮개는 줄이고 내용은 남기게 한다 (요구사항 2026-11-07)
+        # 찾은 변이 실제 종이 끝보다 바깥에 놓인 변(닳거나 찢긴 끝)도 같은 방법으로 종이 끝에 맞춘다 (2026-11-10 실제 스캔 추가 세트 01·09·10번)
+        detection, rough_sides, overhang_sides = follow_rough_edges(detection, work_bgr, work_px_per_mm, tuple(moved_bands))
     # CASE: 옮긴 변이 있음 → 결과 '참고'에 남긴다
     if moved_bands:
         moved_text = ", ".join(f"{angle_selector.SIDE_NAMES_KO[side]} {distance:.1f}mm" for side, distance in moved_bands.items())
         result.notes.append(f"종이 끝의 어두운 띠(복사본 띠 등)를 종이로 보아 남김 ({moved_text})")
-    # 심하게 울퉁불퉁한 변은 종이 모양이 실제 종이 끝을 따르게 해, 자르기가 덮개는 줄이고 내용은 남기게 한다 (요구사항 2026-11-07)
-    # 찾은 변이 실제 종이 끝보다 바깥에 놓인 변(닳거나 찢긴 끝)도 같은 방법으로 종이 끝에 맞춘다 (2026-11-10 실제 스캔 추가 세트 01·09·10번)
-    detection, rough_sides, overhang_sides = follow_rough_edges(detection, work_bgr, work_px_per_mm, tuple(moved_bands))
     # CASE: 울퉁불퉁한 변이 있음 → 결과 '참고'에 남긴다
     if rough_sides:
         rough_text = ", ".join(f"{angle_selector.SIDE_NAMES_KO[side]} {depth:.1f}mm" for side, depth in rough_sides.items())
