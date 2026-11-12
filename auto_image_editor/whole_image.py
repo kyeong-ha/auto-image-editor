@@ -2,16 +2,20 @@
 
 종이와 덮개 색이 같으면 1차 탐색 모델은 '덮개와 다른 색' 덩어리(검은 복사 자국·표)를 종이로 잡는다. 그 밖에 잉크(글자)가 넓고 멀리
 남아 있으면 찾은 외곽이 틀린 것이므로 이미지 전체를 문서로 본다 (2026-11-11 신규 세트 01번).
-이런 복사본에는 복사 테두리(이미지 끝에서 처음 만나는, 변을 따라 길게 이어진 검은 선·띠)가 남는다. 테두리 바깥은 내용 없는 흰 여백이므로
-테두리가 시작되는 곳을 종이 끝으로 보아 바깥 여백만 잘라 내고, 기울기는 글줄로 재서 바로 세운다 (2026-11-12, 요구사항 R1-8).
+이런 문서는 변마다 바깥 여백(이미지 끝에 닿아 있는 고른 바탕)이 끝나는 곳을 찾는다: 여백과 뚜렷이 다른 것(검은 복사 테두리, 옅은 그림자 선,
+색 선, 다른 색 바탕)이 변을 따라 길게 이어지며 처음 나타나는 곳이 그 변의 종이 끝이다. 여백의 색은 변마다 이미지 끝에서 재므로 흰색이
+아니어도 되고, 테두리가 검지 않아도 된다. 그 바깥의 여백만 잘라 내고 기울기는 글줄로 재서 바로 세운다 (2026-11-12, 요구사항 R1-8).
+처음 보는 경우에도 글자를 자르지 않도록 두 가지를 지킨다: (1) 잘라 내는 것은 글자가 없음을 확인한 테두리 바깥 여백뿐이고 테두리 안쪽은
+어떤 것도 자르지 않는다, (2) 여백이 끝나는 곳을 찾지 못했거나 그 바깥에 글자가 없음을 확인하지 못한 변은 자르지 않는다.
 """
 from dataclasses import dataclass, replace
 
 import cv2
 import numpy as np
 
+from .crop_planner import make_rotated_frame
 from .first_search_model import SIDES, PaperDetection, SideLine
-from .geometry import Line
+from .geometry import Line, invert_affine, transform_points
 
 # 종이 색과 덮개 색 차이(ΔE)가 이보다 작으면 색으로 종이를 가를 수 없다 (실제 복사본: ΔE 0.3)
 SAME_COLOR_MAX_DELTA_E = 3.0
@@ -127,18 +131,33 @@ def whole_image_detection(detection: PaperDetection, work_bgr: np.ndarray, px_pe
     )
 
 
-# ---- 종이 끝이 없는 복사본: 복사 테두리에 맞춰 자르기 (2026-11-12, model-v3) ----
+# ---- 종이 끝이 없는 문서: 바깥 여백이 끝나는 곳(테두리)에 맞춰 자르기 (2026-11-12, model-v3) ----
 # 사용자가 손으로 자른 정답(신규 세트 01번)의 네 변은 모두 '이미지 끝에서 처음 만나는 검은 줄이 시작되는 깊이'와 0.4mm 안에서 같았다
 # (정답: 위 10.5 / 아래 6.8 / 왼쪽 9.0 / 오른쪽 10.8mm, 검은 줄 시작 깊이의 중앙값: 10.4 / 7.2 / 9.0 / 10.5mm).
 # 테두리 안쪽의 검은 얼룩·굵은 띠·바닥글은 문서로 남는다. 처음에는 굵은 띠의 안쪽 끝에서 자르려 했으나(첫 판),
 # 띠 안쪽에 제목·바닥글이 있어 자를 수 없거나 문서 안쪽을 잘라 내 정답과 달랐다.
+# 다른 문서는 테두리가 검지 않거나 여백이 흰색이 아닐 수 있으므로(사용자 지적), '검은 선'이 아니라 '여백과 다른 것'을 찾는다.
+#
+# 여백 재기: 이미지 끝에서 이 폭(mm)의 띠로 그 변의 여백 색(Lab 중앙값)과 잡음을 잰다
+MARGIN_SAMPLE_MM = 1.0
+# 여백 색과 이만큼(ΔE) 넘게 다르면 '여백이 아닌 것'이다. 여백 잡음의 MARGIN_NOISE_FACTOR배가 더 크면 그 값을 쓴다
+# (깨끗한 흰 여백의 잡음은 ΔE 0.5 안팎. 옅은 그림자 선은 ΔE 12~30, 검은 선은 60 이상)
+MARGIN_MIN_DIFFERENCE = 12.0
+MARGIN_NOISE_FACTOR = 6.0
+# 잡음이 커서 기준이 이보다 커지거나, 이미지 끝 띠에서 여백 색인 위치가 이 비율에 못 미치면 그 변에는 고른 여백이 없다 → 자르지 않는다
+# (내용이 이미지 끝에 닿아 있거나 바탕이 얼룩덜룩한 경우)
+MARGIN_MAX_DIFFERENCE = 25.0
+MARGIN_MIN_UNIFORM_RATIO = 0.7
 # 테두리는 변에서 이 거리 안에 있어야 한다: 이미지 크기의 이 비율과 이 길이(mm) 중 작은 쪽
-# (복사 테두리는 이미지 끝 가까이에 생긴다. 쪽 테두리·표 테두리 같은 인쇄 선은 보통 종이 끝에서 20mm 넘게 안쪽이다)
+# (여백은 이미지 끝 가까이에서 끝난다. 쪽 테두리·표 테두리 같은 인쇄 선은 보통 종이 끝에서 20mm 넘게 안쪽이다)
 FRAME_ZONE_RATIO = 0.2
 FRAME_ZONE_MAX_MM = 20.0
-# 테두리 후보는 변 방향으로 이 길이(mm) 이상 이어진 잉크 덩어리다 (선·띠). 글자는 한 자씩 떨어져 있어 이만큼 이어지지 않으므로,
-# 왼쪽 맞춤 글줄의 첫 글자들이나 첫 글줄이 '곧은 줄'처럼 보여도 테두리가 되지 않는다. 토너 점도 빠진다
+# 테두리 후보는 변 방향으로 이 길이(mm) 이상 이어진 '여백이 아닌 것' 덩어리다 (선·띠·다른 색 바탕). 글자는 한 자씩 떨어져 있어 이만큼
+# 이어지지 않으므로, 왼쪽 맞춤 글줄의 첫 글자들이나 첫 글줄이 '곧은 줄'처럼 보여도 테두리가 되지 않는다. 토너 점도 빠진다
 FRAME_MIN_PIECE_LENGTH_MM = 10.0
+# 테두리는 자기 진하기의 이 비율을 기준으로 다시 봐도 길게 이어져 있어야 한다. 낮은 기준에서는 글자 사이의 흐린 번짐이 글자들을
+# 이어 붙여 글줄이 '긴 줄'처럼 보이지만, 글줄 진하기의 절반 기준에서는 글자가 다시 떨어진다 (선·띠는 그대로 이어져 있다)
+FRAME_SELF_LEVEL_RATIO = 0.5
 # 위치별 '처음 만나는 줄의 시작 깊이'에 직선을 맞춰, 직선에서 이 거리(mm) 안인 위치가 변 길이의 이 비율 넘게 있어야 테두리다
 FRAME_LINE_TOLERANCE_MM = 0.7
 FRAME_MIN_SPAN_RATIO = 0.5
@@ -148,16 +167,33 @@ FRAME_MIN_SPAN_RATIO_AT_CORNER = 0.3
 FRAME_CORNER_REACH_MM = 5.0
 # 테두리 직선이 변과 이루는 각의 한도 (°)
 FRAME_MAX_TILT_DEG = 6.0
-# 테두리 자국(검은 선·띠 자체)으로 보는 두께: 테두리 위치들에서 잰 줄 두께의 중앙값 + 여유, 한도
-# (자국은 문서 내용이 아니다. 내용으로 두면 글줄로 바로 세운 뒤 테두리가 비스듬해 생기는 쐐기 여백을 자르지 못한다)
+# 테두리는 또렷하게 시작해야 한다: 테두리에서 이 거리(mm) 바깥은 아직 여백이어야 한다 ('다름'이 기준의 이 비율 이하).
+# 서서히 어두워지는 그늘·비네팅은 어디서 끝나는지 알 수 없으므로 경계로 쓰지 않는다
+FRAME_SHARP_DISTANCE_MM = 1.0
+FRAME_SHARP_RATIO = 0.5
+# 여백이 이보다(mm) 얕으면 잘라 낼 것이 없다 (테두리가 이미지 끝에 붙어 있음)
+FRAME_MIN_DEPTH_MM = 0.5
+# 테두리의 '다름'(ΔE)이 이보다 작으면 옅은 테두리다 → 자르되 검수필요로 보낸다 (검은 선·띠는 60 이상)
+FRAME_STRONG_DIFFERENCE = 30.0
+# 테두리 자국(선·띠 자체)으로 보는 두께: 테두리 위치들에서 잰 줄 두께의 중앙값 + 여유. 두께가 한도를 넘으면 선이 아니라
+# 다른 색 바탕이 시작되는 계단이므로 자국이 없다. 자국은 글줄 기울기를 잴 때만 뺀다 (테두리는 글줄과 다른 각도로 놓일 수 있다).
+# 내용 찾기에서는 빼지 않는다: 테두리 안쪽은 자국이든 글자든 모두 남긴다
 FRAME_MARK_EXTRA_MM = 1.0
 FRAME_MARK_MAX_MM = 6.0
-# 테두리 바깥 잉크 중 테두리에서 이 거리(mm) 넘게 떨어지고 한 덩어리가 1mm² 이상인 것(글자·그림)이 모두 2mm² 넘으면 그 변은 자르지 않는다
+# 테두리 바깥이 빈 여백인지 확인: 테두리 바깥의 '여백이 아닌 것'(테두리가 아무리 진해도 여백 기준 그대로 가장 민감하게 본다) 중
+# 테두리에서 이 거리(mm) 넘게 떨어지고 한 덩어리가 1mm² 이상인 것(글자·그림)이 모두 2mm² 넘으면 그 변은 자르지 않는다
 # (테두리 가장자리의 번짐과 토너 점은 작고 테두리 가까이에 있다)
 OUTSIDE_FRAME_GAP_MM = 1.0
 OUTSIDE_TEXT_MIN_PIECE_MM2 = 1.0
 OUTSIDE_TEXT_MIN_AREA_MM2 = 2.0
-# 테두리 바깥의 글자는 OCR로도 확인한다 (작은 쪽 번호, 테두리에 붙은 바닥글은 잉크 덩어리만으로는 번짐과 가를 수 없다).
+# 테두리 바로 바깥 이 거리(mm) 안에 통째로 들어 있는 덩어리 중, 테두리와 한 덩어리이거나(테두리가 바깥으로 불거진 곳)
+# 테두리와 나란한 줄(길이 5mm 이상, 길이가 두께의 4배 이상 — 테두리의 겹선)은 글자로 세지 않는다
+# (신규 세트 01번 왼쪽 위: 띠 1mm 바깥에 길이 9.7mm·두께 1mm 줄이 한 가닥 더 있다. 사용자 정답도 이 줄을 잘라 냈다.
+#  글자의 세로획은 4mm를 넘지 않는다)
+FRAME_NEAR_OUTSIDE_MM = 3.0
+FRAME_DOUBLE_EDGE_MIN_LENGTH_MM = 5.0
+FRAME_DOUBLE_EDGE_MIN_ASPECT = 4.0
+# 테두리 바깥의 글자는 OCR로도 확인한다 (작은 쪽 번호, 테두리에 붙은 바닥글은 덩어리만으로는 번짐과 가를 수 없다).
 # 읽힌 글자가 한 글자 이상이고 확신도가 이 값 이상이면 글자다 (쪽 번호 '1' 같은 한 글자도 놓치지 않는다)
 READABLE_TEXT_MIN_SCORE = 0.8
 # 세 글자 이상 읽혔으면 이보다 낮은 확신도도 글자로 본다 (토너 줄이 글자처럼 읽힌 것: 두 글자 이하, 확신도 0.38~0.79)
@@ -177,14 +213,16 @@ TEXT_ANGLE_MIN_PEAK_RATIO = 1.5
 
 
 @dataclass
-class CopyFrame:
-    """찾은 복사 테두리. 변마다 테두리가 시작되는 곳을 직선으로 나타낸다."""
+class MarginFrame:
+    """찾은 테두리(바깥 여백이 끝나는 곳). 변마다 테두리가 시작되는 곳을 직선으로 나타낸다."""
 
     lines: dict  # {변: (기준 깊이 px, 기울기)} — 변 방향 위치 t에서 테두리가 시작되는 깊이 = 기준 깊이 + 기울기 × t (이미지 끝에서 잰 것)
     skipped: dict  # {변: 테두리가 있지만 자르지 않는 이유}
-    outside_mask: np.ndarray  # 테두리 바깥 (잘라 낼 여백)
-    mark_mask: np.ndarray  # 테두리 자국 (검은 선·띠 자체)
+    outside_mask: np.ndarray  # 테두리 직선 바깥 (글자가 없음을 확인한 여백)
+    mark_mask: np.ndarray  # 테두리 자국 (선·띠 자체. 글줄 기울기를 잴 때 뺀다)
     depths_mm: dict  # {변: 이미지 끝에서 테두리까지의 평균 깊이(mm)}
+    faint_sides: list  # 테두리가 옅은 변 (자르되 검수필요)
+    lone_sides: list  # 테두리가 다른 변의 테두리와 모서리에서 이어지지 않는 변 (자르되 검수필요)
 
 
 @dataclass
@@ -196,8 +234,9 @@ class FrameSideCandidate:
     on_line: np.ndarray  # 위치마다 '처음 만나는 줄'이 직선 위에 놓였는지
     span_ratio: float  # 직선 위에 놓인 위치의 비율 (변 길이에 대해)
     mark_thickness_px: float  # 직선 위 위치들에서 잰 줄 두께의 중앙값
-    side_ink: np.ndarray  # 잉크 (참·거짓)
-    long_pieces: np.ndarray  # 변 방향으로 길게 이어진 잉크 덩어리 (참·거짓)
+    difference: float  # 테두리가 여백과 다른 정도 (ΔE, 직선 위 위치들의 중앙값)
+    not_margin: np.ndarray  # 여백이 아닌 것 (참·거짓. 여백 기준으로 가장 민감하게 본 것)
+    long_pieces: np.ndarray  # 그중 변 방향으로 길게 이어진 덩어리 (참·거짓)
     frame_pieces: np.ndarray  # 그중 테두리 직선 위의 줄이 속한 덩어리 (참·거짓)
 
     def depth_at(self, position: float) -> float:
@@ -297,15 +336,47 @@ def fit_frame_line(starts: np.ndarray, px_per_mm: float) -> tuple | None:
     return best_offset, best_slope, inliers
 
 
-def frame_side_candidate(side_ink: np.ndarray, px_per_mm: float) -> FrameSideCandidate | None:
-    """한 변의 테두리 후보를 찾는다: 변에서 처음 만나는 '길게 이어진 줄'의 시작 깊이가 곧은 줄을 이루는지.
+def margin_difference(lab: np.ndarray, side: str, px_per_mm: float) -> tuple | None:
+    """그 변의 바깥 여백(이미지 끝에 닿아 있는 고른 바탕)의 색을 재고, 픽셀마다 여백과 얼마나 다른지(ΔE)를 잰다.
 
-    side_ink는 그 변이 위가 되게 돌린 잉크(참·거짓). 변을 따라 이어진 줄이 없으면 None.
+    여백은 흰색이 아니어도 된다 (회색·검정·색 바탕). 돌려주는 값: (그 변이 위가 되게 돌린 '다름' 지도, '여백이 아닌 것'으로 보는 기준 ΔE).
+    이미지 끝이 고른 바탕이 아니면(내용이 이미지 끝에 닿아 있거나 얼룩덜룩함) None.
     """
-    across, along = side_ink.shape
+    sample = max(3, int(round(MARGIN_SAMPLE_MM * px_per_mm)))
+    # CASE 1: 위 변
+    if side == "top":
+        strip = lab[:sample]
+    # CASE 2: 아래 변
+    elif side == "bottom":
+        strip = lab[-sample:]
+    # CASE 3: 왼쪽 변
+    elif side == "left":
+        strip = lab[:, :sample]
+    # CASE 4: 오른쪽 변
+    else:
+        strip = lab[:, -sample:]
+    margin_lab = np.median(strip.reshape(-1, 3), axis=0)
+    side_difference = oriented_to_side(np.linalg.norm(lab - margin_lab, axis=2), side)
+    strip_difference = side_difference[:sample]
+    noise = 1.4826 * float(np.median(strip_difference))
+    threshold = max(MARGIN_MIN_DIFFERENCE, MARGIN_NOISE_FACTOR * noise)
+    uniform_ratio = float((np.median(strip_difference, axis=0) <= threshold).mean())
+    # CASE: 잡음이 너무 크거나 이미지 끝 띠가 한 가지 색이 아님 → 이 변에는 고른 여백이 없다
+    if threshold > MARGIN_MAX_DIFFERENCE or uniform_ratio < MARGIN_MIN_UNIFORM_RATIO:
+        return None
+    return side_difference, threshold
+
+
+def frame_line_at_level(side_difference: np.ndarray, level: float, px_per_mm: float) -> tuple | None:
+    """'다름'이 level을 넘는 것 중 변 방향으로 길게 이어진 덩어리가 변에서 처음 나타나는 깊이에 직선을 맞춘다.
+
+    돌려주는 값: (기준 깊이, 기울기, 직선 위 위치, 위치별 시작 깊이, 위치별 끝 깊이). 없으면 None.
+    """
+    across, _ = side_difference.shape
     zone_px = int(min(FRAME_ZONE_RATIO * across, FRAME_ZONE_MAX_MM * px_per_mm))
-    _, labels, stats, _ = cv2.connectedComponentsWithStats(np.ascontiguousarray(side_ink.astype(np.uint8)), connectivity=8)
-    # 변 방향(열 방향)으로 길게 이어진 덩어리만 테두리 후보다 (선·띠). 글자는 한 자씩 떨어져 있어 빠지고 토너 점도 빠진다
+    not_margin = side_difference > level
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(np.ascontiguousarray(not_margin.astype(np.uint8)), connectivity=8)
+    # 변 방향(열 방향)으로 길게 이어진 덩어리만 테두리 후보다 (선·띠·다른 색 바탕). 글자는 한 자씩 떨어져 있어 빠지고 토너 점도 빠진다
     is_long = stats[:, cv2.CC_STAT_WIDTH] >= FRAME_MIN_PIECE_LENGTH_MM * px_per_mm
     is_long[0] = False  # 0번은 바탕
     long_pieces = is_long[labels]
@@ -315,13 +386,58 @@ def frame_side_candidate(side_ink: np.ndarray, px_per_mm: float) -> FrameSideCan
     if fitted is None or not fitted[2].any():
         return None
     offset, slope, on_line = fitted
+    return offset, slope, on_line, starts, ends
+
+
+def frame_side_candidate(side_difference: np.ndarray, threshold: float, px_per_mm: float) -> FrameSideCandidate | None:
+    """한 변의 테두리 후보를 찾는다: 여백이 아닌 것이 변을 따라 길게 이어지며 처음 나타나는 곳이 곧은 줄을 이루는지.
+
+    side_difference는 그 변이 위가 되게 돌린 '여백과 다른 정도'(ΔE), threshold는 여백이 아니라고 보는 기준. 테두리가 없으면 None.
+    """
+    found = frame_line_at_level(side_difference, threshold, px_per_mm)
+    # CASE: 변을 따라 이어진 줄이 없음
+    if found is None:
+        return None
+
+    def difference_at_start(found_line: tuple) -> float:
+        """직선 위 위치들에서 줄이 시작되는 곳(1mm 안)의 '다름' 가운데 가장 큰 값의 중앙값 = 테두리의 진하기."""
+        _, _, on_line, starts, _ = found_line
+        positions = np.where(on_line)[0]
+        window = max(2, int(round(px_per_mm)))
+        rows = np.clip(starts[positions][None, :] + np.arange(window)[:, None], 0, side_difference.shape[0] - 1)
+        return float(np.median(side_difference[rows, positions[None, :]].max(axis=0)))
+
+    difference = difference_at_start(found)
+    # CASE: 테두리 진하기의 절반이 기준보다 높음 → 그 기준으로 다시 본다 (글자 사이의 번짐으로 이어 붙은 글줄은 여기서 다시 떨어진다)
+    if FRAME_SELF_LEVEL_RATIO * difference > threshold:
+        found = frame_line_at_level(side_difference, FRAME_SELF_LEVEL_RATIO * difference, px_per_mm)
+        # CASE: 자기 진하기 기준에서는 길게 이어진 줄이 아님 → 테두리가 아니다
+        if found is None:
+            return None
+        difference = difference_at_start(found)
+    offset, slope, on_line, starts, ends = found
     positions = np.where(on_line)[0]
+    # 테두리가 또렷하게 시작하는지: 테두리에서 1mm 바깥이 아직 여백이어야 한다
+    sharp_distance = max(1, int(round(FRAME_SHARP_DISTANCE_MM * px_per_mm)))
+    has_margin = starts[positions] >= sharp_distance
+    # CASE: 테두리가 이미지 끝에 붙어 있음 (잘라 낼 여백이 없음)
+    if has_margin.sum() < 0.5 * positions.size or offset + slope * positions.mean() < FRAME_MIN_DEPTH_MM * px_per_mm:
+        return None
+    before_frame = side_difference[starts[positions][has_margin] - sharp_distance, positions[has_margin]]
+    # CASE: 테두리 바깥이 이미 여백과 다름 (서서히 변하는 그늘) → 경계로 쓰지 않는다
+    if float(np.median(before_frame)) > FRAME_SHARP_RATIO * threshold:
+        return None
+    # 바깥이 빈 여백인지 확인할 때와 테두리 자국을 가릴 때는 여백 기준 그대로(가장 민감하게) 본 덩어리를 쓴다
+    not_margin = side_difference > threshold
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(np.ascontiguousarray(not_margin.astype(np.uint8)), connectivity=8)
+    is_long = stats[:, cv2.CC_STAT_WIDTH] >= FRAME_MIN_PIECE_LENGTH_MM * px_per_mm
     is_frame = np.zeros(len(stats), dtype=bool)
     is_frame[np.unique(labels[starts[positions], positions])] = True
+    is_long[0] = is_frame[0] = False  # 0번은 바탕
     return FrameSideCandidate(
         offset=offset, slope=slope, on_line=on_line, span_ratio=float(on_line.mean()),
-        mark_thickness_px=float(np.median((ends - starts)[on_line])),
-        side_ink=side_ink, long_pieces=long_pieces, frame_pieces=is_frame[labels],
+        mark_thickness_px=float(np.median((ends - starts)[on_line])), difference=difference,
+        not_margin=not_margin, long_pieces=is_long[labels], frame_pieces=is_frame[labels],
     )
 
 
@@ -351,11 +467,37 @@ def meets_neighbor_at_corner(side: str, candidates: dict, accepted: set, shape: 
     return False
 
 
-def text_like_area_mm2(zone_ink: np.ndarray, px_per_mm: float) -> float:
-    """잉크 중 글자·그림으로 볼 만한 덩어리(한 덩어리 1mm² 이상)의 넓이 합(mm²). 그보다 작은 점은 토너 얼룩으로 보아 세지 않는다."""
-    _, _, stats, _ = cv2.connectedComponentsWithStats(np.ascontiguousarray(zone_ink))
-    areas_mm2 = stats[1:, cv2.CC_STAT_AREA] / px_per_mm ** 2
-    return float(areas_mm2[areas_mm2 >= OUTSIDE_TEXT_MIN_PIECE_MM2].sum())
+def things_outside_frame_mm2(candidate: FrameSideCandidate, px_per_mm: float) -> float:
+    """테두리 바깥의 '여백이 아닌 것' 중 글자·그림으로 볼 만한 덩어리의 넓이 합(mm²). 0에 가까워야 바깥이 빈 여백이다.
+
+    세지 않는 것: 테두리에서 1mm 안의 번짐, 1mm² 미만의 점(토너 얼룩), 그리고 테두리 바로 바깥 3mm 안에 통째로 들어 있으면서
+    테두리와 한 덩어리이거나(테두리가 불거진 곳) 테두리와 나란한 줄(테두리의 겹선)인 것.
+    """
+    across, along = candidate.not_margin.shape
+    line_depth = candidate.depth_at(np.arange(along))
+    depth_grid = np.arange(across, dtype=np.float64)[:, None]
+    outside = candidate.not_margin & (depth_grid < line_depth[None, :] - OUTSIDE_FRAME_GAP_MM * px_per_mm)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(np.ascontiguousarray(outside.astype(np.uint8)), connectivity=8)
+    total = 0.0
+    for index in range(1, count):
+        column, row, length_px, thickness_px, area_px = (int(value) for value in stats[index, :5])
+        area_mm2 = area_px / px_per_mm ** 2
+        # CASE 1: 너무 작은 점 → 세지 않음
+        if area_mm2 < OUTSIDE_TEXT_MIN_PIECE_MM2:
+            continue
+        # 덩어리의 가장 바깥 끝에서 테두리까지의 거리 (덩어리가 걸친 위치들 가운데 가장 먼 곳)
+        farthest_px = float(line_depth[column:column + length_px].max()) - row
+        # CASE 2: 테두리 바로 바깥 3mm 안에 통째로 들어 있음 → 테두리가 불거진 곳이나 겹선이면 세지 않음
+        if farthest_px <= FRAME_NEAR_OUTSIDE_MM * px_per_mm:
+            piece = labels[row:row + thickness_px, column:column + length_px] == index
+            joined_to_frame = bool(candidate.frame_pieces[row:row + thickness_px, column:column + length_px][piece].any())
+            parallel_line = (length_px >= FRAME_DOUBLE_EDGE_MIN_LENGTH_MM * px_per_mm
+                             and length_px >= FRAME_DOUBLE_EDGE_MIN_ASPECT * thickness_px)
+            if joined_to_frame or parallel_line:
+                continue
+        # CASE 3: 글자·그림으로 볼 만한 덩어리
+        total += area_mm2
+    return total
 
 
 def is_readable_text(text: str | None, score: float) -> bool:
@@ -368,18 +510,24 @@ def is_readable_text(text: str | None, score: float) -> bool:
     return letters >= READABLE_TEXT_LONG_LENGTH and score >= READABLE_TEXT_MIN_SCORE_LONG
 
 
-def find_copy_frame(detection: PaperDetection, work_bgr: np.ndarray, px_per_mm: float, read_text_boxes=None) -> CopyFrame:
-    """변마다 복사 테두리(이미지 끝에서 처음 만나는, 변을 따라 길게 이어진 검은 선·띠)를 찾는다.
+def find_margin_frame(detection: PaperDetection, work_bgr: np.ndarray, px_per_mm: float, read_text_boxes=None) -> MarginFrame:
+    """변마다 바깥 여백이 끝나는 곳(테두리)을 찾는다.
 
-    테두리가 시작되는 곳이 그 변의 종이 끝이다. 테두리 바깥에 글자가 있으면 그 변은 자르지 않는다 (사용자 결정 2026-11-12).
-    read_text_boxes(변, 깊이 px) → [(글자가 시작하는 깊이 px, 변 방향 위치 px), …] 를 주면 테두리 바깥의 글자를 OCR로도 확인한다.
+    여백 = 이미지 끝에 닿아 있는 고른 바탕 (색은 변마다 잰다). 테두리 = 여백과 뚜렷이 다른 것이 변을 따라 길게 이어지며 처음 나타나는 곳
+    (검은 복사 테두리, 옅은 그림자 선, 색 선, 다른 색 바탕의 시작). 테두리가 시작되는 곳이 그 변의 종이 끝이다.
+    테두리 바깥에 글자가 있으면 그 변은 자르지 않는다 (사용자 결정 2026-11-12).
+    read_text_boxes(변, 깊이 px) → [(글자가 시작하는 깊이 px, 변 방향 위치 px), …] 를 주면 테두리 바깥·테두리 위의 글자를 OCR로도 확인한다.
     """
-    ink, _ = ink_and_dark_masks(detection, work_bgr)
-    height, width = ink.shape
+    lab = detection.corrected_lab(work_bgr)
+    height, width = lab.shape[:2]
     candidates = {}
     for side in SIDES:
-        candidate = frame_side_candidate(oriented_to_side(ink, side) > 0, px_per_mm)
-        # CASE: 곧은 줄이 있음 → 후보로 둔다
+        measured = margin_difference(lab, side, px_per_mm)
+        # CASE: 이 변에는 고른 여백이 없음 → 이미지 끝 그대로
+        if measured is None:
+            continue
+        candidate = frame_side_candidate(measured[0], measured[1], px_per_mm)
+        # CASE: 여백이 끝나는 곧은 줄이 있음 → 후보로 둔다
         if candidate is not None:
             candidates[side] = candidate
     # 곧은 줄이 변 길이의 절반 넘게 이어진 변이 테두리다. 그보다 짧아도 이웃 변의 테두리와 모서리에서 만나면 테두리다
@@ -390,7 +538,7 @@ def find_copy_frame(detection: PaperDetection, work_bgr: np.ndarray, px_per_mm: 
         and meets_neighbor_at_corner(side, candidates, accepted, (height, width), px_per_mm)
     }
     gap = OUTSIDE_FRAME_GAP_MM * px_per_mm
-    lines, skipped, depths_mm = {}, {}, {}
+    lines, skipped, depths_mm, faint_sides, lone_sides = {}, {}, {}, [], []
     outside_mask = np.zeros((height, width), np.uint8)
     mark_mask = np.zeros((height, width), np.uint8)
     for side in SIDES:
@@ -398,29 +546,43 @@ def find_copy_frame(detection: PaperDetection, work_bgr: np.ndarray, px_per_mm: 
         if side not in accepted and side not in joined:
             continue
         candidate = candidates[side]
-        across, along = candidate.side_ink.shape
+        across, along = candidate.not_margin.shape
         line_depth = candidate.depth_at(np.arange(along))                   # 위치별 테두리 시작 깊이
         depth_grid = np.arange(across, dtype=np.float64)[:, None]           # 행 = 변에서의 깊이
-        # 테두리 바깥의 잉크: 테두리에서 1mm 넘게 떨어진 것. 테두리와 한 덩어리인 것(테두리가 바깥으로 불거진 곳)은 뺀다
-        outside_ink = candidate.side_ink & ~candidate.frame_pieces & (depth_grid < line_depth[None, :] - gap)
-        # CASE: 테두리 바깥에 글자·그림이 있음 (잉크 덩어리로 판정) → 자르지 않는다
-        if text_like_area_mm2(outside_ink.astype(np.uint8), px_per_mm) > OUTSIDE_TEXT_MIN_AREA_MM2:
+        # CASE: 테두리 바깥에 글자·그림이 있음 (덩어리로 판정) → 자르지 않는다
+        if things_outside_frame_mm2(candidate, px_per_mm) > OUTSIDE_TEXT_MIN_AREA_MM2:
             skipped[side] = "테두리 바깥에 글자가 있음"
             continue
-        # CASE: 글자를 읽는 함수를 받음 → 테두리 바깥에서 시작하는 읽히는 글자가 있으면 자르지 않는다
+        # 선·띠 테두리(두께가 한도 안)인지, 다른 색 바탕이 시작되는 계단(두께가 한도를 넘음)인지
+        is_line_mark = candidate.mark_thickness_px <= FRAME_MARK_MAX_MM * px_per_mm
+        # CASE: 글자를 읽는 함수를 받음 → 테두리 바깥이나 테두리 줄 위에서 시작하는 읽히는 글자가 있으면 자르지 않는다
+        # (줄 위의 글자: 번져서 글자끼리 이어 붙은 글줄을 테두리로 잘못 본 것. 글줄 위의 빈 여백은 종이다)
         if read_text_boxes is not None:
-            boxes = read_text_boxes(side, int(np.ceil(line_depth.max())))
+            read_depth = candidate.mark_thickness_px if is_line_mark else 0.0
+            boxes = read_text_boxes(side, int(np.ceil(line_depth.max() + read_depth)))
             if any(start < line_depth[int(np.clip(position, 0, along - 1))] - gap for start, position in boxes):
                 skipped[side] = "테두리 바깥에 글자가 있음"
                 continue
+            if any(start < line_depth[int(np.clip(position, 0, along - 1))] + read_depth - gap for start, position in boxes):
+                skipped[side] = "테두리로 본 줄이 글줄임"
+                continue
         lines[side] = (float(candidate.offset), float(candidate.slope))
         depths_mm[side] = float(max(0.0, line_depth.mean()) / px_per_mm)
-        # 테두리 자국: 테두리 직선에서 줄 두께(직선 위 위치들의 중앙값 + 여유)까지의 긴 잉크
-        mark_depth = min(candidate.mark_thickness_px + FRAME_MARK_EXTRA_MM * px_per_mm, FRAME_MARK_MAX_MM * px_per_mm)
-        marks = candidate.long_pieces & (depth_grid >= line_depth[None, :] - gap) & (depth_grid <= line_depth[None, :] + mark_depth)
+        # CASE: 테두리가 옅음 → 자르되 검수로 보낸다
+        if candidate.difference < FRAME_STRONG_DIFFERENCE:
+            faint_sides.append(side)
+        # CASE: 다른 변의 테두리와 모서리에서 이어지지 않음 (한 변에만 따로 있는 줄) → 자르되 검수로 보낸다
+        # (복사 테두리는 원본의 모서리를 따라 ㄱ·ㄷ·ㅁ 꼴로 이어진다. 따로 있는 줄은 글줄·괘선일 수도 있다)
+        if not meets_neighbor_at_corner(side, candidates, (accepted | joined) - {side}, (height, width), px_per_mm):
+            lone_sides.append(side)
         oriented_to_side(outside_mask, side)[depth_grid < line_depth[None, :]] = 255
-        oriented_to_side(mark_mask, side)[marks] = 255
-    return CopyFrame(lines=lines, skipped=skipped, outside_mask=outside_mask, mark_mask=mark_mask, depths_mm=depths_mm)
+        # CASE: 선·띠 테두리 → 테두리 직선에서 줄 두께 + 여유까지의 긴 덩어리가 자국이다 (계단이면 자국이 없다)
+        if is_line_mark:
+            mark_depth = candidate.mark_thickness_px + FRAME_MARK_EXTRA_MM * px_per_mm
+            marks = candidate.long_pieces & (depth_grid >= line_depth[None, :] - gap) & (depth_grid <= line_depth[None, :] + mark_depth)
+            oriented_to_side(mark_mask, side)[marks] = 255
+    return MarginFrame(lines=lines, skipped=skipped, outside_mask=outside_mask, mark_mask=mark_mask, depths_mm=depths_mm,
+                       faint_sides=faint_sides, lone_sides=lone_sides)
 
 
 def frame_corner(horizontal: tuple, vertical: tuple) -> np.ndarray:
@@ -431,35 +593,69 @@ def frame_corner(horizontal: tuple, vertical: tuple) -> np.ndarray:
     return np.array([x, p + q * x], dtype=np.float64)
 
 
-def apply_copy_frame(detection: PaperDetection, frame: CopyFrame) -> PaperDetection:
-    """테두리를 찾은 변은 테두리가 시작되는 곳을 종이 끝으로 한다 (찾지 못했거나 자르지 않는 변은 이미지 끝 그대로)."""
-    # CASE: 자를 변이 없음 → 그대로
-    if not frame.lines:
-        return detection
-    height, width = detection.paper_mask.shape
-    paper_mask = cv2.bitwise_and(detection.paper_mask, cv2.bitwise_not(frame.outside_mask))
-    # 변마다 이미지 좌표의 직선으로 바꾼다 (테두리가 없는 변은 이미지 끝). 위·아래는 y = p + q·x, 왼쪽·오른쪽은 x = r + s·y
+def frame_quad(frame: MarginFrame, shape: tuple) -> np.ndarray:
+    """테두리 직선들이 이루는 사각형의 네 꼭짓점 (왼쪽 위부터 시계 방향, 작업 좌표). 테두리가 없는 변은 이미지 끝이다."""
+    height, width = shape[:2]
+    # 변마다 이미지 좌표의 직선으로 바꾼다. 위·아래는 y = p + q·x, 왼쪽·오른쪽은 x = r + s·y
     top_offset, top_slope = frame.lines.get("top", (0.0, 0.0))
     bottom_offset, bottom_slope = frame.lines.get("bottom", (0.0, 0.0))
     left_offset, left_slope = frame.lines.get("left", (0.0, 0.0))
     right_offset, right_slope = frame.lines.get("right", (0.0, 0.0))
     top_line, bottom_line = (top_offset, top_slope), (height - 1 - bottom_offset, -bottom_slope)
     left_line, right_line = (left_offset, left_slope), (width - 1 - right_offset, -right_slope)
-    quad = np.array([
+    return np.array([
         frame_corner(top_line, left_line), frame_corner(top_line, right_line),
         frame_corner(bottom_line, right_line), frame_corner(bottom_line, left_line),
     ])
+
+
+# 변마다 그 변의 양 끝 꼭짓점 (frame_quad가 돌려주는 순서: 왼쪽 위, 오른쪽 위, 오른쪽 아래, 왼쪽 아래)
+SIDE_CORNER_INDEXES = {"top": (0, 1), "right": (1, 2), "bottom": (2, 3), "left": (3, 0)}
+
+
+def apply_margin_frame(detection: PaperDetection, frame: MarginFrame, paper_angle_deg: float) -> PaperDetection:
+    """테두리를 찾은 변의 바깥 여백을 종이에서 뺀다 (찾지 못했거나 자르지 않는 변은 이미지 끝 그대로).
+
+    결과물은 paper_angle_deg로 바로 세운 뒤 직사각형으로 자르므로, 바로 세운 방향의 곧은 띠를 뺀다. 띠의 깊이는 테두리가 가장 얕은 곳
+    (그 변의 두 꼭짓점 중 변에 가까운 쪽)까지다. 테두리가 글줄과 나란하지 않으면 테두리 바깥에 쐐기 모양 여백이 조금 남지만,
+    테두리 안쪽은 어디도 잘리지 않는다 (글자가 없음을 확인한 것은 테두리 바깥뿐이다).
+    """
+    # CASE: 자를 변이 없음 → 그대로
+    if not frame.lines:
+        return detection
+    height, width = detection.paper_mask.shape
+    quad = frame_quad(frame, (height, width))
+    upright = make_rotated_frame((height, width), paper_angle_deg)
+    upright_width, upright_height = upright.size
+    upright_quad = transform_points(upright.matrix, quad)
+    upright_outside = np.zeros((upright_height, upright_width), np.uint8)
+    for side in frame.lines:
+        corners = upright_quad[list(SIDE_CORNER_INDEXES[side])]
+        # CASE 1: 위 변 → 두 꼭짓점 중 위쪽까지
+        if side == "top":
+            upright_outside[:max(0, int(np.floor(corners[:, 1].min()))), :] = 255
+        # CASE 2: 아래 변 → 두 꼭짓점 중 아래쪽부터
+        elif side == "bottom":
+            upright_outside[min(upright_height, int(np.ceil(corners[:, 1].max())) + 1):, :] = 255
+        # CASE 3: 왼쪽 변 → 두 꼭짓점 중 왼쪽까지
+        elif side == "left":
+            upright_outside[:, :max(0, int(np.floor(corners[:, 0].min())))] = 255
+        # CASE 4: 오른쪽 변 → 두 꼭짓점 중 오른쪽부터
+        else:
+            upright_outside[:, min(upright_width, int(np.ceil(corners[:, 0].max())) + 1):] = 255
+    outside = cv2.warpAffine(upright_outside, invert_affine(upright.matrix), (width, height), flags=cv2.INTER_NEAREST)
+    paper_mask = cv2.bitwise_and(detection.paper_mask, cv2.bitwise_not(outside))
     return replace(detection, paper_mask=paper_mask, component_mask=paper_mask.copy(), quad=quad)
 
 
 def text_ink_mask(detection: PaperDetection, work_bgr: np.ndarray, px_per_mm: float, ignore_mask: np.ndarray | None = None) -> np.ndarray:
-    """글줄 기울기를 잴 잉크: 종이 안의 잉크에서 짙고 굵은 덩어리(복사 얼룩·굵은 띠·사진)와 ignore_mask(복사 테두리 자국)를 뺀 것."""
+    """글줄 기울기를 잴 잉크: 종이 안의 잉크에서 짙고 굵은 덩어리(복사 얼룩·굵은 띠·사진)와 ignore_mask(테두리 바깥·테두리 자국)를 뺀 것."""
     ink, dark = ink_and_dark_masks(detection, work_bgr)
     thick = solid_dark_blocks(dark, px_per_mm)
     gap = max(1, int(round(px_per_mm)))
     thick_around = cv2.dilate(thick, np.ones((2 * gap + 1, 2 * gap + 1), np.uint8))
     text_ink = cv2.bitwise_and(cv2.bitwise_and(ink, detection.paper_mask), cv2.bitwise_not(thick_around))
-    # CASE: 빼야 할 곳을 받음 → 테두리 자국은 글줄이 아니다 (테두리는 글줄과 다른 각도로 놓일 수 있다)
+    # CASE: 빼야 할 곳을 받음 → 테두리 바깥과 테두리 자국은 글줄이 아니다 (테두리는 글줄과 다른 각도로 놓일 수 있다)
     if ignore_mask is not None:
         text_ink = cv2.bitwise_and(text_ink, cv2.bitwise_not(ignore_mask))
     return text_ink
