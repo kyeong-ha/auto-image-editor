@@ -99,6 +99,95 @@ def test_copy_band_with_text_outside_is_kept(tmp_path):
     assert "bottom" in skipped
 
 
+def test_footer_touching_band_keeps_that_side(tmp_path):
+    """띠에 바짝 붙은 바닥글(복사기가 찍은 문서 번호)은 잉크 덩어리로는 띠 가장자리 얼룩과 가를 수 없어 OCR로 읽어 확인한다.
+
+    읽히는 글자가 띠와 이미지 끝 사이에 있으면 그 변은 자르지 않는다 (신규 세트 01번 아래 변: 바닥글이 띠에 닿아 있다).
+    """
+    image = make_copy_like_image()
+    # 아래 띠(y 2250~2340) 바로 밑에 닿게 찍힌 바닥글 (글자 높이 약 2mm)
+    cv2.putText(image, "NOTICE-1111-22222-33333-44444", (300, 2366), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 2, cv2.LINE_AA)
+    path = tmp_path / "바닥글.jpg"
+    cv2.imwrite(str(path), image, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    result = process_loaded(read_image(path, 300), Settings(), NumberingReader(), path)
+    note = next(n for n in result.notes if "이미지 전체를 문서로 봄" in n)
+    cut_text, _, kept_text = note.partition("띠와 이미지 끝 사이에 글자가 있어 남김")
+    assert "아래" in kept_text and "아래" not in cut_text.split("복사 띠를 안쪽 끝에서 잘라냄")[-1], note
+    assert "위" in cut_text and "왼쪽" in cut_text, note
+    # 바닥글(y 2340~2370)이 결과 안에 남아 있다
+    from auto_image_editor.geometry import transform_points
+    width, height = result.geometry["output_size"]
+    footer = transform_points(result.geometry["output_matrix"], [[300, 2340], [900, 2372]])
+    assert footer[:, 1].max() <= height - 1 and footer[:, 0].min() >= 0, (footer, width, height)
+
+
+def test_readable_text_rule():
+    """OCR이 읽은 것을 글자로 볼지: 또렷한 글자는 한 글자도, 세 글자 이상은 조금 낮은 확신도도 글자다. 기호·토너 얼룩은 아니다."""
+    from auto_image_editor.whole_image import is_readable_text
+
+    assert is_readable_text("NOTICE-1111-22222-33333-44444", 1.0)
+    assert is_readable_text("1", 0.95)             # 쪽 번호 같은 한 글자
+    assert is_readable_text("수신: 총무과장", 0.65)   # 세 글자 이상이면 조금 낮아도 글자
+    assert not is_readable_text("21", 0.54)        # 토너 줄이 숫자처럼 읽힌 것 (신규 세트 01번 왼쪽)
+    assert not is_readable_text("FI", 0.79)
+    assert not is_readable_text("....--", 0.99)    # 기호뿐
+    assert not is_readable_text(None, 0.0)
+
+
+def test_tilted_copy_is_cut_along_upright_sides(tmp_path):
+    """기울어진 복사본은 글줄로 바로 세운 뒤 그 좌표에서 띠를 잘라, 기울기 보정이 유지되고 결과 가장자리에 띠가 남지 않는다."""
+    image = make_copy_like_image()
+    matrix = cv2.getRotationMatrix2D((WIDTH / 2, HEIGHT / 2), -1.5, 1.0)  # 시계 방향 1.5° (종이 기울기 +1.5°)
+    tilted = cv2.warpAffine(image, matrix, (WIDTH, HEIGHT), flags=cv2.INTER_LINEAR, borderValue=(255, 255, 255))
+    path = tmp_path / "기운복사본.jpg"
+    cv2.imwrite(str(path), tilted, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    result = process_loaded(read_image(path, 300), Settings(), NumberingReader(), path)
+    note = next(n for n in result.notes if "이미지 전체를 문서로 봄" in n)
+    assert "복사 띠를 안쪽 끝에서 잘라냄" in note and "위" in note and "왼쪽" in note and "아래" in note, note
+    assert abs(abs(result.paper_angle_deg) - 1.5) < 0.3, result.paper_angle_deg
+    assert not any("기울기 재보정" in n for n in result.notes), result.notes
+    # 결과의 위·왼쪽·아래 가장자리 1mm에 검은 띠가 남아 있지 않다 (거의 흰색)
+    output = cv2.cvtColor(result.output_bgr, cv2.COLOR_BGR2GRAY)
+    edge = 12
+    assert output[:edge].mean() > 235 and output[-edge:].mean() > 235 and output[:, :edge].mean() > 235
+
+
+def make_band_with_line(connected_to_table: bool) -> np.ndarray:
+    """왼쪽 띠가 아래로 가면서 가는 줄로 바뀌는 복사본. connected_to_table이면 그 줄이 본문 쪽 표의 테두리로 이어져 있다."""
+    image = np.full((HEIGHT, WIDTH, 3), 255, np.uint8)
+    cv2.rectangle(image, (60, 60), (110, 1500), (0, 0, 0), -1)            # 왼쪽 검은 띠 (폭 4.2mm)
+    cv2.rectangle(image, (96, 1560), (106, 2300), (0, 0, 0), -1)          # 띠가 가늘어진 줄 (폭 0.9mm)
+    rng = np.random.default_rng(3)
+    for row in range(300, 1300, 60):
+        x = 300
+        while x < 1500:
+            width = int(rng.integers(60, 160))
+            cv2.rectangle(image, (x, row), (x + width, row + 28), (20, 20, 20), -1)
+            x += width + 30
+    # CASE: 가는 줄이 표의 왼쪽 테두리 → 가로선들이 본문 쪽으로 이어진다
+    if connected_to_table:
+        for y in (1600, 1800, 2000, 2200):
+            cv2.rectangle(image, (96, y), (1500, y + 8), (0, 0, 0), -1)
+    return image
+
+
+@pytest.mark.parametrize("ignore_thin_lines, connected_to_table, left_is_cut", [
+    (False, False, False),   # 설정이 꺼져 있으면 가는 줄을 괘선으로 보아 그 변을 자르지 않는다
+    (True, False, True),     # 설정을 켜면 띠 곁에 따로 놓인 나란한 가는 줄은 띠의 일부 → 자른다
+    (True, True, False),     # 본문 쪽으로 이어진 선(표 테두리)은 설정을 켜도 내용 → 자르지 않는다
+])
+def test_thin_line_beside_band(monkeypatch, ignore_thin_lines, connected_to_table, left_is_cut):
+    """띠가 가늘어지며 이어진 토너 줄을 띠의 일부로 볼지 (IGNORE_THIN_LINES_BESIDE_BAND)."""
+    from auto_image_editor import whole_image
+
+    monkeypatch.setattr(whole_image, "IGNORE_THIN_LINES_BESIDE_BAND", ignore_thin_lines)
+    detection, work, px_per_mm = first_search_of(make_band_with_line(connected_to_table))
+    whole = whole_image_detection(detection, work, px_per_mm, "시험")
+    depths, _, skipped = whole_image.find_copy_bands(whole, work, px_per_mm)
+    assert ("left" in depths) == left_is_cut, (depths, skipped)
+    assert ("left" in skipped) == (not left_is_cut), (depths, skipped)
+
+
 def test_text_angle_matches_known_tilt():
     """합성 문서의 글줄로 잰 기울기는 실제 기울기와 0.3° 안에서 맞고, 부호도 같다 (가로쓰기·세로 투영 모두 포함)."""
     from auto_image_editor.whole_image import estimate_text_angle
