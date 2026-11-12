@@ -65,13 +65,50 @@ def test_normal_document_is_not_whole_image(tmp_path):
     assert not fills and detail == ""
 
 
-def test_whole_image_result_keeps_entire_scan(tmp_path):
-    """끝까지 처리하면 자르지 않은 원본 크기 그대로 나오고, 사유에 '이미지 전체'가 적혀 검수필요가 된다."""
+def test_whole_image_result_cuts_copy_bands_only(tmp_path):
+    """끝까지 처리하면 복사 띠(위·왼쪽·아래)만 안쪽 끝에서 잘려 나가고 글줄은 모두 남는다. 참고에 '이미지 전체'와 잘라 낸 변이 적힌다."""
     path = tmp_path / "복사본.jpg"
     cv2.imwrite(str(path), make_copy_like_image(), [cv2.IMWRITE_JPEG_QUALITY, 92])
     result = process_loaded(read_image(path, 300), Settings(), NumberingReader(), path)
-    assert result.status == STATUS_REVIEW
-    assert any("이미지 전체를 자르지 않고 둠" in reason for reason in result.reasons), result.reasons
-    assert result.paper_angle_deg == 0.0
+    assert not any("이미지 전체" in reason for reason in result.reasons), result.reasons
+    note = next(n for n in result.notes if "이미지 전체를 문서로 봄" in n)
+    assert "복사 띠를 안쪽 끝에서 잘라냄" in note and "위" in note and "왼쪽" in note and "아래" in note, note
+    assert abs(result.paper_angle_deg) < 0.3  # 합성 복사본은 기울지 않았다
     width, height = result.geometry["output_size"]
-    assert abs(width - WIDTH) <= 2 and abs(height - HEIGHT) <= 2
+    # 위 띠(150px)·아래 띠(2400-2250)·왼쪽 띠(110px)가 잘려 나가고 오른쪽은 그대로
+    assert height <= HEIGHT - 150 - 150 + 20 and width <= WIDTH - 110 + 20, (width, height)
+    # 글줄(x 300~1500, y 400~1300)과 표(y 1500~1900)는 모두 남아 있다
+    from auto_image_editor.geometry import transform_points
+    matrix = result.geometry["output_matrix"]
+    corners = transform_points(matrix, [[300, 400], [1500, 400], [1500, 1900], [300, 1900]])
+    assert corners[:, 0].min() >= -1 and corners[:, 1].min() >= -1
+    assert corners[:, 0].max() <= width + 1 and corners[:, 1].max() <= height + 1
+
+
+def test_copy_band_with_text_outside_is_kept(tmp_path):
+    """띠와 이미지 끝 사이에 글자(복사기 바닥글)가 있으면 그 변의 띠는 자르지 않는다."""
+    from auto_image_editor.whole_image import find_copy_bands
+
+    image = make_copy_like_image()
+    cv2.rectangle(image, (300, 2360), (900, 2385), (20, 20, 20), -1)  # 아래 띠 밑의 바닥글
+    detection, work, px_per_mm = first_search_of(image)
+    assert document_fills_image(detection, work, px_per_mm)[0]
+    whole = whole_image_detection(detection, work, px_per_mm, "시험")
+    depths, band_mask, skipped = find_copy_bands(whole, work, px_per_mm)
+    assert "top" in depths and "left" in depths and "bottom" not in depths, (depths, skipped)
+    assert "bottom" in skipped
+
+
+def test_text_angle_matches_known_tilt():
+    """합성 문서의 글줄로 잰 기울기는 실제 기울기와 0.3° 안에서 맞고, 부호도 같다 (가로쓰기·세로 투영 모두 포함)."""
+    from auto_image_editor.whole_image import estimate_text_angle
+
+    for truth_angle in (2.0, -3.0):
+        image, truth = generate_sample(SampleOptions(angle_deg=truth_angle, paper_color_name="white", background_color_name="black"), seed=5)
+        work = make_work_image(image, 300.0, 150.0)
+        lightness = cv2.cvtColor(work, cv2.COLOR_BGR2LAB)[..., 0].astype(np.float32) * 100 / 255
+        paper = cv2.dilate((lightness > 80).astype(np.uint8), np.ones((15, 15), np.uint8)) > 0
+        ink = ((lightness < 60) & paper).astype(np.uint8) * 255
+        angle, peak = estimate_text_angle(ink, 150.0 / 25.4)
+        assert abs(angle - truth["paper_angle_deg"]) < 0.3, (angle, truth["paper_angle_deg"])
+        assert peak > 1.5
