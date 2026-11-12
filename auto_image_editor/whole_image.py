@@ -8,8 +8,9 @@ from dataclasses import replace
 import cv2
 import numpy as np
 
+from .crop_planner import make_rotated_frame
 from .first_search_model import SIDES, PaperDetection, SideLine
-from .geometry import Line
+from .geometry import Line, invert_affine
 
 # 종이 색과 덮개 색 차이(ΔE)가 이보다 작으면 색으로 종이를 가를 수 없다 (실제 복사본: ΔE 0.3)
 SAME_COLOR_MAX_DELTA_E = 3.0
@@ -156,6 +157,27 @@ COPY_BAND_MIN_DENSITY = 0.7
 # 띠의 안쪽 끝은 위치별 깊이의 90% 값 + 1mm로 잡는다 (모서리에서 이웃 변의 띠와 이어진 몇 줄이 아주 깊게 나오는 것을 막는다)
 COPY_BAND_DEPTH_PERCENTILE = 90.0
 COPY_BAND_DEPTH_EXTRA_MM = 1.0
+# ---- 띠와 이미지 끝 사이의 글자를 OCR로 한 번 더 확인 (2026-11-12) ----
+# 띠에 바짝 붙은 글자(복사기 바닥글 등)는 잉크 덩어리만으로는 띠 가장자리의 토너 얼룩과 가를 수 없다
+# (띠에서 2mm 안의 잉크는 얼룩으로 보아 세지 않으므로, 띠에 붙은 높이 2mm 바닥글은 통째로 빠진다. 신규 세트 01번 아래 변)
+# 읽힌 글자가 한 글자 이상이고 확신도가 이 값 이상이면 글자다 (쪽 번호 '1' 같은 한 글자도 놓치지 않는다)
+READABLE_TEXT_MIN_SCORE = 0.8
+# 세 글자 이상 읽혔으면 이보다 낮은 확신도도 글자로 본다 (토너 얼룩이 글자처럼 읽힌 것: 두 글자 이하, 확신도 0.38~0.79)
+READABLE_TEXT_MIN_SCORE_LONG = 0.6
+READABLE_TEXT_LONG_LENGTH = 3
+# 글자가 띠의 안쪽 끝보다 이만큼(mm) 넘게 바깥(이미지 끝 쪽)에서 시작하면 '띠와 이미지 끝 사이의 글자'다 → 그 변은 자르지 않는다.
+# 그보다 안쪽(띠 안쪽 끝 바로 옆)에서 시작하면 그 변을 자르되 글자에서 TEXT_KEEP_MARGIN_MM 떨어진 곳까지만 자른다
+TEXT_INSIDE_BAND_TOLERANCE_MM = 1.5
+TEXT_KEEP_MARGIN_MM = 0.5
+# ---- 띠와 나란한 가는 줄 (사용자 결정 대기 2026-11-12) ----
+# 띠가 가늘어지며 이어진 토너 줄(신규 세트 01번 왼쪽: 폭 1.2mm × 길이 25mm 등)은 괘선처럼 보여 글자·괘선으로 세어진다.
+# True면 띠에서 5mm 안에 있고 띠와 나란하며(폭 2mm 이하, 길이 5mm 이상, 길이가 폭의 4배 이상) 본문 쪽으로 이어지지 않는
+# 줄을 띠의 일부로 보아 세지 않는다. 표 테두리·쪽 테두리처럼 본문 쪽으로 이어진 선은 그대로 내용으로 센다
+IGNORE_THIN_LINES_BESIDE_BAND = False
+THIN_LINE_MAX_WIDTH_MM = 2.0
+THIN_LINE_MIN_LENGTH_MM = 5.0
+THIN_LINE_MIN_ASPECT = 4.0
+THIN_LINE_MAX_GAP_FROM_BAND_MM = 5.0
 
 
 def ink_and_dark_masks(detection: PaperDetection, work_bgr: np.ndarray) -> tuple:
@@ -220,13 +242,15 @@ def oriented_to_side(mask: np.ndarray, side: str) -> np.ndarray:
     return mask.T[::-1, :]
 
 
-def band_depth_profile(thick: np.ndarray, side: str, zone_px: int, max_depth_px: int) -> np.ndarray:
-    """변 방향 위치마다 변에서 시작하는 첫 짙은 덩어리의 끝 깊이(px)를 잰다. 덩어리가 없거나 너무 깊으면 -1.
+def band_depth_profile(thick: np.ndarray, side: str, zone_px: int, max_depth_px: int) -> tuple:
+    """변 방향 위치마다 변에서 시작하는 첫 짙은 덩어리의 시작 깊이와 끝 깊이(px)를 잰다. 덩어리가 없거나 너무 깊으면 -1.
 
     위치마다 따로 재므로 위 띠와 왼쪽 띠가 모서리에서 붙어 있어도 서로 섞이지 않고, 들쭉날쭉한 안쪽 끝도 그대로 잡힌다.
+    돌려주는 값: (위치별 시작 깊이, 위치별 끝 깊이).
     """
     oriented = oriented_to_side(thick, side) > 0
-    depths = np.full(oriented.shape[1], -1, dtype=np.int32)
+    starts = np.full(oriented.shape[1], -1, dtype=np.int32)
+    ends = np.full(oriented.shape[1], -1, dtype=np.int32)
     for position in range(oriented.shape[1]):
         column = oriented[:, position]
         # CASE: 이 위치에 짙은 픽셀이 없음
@@ -241,67 +265,155 @@ def band_depth_profile(thick: np.ndarray, side: str, zone_px: int, max_depth_px:
         # CASE: 너무 깊이 들어옴 → 띠가 아니다 (사진·그림, 또는 이웃 변의 띠)
         if end > max_depth_px:
             continue
-        depths[position] = end
-    return depths
+        starts[position] = first
+        ends[position] = end
+    return starts, ends
 
 
-def text_like_area_mm2(ink: np.ndarray, px_per_mm: float, side: str) -> float:
+def is_thin_line_beside_band(piece: tuple, whole_piece: tuple, band_range: tuple, px_per_mm: float) -> bool:
+    """잉크 덩어리가 '띠와 나란히 띠 곁에 따로 놓인 가는 줄'(띠가 가늘어지며 이어진 토너 줄)인지 판정한다.
+
+    좌표는 그 변이 위(0번 행)가 되게 돌린 것이다: 행 = 변에서의 깊이, 열 = 변 방향 위치.
+    piece·whole_piece: 덩어리의 (열 시작, 행 시작, 길이, 두께) — 자를 구역 안으로 자른 것과 자르기 전 전체.
+    band_range: 띠가 차지하는 깊이 범위 (시작, 끝) px.
+    """
+    _, depth_start, length_px, thickness_px = piece
+    thickness_mm, length_mm = thickness_px / px_per_mm, length_px / px_per_mm
+    # CASE 1: 가늘고 긴 줄이 아님 → 글자·그림일 수 있다
+    if thickness_mm > THIN_LINE_MAX_WIDTH_MM or length_mm < THIN_LINE_MIN_LENGTH_MM or length_mm < THIN_LINE_MIN_ASPECT * thickness_mm:
+        return False
+    # CASE 2: 자를 구역 밖(본문 쪽)으로 이어진 덩어리 → 표 테두리·쪽 테두리 같은 내용이다
+    if whole_piece[3] > thickness_px:
+        return False
+    gap_px = max(0.0, band_range[0] - (depth_start + thickness_px), depth_start - band_range[1])
+    # CASE 3: 띠에서 5mm 안에 있는 나란한 줄 → 띠의 일부
+    return gap_px <= THIN_LINE_MAX_GAP_FROM_BAND_MM * px_per_mm
+
+
+def text_like_area_mm2(zone_ink: np.ndarray, px_per_mm: float, whole_ink: np.ndarray | None = None, band_range: tuple | None = None) -> float:
     """잉크 중 글자·괘선으로 볼 만한 덩어리의 넓이 합(mm²).
 
+    zone_ink는 자를 구역(변에서 띠 안쪽 끝까지) 안의 잉크이고, 그 변이 위(0번 행)가 되게 돌린 것이다 (행 = 변에서의 깊이).
     세지 않는 것: 1mm² 미만의 점(토너 얼룩), 변과 직각 방향으로 15mm 넘게 두꺼운 덩어리, 50mm² 이상이면서 5mm 넘게 두꺼운 덩어리
     (띠 가장자리를 따라 넓게 번진 토너 얼룩. 글줄·괘선은 길어도 두께가 5mm 이하다).
+    IGNORE_THIN_LINES_BESIDE_BAND가 켜져 있고 whole_ink(구역으로 자르기 전 잉크, 같은 방향)·band_range(띠의 깊이 범위)를 받으면
+    띠와 나란히 띠 곁에 따로 놓인 가는 줄도 세지 않는다.
     """
-    count, _, stats, _ = cv2.connectedComponentsWithStats(ink)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(zone_ink)
+    whole_labels, whole_stats = None, None
+    check_thin_lines = IGNORE_THIN_LINES_BESIDE_BAND and whole_ink is not None and band_range is not None
+    # CASE: 가는 줄 판정을 함 → 구역 밖으로 이어지는지 보려고 자르기 전 잉크의 덩어리도 구한다
+    if check_thin_lines:
+        _, whole_labels, whole_stats, _ = cv2.connectedComponentsWithStats(whole_ink)
     mm2 = px_per_mm ** 2
     total = 0.0
     for index in range(1, count):
-        area_mm2 = stats[index, cv2.CC_STAT_AREA] / mm2
-        thickness_mm = (stats[index, cv2.CC_STAT_HEIGHT] if side in ("top", "bottom") else stats[index, cv2.CC_STAT_WIDTH]) / px_per_mm
+        column, row, length_px, thickness_px, area_px = (int(value) for value in stats[index, :5])
+        area_mm2 = area_px / mm2
+        thickness_mm = thickness_px / px_per_mm
         # CASE 1: 너무 작은 점 → 세지 않음
         if area_mm2 < OUTSIDE_TEXT_MIN_PIECE_MM2:
             continue
         # CASE 2: 얼룩 덩어리 (아주 두껍거나, 넓고 두꺼움) → 세지 않음
         if thickness_mm >= OUTSIDE_TEXT_MAX_THICKNESS_MM or (area_mm2 >= OUTSIDE_TEXT_SMEAR_MIN_AREA_MM2 and thickness_mm > OUTSIDE_TEXT_SMEAR_MIN_THICKNESS_MM):
             continue
-        # CASE 3: 글자·괘선만 한 덩어리
+        # CASE 3: 띠와 나란히 띠 곁에 따로 놓인 가는 줄 → 띠의 일부로 보아 세지 않음 (설정이 켜져 있을 때만)
+        if check_thin_lines:
+            inside = labels[row:row + thickness_px, column:column + length_px] == index
+            whole_index = int(whole_labels[row:row + thickness_px, column:column + length_px][inside][0])
+            whole_piece = tuple(int(value) for value in whole_stats[whole_index, :4])
+            if is_thin_line_beside_band((column, row, length_px, thickness_px), whole_piece, band_range, px_per_mm):
+                continue
+        # CASE 4: 글자·괘선만 한 덩어리
         total += area_mm2
     return total
 
 
-def find_copy_bands(detection: PaperDetection, work_bgr: np.ndarray, px_per_mm: float) -> tuple:
+def is_readable_text(text: str | None, score: float) -> bool:
+    """OCR이 읽은 결과가 '글자'라고 믿을 만한지. 글자 수는 한글·한자·영문·숫자만 센다 (점·줄표·기호는 토너 얼룩에서도 나온다)."""
+    letters = sum(character.isalnum() for character in (text or ""))
+    # CASE 1: 또렷하게 읽힌 글자 (한 글자라도)
+    if letters >= 1 and score >= READABLE_TEXT_MIN_SCORE:
+        return True
+    # CASE 2: 세 글자 이상 읽힘 → 조금 낮은 확신도도 글자로 본다
+    return letters >= READABLE_TEXT_LONG_LENGTH and score >= READABLE_TEXT_MIN_SCORE_LONG
+
+
+def find_copy_bands(detection: PaperDetection, work_bgr: np.ndarray, px_per_mm: float, paper_angle_deg: float = 0.0,
+                    read_text_starts=None) -> tuple:
     """변마다 복사 띠(검은 복사 자국)를 찾아 자를 깊이를 정한다.
 
-    돌려주는 값: ({변: 자를 깊이(px, 띠의 안쪽 끝 중 가장 깊은 곳)}, 띠 마스크(자를 변의 띠), {변: 자르지 않는 이유}).
+    결과물은 글줄 기울기(paper_angle_deg)로 바로 세운 뒤 직사각형으로 자르므로, 띠도 바로 세운 좌표계에서 잰다
+    (원본 방향으로 곧게 자르면 바로 세운 결과의 변과 어긋나 띠가 쐐기 모양으로 남고, 자르기가 그 쐐기를 없애려고 기울기를 되돌린다).
+    돌려주는 값: ({변: 자를 깊이(바로 세운 좌표 px, 띠의 안쪽 끝 중 가장 깊은 곳)}, 자를 구역 마스크(원본 작업 좌표), {변: 자르지 않는 이유}).
     띠와 이미지 끝 사이에 띠가 아닌 잉크(글자)가 있으면 그 변은 자르지 않는다 (사용자 결정 2026-11-12).
+    read_text_starts(변, 깊이 px) → [읽힌 글자가 시작하는 깊이(바로 세운 좌표 px), …] 를 주면 OCR로 읽히는 글자도 확인한다
+    (띠에 바짝 붙은 바닥글은 잉크 덩어리만으로는 얼룩과 가를 수 없다).
     """
     ink, dark = ink_and_dark_masks(detection, work_bgr)
     thick = solid_dark_blocks(dark, px_per_mm)
-    height, width = dark.shape
-    gap = max(1, int(round(px_per_mm)))
-    thick_around = cv2.dilate(thick, np.ones((2 * gap + 1, 2 * gap + 1), np.uint8))
     text_gap = max(1, int(round(OUTSIDE_TEXT_GAP_MM * px_per_mm)))
     far_from_bands = cv2.bitwise_not(cv2.dilate(thick, np.ones((2 * text_gap + 1, 2 * text_gap + 1), np.uint8)))
+    other_ink = cv2.bitwise_and(ink, far_from_bands)
+    # 바로 세운 좌표계로 옮긴다 (이미지 밖 쐐기는 비어 있다)
+    frame = make_rotated_frame(dark.shape, paper_angle_deg)
+    upright_thick = cv2.warpAffine(thick, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
+    upright_other_ink = cv2.warpAffine(other_ink, frame.matrix, frame.size, flags=cv2.INTER_NEAREST)
+    upright_height, upright_width = upright_thick.shape
     depths, skipped = {}, {}
-    band_mask = np.zeros((height, width), np.uint8)
+    upright_cut_zone = np.zeros((upright_height, upright_width), np.uint8)
     for side in SIDES:
-        along = width if side in ("top", "bottom") else height
-        across = height if side in ("top", "bottom") else width
-        profile = band_depth_profile(thick, side, int(COPY_BAND_ZONE_RATIO * across), int(COPY_BAND_MAX_DEPTH_RATIO * across))
-        valid = profile >= 0
+        along = upright_width if side in ("top", "bottom") else upright_height
+        across = upright_height if side in ("top", "bottom") else upright_width
+        band_starts, band_ends = band_depth_profile(upright_thick, side, int(COPY_BAND_ZONE_RATIO * across), int(COPY_BAND_MAX_DEPTH_RATIO * across))
+        valid = band_ends >= 0
         # CASE: 변 길이의 절반에 못 미침 → 띠가 아니다
         if valid.sum() < COPY_BAND_MIN_SPAN_RATIO * along:
             continue
-        depth = int(np.percentile(profile[valid], COPY_BAND_DEPTH_PERCENTILE) + COPY_BAND_DEPTH_EXTRA_MM * px_per_mm)
-        strip = side_strip((height, width), side, depth)
-        other_ink = cv2.bitwise_and(cv2.bitwise_and(ink, far_from_bands), strip)
-        # CASE: 띠와 이미지 끝 사이에 글자가 있음 → 자르지 않는다
-        if text_like_area_mm2(other_ink, px_per_mm, side) > OUTSIDE_TEXT_MIN_AREA_MM2:
+        band_end = float(np.percentile(band_ends[valid], COPY_BAND_DEPTH_PERCENTILE))
+        band_range = (float(np.percentile(band_starts[valid], 100.0 - COPY_BAND_DEPTH_PERCENTILE)), band_end)
+        depth = int(band_end + COPY_BAND_DEPTH_EXTRA_MM * px_per_mm)
+        # 그 변이 위가 되게 돌린 잉크 (행 = 변에서의 깊이). 자를 구역은 0 ~ depth 행이다
+        side_ink = np.ascontiguousarray(oriented_to_side(upright_other_ink, side))
+        zone_ink = np.ascontiguousarray(side_ink[:depth])
+        # CASE: 띠와 이미지 끝 사이에 글자가 있음 (잉크 덩어리로 판정) → 자르지 않는다
+        if text_like_area_mm2(zone_ink, px_per_mm, side_ink, band_range) > OUTSIDE_TEXT_MIN_AREA_MM2:
             skipped[side] = "띠와 이미지 끝 사이에 글자가 있음"
             continue
+        # CASE: 글자를 읽는 함수를 받음 → 읽히는 글자가 있는지 한 번 더 확인한다
+        if read_text_starts is not None:
+            text_starts = read_text_starts(side, depth)
+            tolerance = TEXT_INSIDE_BAND_TOLERANCE_MM * px_per_mm
+            margin = TEXT_KEEP_MARGIN_MM * px_per_mm
+            # CASE: 띠의 안쪽 끝보다 바깥(이미지 끝 쪽)에서 시작하는 글자가 있음 → 띠와 이미지 끝 사이의 글자 → 자르지 않는다
+            if any(start < band_end - tolerance for start in text_starts):
+                skipped[side] = "띠와 이미지 끝 사이에 글자가 있음"
+                continue
+            touching = [start for start in text_starts if start - margin < depth]
+            # CASE: 띠 안쪽 끝 바로 옆에서 시작하는 글자가 있음 → 그 글자에서 0.5mm 떨어진 곳까지만 자른다
+            if touching:
+                depth = int(min(touching) - margin)
+        # CASE: 자를 깊이가 남지 않음 → 자르지 않는다
+        if depth <= 0:
+            continue
         depths[side] = depth
-        # 띠 둘레 1mm까지 함께 내용에서 뺀다 (넓게 칠해진 그림 찾기가 띠보다 조금 넓게 잡아 테두리가 남는다)
-        band_mask = cv2.bitwise_or(band_mask, cv2.bitwise_and(thick_around, strip))
-    return depths, band_mask, skipped
+        # 자르기로 한 변은 변에서 자를 깊이까지의 구역 전체를 내용에서 뺀다. 이 구역에는 글자가 없다고 판정했으므로 남은 잉크는
+        # 띠와 그 잔재(띠보다 가는 토너 줄·얼룩)다. 띠만 빼면 잔재가 내용으로 남아 자르기가 띠 안쪽 끝까지 들어가지 못한다
+        upright_cut_zone = cv2.bitwise_or(upright_cut_zone, side_strip((upright_height, upright_width), side, depth))
+    height, width = dark.shape
+    cut_zone_mask = cv2.warpAffine(upright_cut_zone, invert_affine(frame.matrix), (width, height), flags=cv2.INTER_NEAREST)
+    return depths, cut_zone_mask, skipped
+
+
+def image_edge_offset_px(shape: tuple, side: str, paper_angle_deg: float) -> float:
+    """바로 세운 좌표계의 한 변에서 실제 이미지 끝까지의 평균 거리(px).
+
+    이미지를 돌려 세우면 이미지 끝이 좌표계의 변에서 쐐기 모양으로 떨어진다 (한쪽 끝 0, 다른 쪽 끝 = 그 변의 길이 × sin 기울기).
+    자를 깊이를 '이미지 끝에서 몇 mm'로 알릴 때 이만큼 뺀다.
+    """
+    height, width = shape[:2]
+    side_length = width if side in ("top", "bottom") else height
+    return 0.5 * side_length * abs(np.sin(np.radians(paper_angle_deg)))
 
 
 def text_ink_mask(detection: PaperDetection, work_bgr: np.ndarray, px_per_mm: float) -> np.ndarray:
@@ -345,9 +457,6 @@ def estimate_text_angle(ink: np.ndarray, px_per_mm: float) -> tuple:
     return -best_rotation, peak_ratio
 
 
-def remove_copy_band_strips(paper_mask: np.ndarray, depths: dict) -> np.ndarray:
-    """자를 변의 띠 자리(변에서 띠 안쪽 끝까지)를 종이에서 빼 덮개처럼 잘려 나가게 한다."""
-    result = paper_mask.copy()
-    for side, depth in depths.items():
-        result[side_strip(paper_mask.shape, side, depth) > 0] = 0
-    return result
+def remove_cut_zone(paper_mask: np.ndarray, cut_zone_mask: np.ndarray) -> np.ndarray:
+    """자를 구역(자를 변마다 변에서 띠 안쪽 끝까지)을 종이에서 빼 덮개처럼 잘려 나가게 한다."""
+    return cv2.bitwise_and(paper_mask, cv2.bitwise_not(cut_zone_mask))

@@ -136,10 +136,12 @@ class NumberingReader:
             })
         return self._engine
 
-    def read_items(self, image_bgr: np.ndarray) -> list:
+    def read_items(self, image_bgr: np.ndarray, should_read=None) -> list:
         """이미지에서 글자 덩어리들의 위치를 찾고, 넘버링이 될 수 있는 짧은 덩어리만 글자를 읽는다.
 
         주변 글자 확인에는 위치만 있으면 되므로, 긴 본문 줄은 읽지 않아 시간을 아낀다.
+        should_read(상자 네 꼭짓점) → bool 을 주면 '짧은 덩어리' 대신 그 함수가 고른 덩어리를 읽는다
+        (복사 띠 옆 구역의 글자 확인처럼 긴 줄도 읽어야 할 때).
         """
         height, width = image_bgr.shape[:2]
         # CASE: 아주 좁거나 길쭉한 이미지 → OCR이 이미지를 크게 늘려 메모리를 많이 쓰므로 읽지 않는다
@@ -153,6 +155,11 @@ class NumberingReader:
         boxes = [np.asarray(box, dtype=np.float64) for box in detected.boxes]
         short_indexes = []
         for index, box in enumerate(boxes):
+            # CASE: 읽을 상자를 고르는 함수를 받음 → 그 함수가 고른 상자만 읽는다
+            if should_read is not None:
+                if should_read(box):
+                    short_indexes.append(index)
+                continue
             box_width = max(np.linalg.norm(box[0] - box[1]), np.linalg.norm(box[2] - box[3]))
             box_height = max(np.linalg.norm(box[0] - box[3]), np.linalg.norm(box[1] - box[2]), 1.0)
             # CASE: 짧은 상자 → 넘버링일 수 있으니 읽는다
