@@ -345,12 +345,8 @@ def fit_frame_line(starts: np.ndarray, px_per_mm: float) -> tuple | None:
     return best_offset, best_slope, inliers
 
 
-def margin_difference(lab: np.ndarray, side: str, px_per_mm: float) -> tuple | None:
-    """그 변의 바깥 여백(이미지 끝에 닿아 있는 고른 바탕)의 색을 재고, 픽셀마다 여백과 얼마나 다른지(ΔE)를 잰다.
-
-    여백은 흰색이 아니어도 된다 (회색·검정·색 바탕). 돌려주는 값: (그 변이 위가 되게 돌린 '다름' 지도, '여백이 아닌 것'으로 보는 기준 ΔE).
-    이미지 끝이 고른 바탕이 아니면(내용이 이미지 끝에 닿아 있거나 얼룩덜룩함) None.
-    """
+def side_margin_lab(lab: np.ndarray, side: str, px_per_mm: float) -> np.ndarray:
+    """그 변의 이미지 끝 띠(MARGIN_SAMPLE_MM 폭)의 색 (Lab 중앙값) = 그 변의 바깥 여백 색."""
     sample = max(3, int(round(MARGIN_SAMPLE_MM * px_per_mm)))
     # CASE 1: 위 변
     if side == "top":
@@ -364,7 +360,17 @@ def margin_difference(lab: np.ndarray, side: str, px_per_mm: float) -> tuple | N
     # CASE 4: 오른쪽 변
     else:
         strip = lab[:, -sample:]
-    margin_lab = np.median(strip.reshape(-1, 3), axis=0)
+    return np.median(strip.reshape(-1, 3), axis=0)
+
+
+def margin_difference(lab: np.ndarray, side: str, px_per_mm: float) -> tuple | None:
+    """그 변의 바깥 여백(이미지 끝에 닿아 있는 고른 바탕)의 색을 재고, 픽셀마다 여백과 얼마나 다른지(ΔE)를 잰다.
+
+    여백은 흰색이 아니어도 된다 (회색·검정·색 바탕). 돌려주는 값: (그 변이 위가 되게 돌린 '다름' 지도, '여백이 아닌 것'으로 보는 기준 ΔE).
+    이미지 끝이 고른 바탕이 아니면(내용이 이미지 끝에 닿아 있거나 얼룩덜룩함) None.
+    """
+    sample = max(3, int(round(MARGIN_SAMPLE_MM * px_per_mm)))
+    margin_lab = side_margin_lab(lab, side, px_per_mm)
     side_difference = oriented_to_side(np.linalg.norm(lab - margin_lab, axis=2), side)
     strip_difference = side_difference[:sample]
     noise = 1.4826 * float(np.median(strip_difference))
@@ -663,7 +669,8 @@ def outline_margin_mismatch(detection: PaperDetection, work_bgr: np.ndarray, px_
     돌려주는 값: {변: 차이(mm)}. 차이가 +면 여백이 찾은 외곽보다 안쪽에서 끝나고(외곽이 여백까지 넓게 잡힘),
     -면 바깥에서 끝난다(외곽 바깥에 여백이 아닌 것이 변을 따라 이어짐: 못 찾은 종이·겹친 종이·그림자).
     견주지 않는 변: 이미지 끝을 변으로 쓴 변, 그림자가 있는 변(여백은 그림자 바깥 끝에서 끝난다), 여백 끝을 못 찾았거나
-    여백에 글자·그림이 있는 변. 종이와 덮개 색이 비슷한 문서는 통째로 견주지 않는다.
+    여백에 글자·그림이 있는 변, 이미지 끝의 색이 덮개 색이 아닌 변(스캐너의 검은 띠 등: 그 띠가 끝나는 곳은 종이 끝이 아니다).
+    종이와 덮개 색이 비슷한 문서는 통째로 견주지 않는다.
     """
     # CASE: 네 변 사각형이 없음 → 견줄 것이 없다
     if detection.quad is None:
@@ -673,6 +680,8 @@ def outline_margin_mismatch(detection: PaperDetection, work_bgr: np.ndarray, px_
     if contrast < OUTLINE_CHECK_MIN_CONTRAST:
         return {}
     frame = find_margin_frame(detection, work_bgr, px_per_mm)
+    lab = detection.corrected_lab(work_bgr)
+    cover_lab = np.asarray(detection.background.mean_lab, dtype=float)
     height, width = work_bgr.shape[:2]
     quad = np.asarray(detection.quad, dtype=np.float64)
     # 찾은 외곽의 변마다 이미지 끝에서의 평균 깊이 (px). 꼭짓점 순서: 왼쪽 위, 오른쪽 위, 오른쪽 아래, 왼쪽 아래
@@ -685,6 +694,9 @@ def outline_margin_mismatch(detection: PaperDetection, work_bgr: np.ndarray, px_
         side_line = detection.sides.get(side)
         # CASE: 이미지 끝을 변으로 쓴 변, 그림자가 있는 변 → 견주지 않는다
         if side_line is None or not side_line.valid or side_line.has_shadow:
+            continue
+        # CASE: 그 변의 이미지 끝이 덮개 색이 아님 (스캐너의 검은 띠 등) → 그 여백의 끝은 종이 끝이 아니므로 견주지 않는다
+        if float(np.linalg.norm(side_margin_lab(lab, side, px_per_mm) - cover_lab)) > MARGIN_MIN_DIFFERENCE:
             continue
         difference_mm = margin_depth_mm - outline_depth[side] / px_per_mm
         # CASE: 두 방법이 가리키는 자리가 크게 다름
