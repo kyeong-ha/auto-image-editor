@@ -8,7 +8,7 @@
 처음 보는 경우에도 글자를 자르지 않도록 두 가지를 지킨다: (1) 잘라 내는 것은 글자가 없음을 확인한 테두리 바깥 여백뿐이고 테두리 안쪽은
 어떤 것도 자르지 않는다, (2) 여백이 끝나는 곳을 찾지 못했거나 그 바깥에 글자가 없음을 확인하지 못한 변은 자르지 않는다.
 """
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import cv2
 import numpy as np
@@ -201,13 +201,21 @@ READABLE_TEXT_MIN_SCORE_LONG = 0.6
 READABLE_TEXT_LONG_LENGTH = 3
 
 # ---- 보통 문서의 검산 ----
-# 종이 끝을 찾은 보통 문서에서도 변마다 바깥 여백이 끝나는 곳을 따로 재어, 찾은 외곽의 변과 이만큼(mm) 넘게 다르면 검수로 보낸다.
+# 종이 끝을 찾은 보통 문서에서도 변마다 바깥 여백이 끝나는 곳을 따로 재어, 찾은 종이의 끝(종이 마스크)과 이만큼(mm) 넘게 다르면 검수로 보낸다.
 # 서로 다른 방법 둘이 같은 자리를 가리키면 믿을 만하고, 다르면 둘 중 하나가 틀렸거나 그림자·겹친 종이 같은 것이 있다.
 # (2026-11-12 실제 49장: 두 방법이 모두 나온 77변 중 67변이 1mm 안에서 같았고, 2mm 넘게 다른 변은 5개였다)
 OUTLINE_CHECK_MAX_DIFFERENCE_MM = 2.0
 # 종이와 덮개 색 차이가 이보다(ΔE) 작은 문서는 검산하지 않는다: 여백 재기는 여백과 ΔE 12 넘게 다른 것만 보므로 그런 종이 끝은 보지 못하고,
 # 종이 안쪽의 표 테두리·괘선을 '여백이 끝나는 곳'으로 잡아 엉뚱한 차이를 낸다
 OUTLINE_CHECK_MIN_CONTRAST = 15.0
+# 여백이 끝나는 곳의 진하기(여백과 다른 정도)가 종이·덮개 색 차이의 이 비율보다 옅으면 견주지 않는다: 그 여백을 끝낸 것은 종이가 아니라
+# 옅은 그림자나 스캐너의 옅은 띠다 (2026-11-12 합성 회귀: 바르게 자른 문서가 종이 밖 2~3mm의 옅은 그림자, 20mm 넘게 떨어진 옅은 띠 때문에
+# 검수로 갔다. 그 진하기는 색 차이의 0.16~0.43배였다)
+OUTLINE_CHECK_MIN_EDGE_RATIO = 0.5
+# 견줄 때 변의 양 끝에서 이만큼(mm)은 빼고 본다 (모서리는 둥글거나 접혀 있을 수 있다)
+OUTLINE_CHECK_CORNER_SKIP_MM = 5.0
+# 변 길이 가운데 견줄 수 있는 위치(종이가 있고 양 끝을 뺀 곳)가 이 비율보다 적으면 견주지 않는다
+OUTLINE_CHECK_MIN_SPAN_RATIO = 0.3
 
 # ---- 글줄 기울기 ----
 # 종이·덮개 중 밝은 쪽보다 이만큼 어둡고(잉크 기준 35보다 엄격), 1mm 닫기로 메운 뒤 3mm 열기에 남으며, 메운 영역의 70% 이상이 원래
@@ -232,6 +240,7 @@ class MarginFrame:
     depths_mm: dict  # {변: 이미지 끝에서 테두리까지의 평균 깊이(mm)}
     faint_sides: list  # 테두리가 옅은 변 (자르되 검수필요)
     lone_sides: list  # 테두리가 다른 변의 테두리와 모서리에서 이어지지 않는 변 (자르되 검수필요)
+    edge_differences: dict = field(default_factory=dict)  # {변: 테두리가 여백과 다른 정도(ΔE)}
 
 
 @dataclass
@@ -597,7 +606,8 @@ def find_margin_frame(detection: PaperDetection, work_bgr: np.ndarray, px_per_mm
             marks = candidate.long_pieces & (depth_grid >= line_depth[None, :] - gap) & (depth_grid <= line_depth[None, :] + mark_depth)
             oriented_to_side(mark_mask, side)[marks] = 255
     return MarginFrame(lines=lines, skipped=skipped, outside_mask=outside_mask, mark_mask=mark_mask, depths_mm=depths_mm,
-                       faint_sides=faint_sides, lone_sides=lone_sides)
+                       faint_sides=faint_sides, lone_sides=lone_sides,
+                       edge_differences={side: float(candidates[side].difference) for side in lines})
 
 
 def frame_corner(horizontal: tuple, vertical: tuple) -> np.ndarray:
@@ -663,14 +673,25 @@ def apply_margin_frame(detection: PaperDetection, frame: MarginFrame, paper_angl
     return replace(detection, paper_mask=paper_mask, component_mask=paper_mask.copy(), quad=quad)
 
 
-def outline_margin_mismatch(detection: PaperDetection, work_bgr: np.ndarray, px_per_mm: float) -> dict:
-    """검산: 찾은 문서 외곽의 변과 '바깥 여백이 끝나는 곳'이 크게 다른 변을 찾는다.
+def paper_start_depths(paper_mask: np.ndarray, side: str) -> np.ndarray:
+    """그 변에서 안쪽으로 들어가며 종이(마스크)를 처음 만나는 깊이(px)를 변 방향 위치마다 잰다. 종이가 없는 위치는 -1."""
+    oriented = oriented_to_side(paper_mask, side) > 0
+    return np.where(oriented.any(axis=0), oriented.argmax(axis=0), -1)
 
-    돌려주는 값: {변: 차이(mm)}. 차이가 +면 여백이 찾은 외곽보다 안쪽에서 끝나고(외곽이 여백까지 넓게 잡힘),
-    -면 바깥에서 끝난다(외곽 바깥에 여백이 아닌 것이 변을 따라 이어짐: 못 찾은 종이·겹친 종이·그림자).
+
+def outline_margin_mismatch(detection: PaperDetection, work_bgr: np.ndarray, px_per_mm: float, crop_polygon=None) -> dict:
+    """검산: 찾은 종이의 끝과 '바깥 여백이 끝나는 곳'이 크게 다른 변을 찾는다.
+
+    돌려주는 값: {변: 차이(mm)}. 차이가 +면 여백이 찾은 종이보다 안쪽에서 끝나고(종이를 여백까지 넓게 잡음),
+    -면 바깥에서 끝난다(찾은 종이 바깥에 종이만큼 진한 것이 변을 따라 이어짐: 못 찾은 종이·겹친 종이).
+    찾은 종이의 끝은 자르기의 기준인 종이 마스크로 잰다 (외곽 사각형은 그늘진 종이 끝을 빼고 맞춰지기도 하지만 자르기는 마스크를 따른다).
+    변을 따라 같은 위치끼리 견주어 중앙값을 쓴다 (기울어진 종이는 위치마다 깊이가 다르다).
     견주지 않는 변: 이미지 끝을 변으로 쓴 변, 그림자가 있는 변(여백은 그림자 바깥 끝에서 끝난다), 여백 끝을 못 찾았거나
-    여백에 글자·그림이 있는 변, 이미지 끝의 색이 덮개 색이 아닌 변(스캐너의 검은 띠 등: 그 띠가 끝나는 곳은 종이 끝이 아니다).
+    여백에 글자·그림이 있는 변, 이미지 끝의 색이 덮개 색이 아닌 변(스캐너의 검은 띠 등: 그 띠가 끝나는 곳은 종이 끝이 아니다),
+    여백을 끝낸 것이 종이보다 훨씬 옅은 변(옅은 그림자·옅은 띠).
     종이와 덮개 색이 비슷한 문서는 통째로 견주지 않는다.
+    crop_polygon(실제로 자를 사각형, 작업 좌표)을 주면, 찾은 종이가 여백 끝보다 안쪽이어도 자르기선이 여백 끝까지 닿아 있는 변은 뺀다
+    (그늘진 종이 끝을 종이로 못 찾았지만 내용 보존으로 거기까지 남긴 경우: 잘린 것이 없다).
     """
     # CASE: 네 변 사각형이 없음 → 견줄 것이 없다
     if detection.quad is None:
@@ -684,13 +705,19 @@ def outline_margin_mismatch(detection: PaperDetection, work_bgr: np.ndarray, px_
     cover_lab = np.asarray(detection.background.mean_lab, dtype=float)
     height, width = work_bgr.shape[:2]
     quad = np.asarray(detection.quad, dtype=np.float64)
-    # 찾은 외곽의 변마다 이미지 끝에서의 평균 깊이 (px). 꼭짓점 순서: 왼쪽 위, 오른쪽 위, 오른쪽 아래, 왼쪽 아래
-    outline_depth = {
-        "top": quad[[0, 1], 1].mean(), "bottom": height - 1 - quad[[2, 3], 1].mean(),
-        "left": quad[[0, 3], 0].mean(), "right": width - 1 - quad[[1, 2], 0].mean(),
+    # 찾은 외곽의 변마다 그 변이 놓인 범위 (변 방향 위치 px). 꼭짓점 순서: 왼쪽 위, 오른쪽 위, 오른쪽 아래, 왼쪽 아래
+    side_range = {
+        "top": (quad[0, 0], quad[1, 0]), "bottom": (quad[3, 0], quad[2, 0]),
+        "left": (quad[0, 1], quad[3, 1]), "right": (quad[1, 1], quad[2, 1]),
     }
+    corner_skip = OUTLINE_CHECK_CORNER_SKIP_MM * px_per_mm
+    crop_mask = None
+    # CASE: 자를 사각형을 받음 → 변마다 자르기선이 시작되는 깊이를 재려고 마스크로 그려 둔다
+    if crop_polygon is not None:
+        crop_mask = np.zeros((height, width), np.uint8)
+        cv2.fillPoly(crop_mask, [np.round(np.asarray(crop_polygon, dtype=np.float64)).astype(np.int32).reshape(-1, 1, 2)], 255)
     mismatch = {}
-    for side, margin_depth_mm in frame.depths_mm.items():
+    for side, (offset, slope) in frame.lines.items():
         side_line = detection.sides.get(side)
         # CASE: 이미지 끝을 변으로 쓴 변, 그림자가 있는 변 → 견주지 않는다
         if side_line is None or not side_line.valid or side_line.has_shadow:
@@ -698,10 +725,28 @@ def outline_margin_mismatch(detection: PaperDetection, work_bgr: np.ndarray, px_
         # CASE: 그 변의 이미지 끝이 덮개 색이 아님 (스캐너의 검은 띠 등) → 그 여백의 끝은 종이 끝이 아니므로 견주지 않는다
         if float(np.linalg.norm(side_margin_lab(lab, side, px_per_mm) - cover_lab)) > MARGIN_MIN_DIFFERENCE:
             continue
-        difference_mm = margin_depth_mm - outline_depth[side] / px_per_mm
-        # CASE: 두 방법이 가리키는 자리가 크게 다름
-        if abs(difference_mm) > OUTLINE_CHECK_MAX_DIFFERENCE_MM:
-            mismatch[side] = round(float(difference_mm), 1)
+        # CASE: 여백을 끝낸 것이 종이보다 훨씬 옅음 (옅은 그림자·옅은 띠) → 종이 끝이 아니므로 견주지 않는다
+        if frame.edge_differences.get(side, 0.0) < OUTLINE_CHECK_MIN_EDGE_RATIO * contrast:
+            continue
+        paper_depth = paper_start_depths(detection.paper_mask, side)
+        positions = np.arange(len(paper_depth))
+        range_start, range_end = sorted(side_range[side])
+        comparable = (paper_depth >= 0) & (positions >= range_start + corner_skip) & (positions <= range_end - corner_skip)
+        # CASE: 견줄 수 있는 위치가 너무 적음 (변이 거의 이미지 밖이거나 종이가 그 변에서 조각나 있음) → 견주지 않는다
+        if comparable.sum() < OUTLINE_CHECK_MIN_SPAN_RATIO * max(1.0, range_end - range_start):
+            continue
+        margin_end_depth = offset + slope * positions
+        difference_mm = float(np.median((margin_end_depth - paper_depth)[comparable])) / px_per_mm
+        # CASE: 두 방법이 가리키는 자리가 비슷함 → 이 변은 맞다
+        if abs(difference_mm) <= OUTLINE_CHECK_MAX_DIFFERENCE_MM:
+            continue
+        # CASE: 찾은 종이가 여백 끝보다 안쪽인데 자를 사각형을 받음 → 자르기선이 여백 끝까지 닿아 있으면 잘린 것이 없으므로 뺀다
+        if difference_mm < 0 and crop_mask is not None:
+            crop_depth = paper_start_depths(crop_mask, side)
+            crop_comparable = comparable & (crop_depth >= 0)
+            if crop_comparable.any() and float(np.median((margin_end_depth - crop_depth)[crop_comparable])) / px_per_mm >= -OUTLINE_CHECK_MAX_DIFFERENCE_MM:
+                continue
+        mismatch[side] = round(difference_mm, 1)
     return mismatch
 
 

@@ -340,18 +340,62 @@ def test_text_angle_matches_known_tilt():
 
 def test_outline_and_margin_end_agree_on_plain_document():
     """검산: 종이 끝을 바르게 찾은 보통 문서는 '바깥 여백이 끝나는 곳'도 같은 자리라 다르다고 나오는 변이 없다.
-    찾은 외곽이 한 변에서 3mm 어긋나 있으면 그 변이 걸린다."""
+    찾은 종이가 한 변에서 3mm 모자라면(종이를 3mm 덜 잡음) 그 변이 걸린다."""
     from dataclasses import replace
 
-    from auto_image_editor.whole_image import outline_margin_mismatch
+    from auto_image_editor.whole_image import outline_margin_mismatch, paper_start_depths
 
     image, truth = generate_sample(SampleOptions(angle_deg=1.0, paper_color_name="white", background_color_name="black"), seed=5)
     detection, work, px_per_mm = first_search_of(image)
     assert outline_margin_mismatch(detection, work, px_per_mm) == {}
-    shifted = np.asarray(detection.quad, dtype=np.float64).copy()
-    shifted[[0, 3], 0] += 3.0 * px_per_mm   # 왼쪽 변을 3mm 안쪽으로 (외곽이 종이를 3mm 덜 잡음)
-    mismatch = outline_margin_mismatch(replace(detection, quad=shifted), work, px_per_mm)
+    # 왼쪽 변에서 종이 마스크를 3mm 깎는다 (위치마다 종이가 시작되는 곳부터 3mm)
+    narrowed = detection.paper_mask.copy()
+    starts = paper_start_depths(narrowed, "left")
+    for row in np.where(starts >= 0)[0]:
+        narrowed[row, starts[row]:starts[row] + int(round(3.0 * px_per_mm))] = 0
+    narrowed_detection = replace(detection, paper_mask=narrowed)
+    mismatch = outline_margin_mismatch(narrowed_detection, work, px_per_mm)
     assert set(mismatch) == {"left"} and abs(mismatch["left"] + 3.0) < 0.7, mismatch
+    # 자르기선이 덜 잡은 종이를 따라가면(3mm 잘림) 그대로 걸리고, 자르기선이 진짜 종이 끝까지 닿아 있으면 걸리지 않는다
+    def box_of(mask: np.ndarray) -> list:
+        """마스크를 둘러싼 사각형의 네 꼭짓점 (기울어진 사각형)"""
+        return cv2.boxPoints(cv2.minAreaRect(cv2.findNonZero(mask))).tolist()
+    assert set(outline_margin_mismatch(narrowed_detection, work, px_per_mm, box_of(narrowed))) == {"left"}
+    assert outline_margin_mismatch(narrowed_detection, work, px_per_mm, box_of(detection.paper_mask)) == {}
+
+
+def make_tilted_off_center_paper(angle_deg: float = 4.0) -> np.ndarray:
+    """검은 덮개 위에 왼쪽으로 치우쳐 기울어진 베이지색 종이 한 장 (300dpi, 240×220mm 이미지에 140×200mm 종이)."""
+    px_per_mm = 300.0 / 25.4
+    image = np.full((int(220 * px_per_mm), int(240 * px_per_mm), 3), (12, 12, 12), np.uint8)
+    box = cv2.boxPoints(((82 * px_per_mm, 110 * px_per_mm), (140 * px_per_mm, 200 * px_per_mm), angle_deg))
+    cv2.fillPoly(image, [np.round(box).astype(np.int32)], (170, 205, 225))
+    return image
+
+
+def test_outline_check_compares_tilted_paper_at_the_same_positions():
+    """검산: 기울고 한쪽으로 치우친 종이도 변을 따라 같은 위치끼리 견주므로 다르다고 나오지 않는다
+    (여백 끝 직선의 이미지 전체 평균과 외곽 꼭짓점의 평균을 견주면 기울기 × 치우침만큼, 여기서는 2.7mm 다르게 나온다)."""
+    from auto_image_editor.whole_image import outline_margin_mismatch
+
+    detection, work, px_per_mm = first_search_of(make_tilted_off_center_paper())
+    frame = find_margin_frame(detection, work, px_per_mm)
+    assert {"top", "bottom"} <= set(frame.lines), frame.lines   # 위·아래 변에서 여백 끝을 찾아 견준 것이어야 한다
+    assert outline_margin_mismatch(detection, work, px_per_mm) == {}
+
+
+def test_outline_check_ignores_margin_ended_by_faint_shadow():
+    """검산: 종이 바깥 3mm에서 옅은 그늘이 시작돼 여백이 거기서 끝나도, 그 그늘이 종이보다 훨씬 옅으면 종이 끝과 견주지 않는다."""
+    from auto_image_editor.whole_image import outline_margin_mismatch, paper_start_depths
+
+    image, truth = generate_sample(SampleOptions(angle_deg=0.0, paper_color_name="white", background_color_name="dark_gray"), seed=5)
+    detection, work, px_per_mm = first_search_of(image)
+    shaded = work.copy()
+    starts = paper_start_depths(detection.paper_mask, "left")
+    band = int(round(3.0 * px_per_mm))
+    for row in np.where(starts >= band + 3 * int(px_per_mm))[0]:
+        shaded[row, starts[row] - band:starts[row]] = (shaded[row, starts[row] - band:starts[row]].astype(np.float64) * 0.55).astype(np.uint8)
+    assert "left" not in outline_margin_mismatch(detection, shaded, px_per_mm)
 
 
 def test_outline_check_ignores_side_whose_image_edge_is_not_cover():
