@@ -23,6 +23,7 @@ BASIS_NUMBERING = "넘버링"
 BASIS_LONGEST = "가장 긴 변"
 BASIS_NONE = "기준 없음"
 BASIS_SECOND_SEARCH = "2차 탐색 모델"
+BASIS_WHOLE_IMAGE = "이미지 전체"  # 종이와 덮개 색이 같아 외곽을 못 찾아 이미지 전체를 문서로 봄 (기울기 0)
 
 SIDE_NAMES_KO = {"top": "위", "bottom": "아래", "left": "왼쪽", "right": "오른쪽"}
 
