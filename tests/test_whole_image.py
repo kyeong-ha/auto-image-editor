@@ -352,3 +352,12 @@ def test_outline_and_margin_end_agree_on_plain_document():
     shifted[[0, 3], 0] += 3.0 * px_per_mm   # 왼쪽 변을 3mm 안쪽으로 (외곽이 종이를 3mm 덜 잡음)
     mismatch = outline_margin_mismatch(replace(detection, quad=shifted), work, px_per_mm)
     assert set(mismatch) == {"left"} and abs(mismatch["left"] + 3.0) < 0.7, mismatch
+
+
+def test_outline_check_ignores_side_whose_image_edge_is_not_cover():
+    """검산: 이미지 끝이 덮개 색이 아닌 변(스캐너의 검은 띠)은 견주지 않는다. 그 띠가 끝나는 곳은 종이 끝이 아니다."""
+    from auto_image_editor.whole_image import outline_margin_mismatch
+
+    image, truth = generate_sample(SampleOptions(angle_deg=1.0, scanner_strip="right", paper_color_name="beige", background_color_name="dark_gray"), seed=5)
+    detection, work, px_per_mm = first_search_of(image)
+    assert "right" not in outline_margin_mismatch(detection, work, px_per_mm)
