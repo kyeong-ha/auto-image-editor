@@ -113,3 +113,66 @@ def test_side_with_shadow_band_is_not_fitted():
     detection = replace(detection, sides=sides)
     fitted, rough, overhang = follow_rough_edges(detection, image, PX_PER_MM)
     assert overhang == {} and np.array_equal(fitted.paper_mask, detection.paper_mask)
+
+
+# ---- 종이와 덮개 색이 비슷한 문서의 가장자리 얼룩 (2026-11-12 사용자가 보낸 2장) ----
+LOW_PAPER_BGR = (190, 228, 244)   # 누런 종이
+LOW_COVER_BGR = (160, 205, 222)   # 종이와 비슷한 황갈색 덮개 (색 차이 ΔE 약 9)
+STAIN_BGR = (120, 170, 195)       # 종이 가장자리의 얼룩 (덮개보다도 어둡다)
+
+
+def make_low_contrast_detection(top_edge_wave_px: float = 0.0, stains: bool = False) -> tuple:
+    """황갈색 덮개 위의 누런 종이 (색이 비슷함). 돌려주는 값: (이미지, 문서 찾기 결과).
+
+    top_edge_wave_px: 위 종이 끝을 이 폭(px)으로 물결치게 한다 (진짜 울퉁불퉁한 끝). stains: 위 종이 끝 안쪽에 얼룩을 둔다 (종이 끝은 곧다).
+    """
+    shape = (600, 480)
+    image, detection = make_detection((60, 80, 420, 520), (60, 80, 420, 520), shape)
+    image[:] = LOW_COVER_BGR
+    image[80:520, 60:420] = LOW_PAPER_BGR
+    # CASE: 위 종이 끝이 물결침 → 물결 골짜기마다 덮개가 종이 사각형 안으로 들어온다
+    if top_edge_wave_px > 0:
+        for x in range(60, 420):
+            depth = int(round(top_edge_wave_px * (0.5 + 0.5 * np.sin((x - 60) / 9.0))))
+            image[80:80 + depth, x] = LOW_COVER_BGR
+    # CASE: 위 종이 끝 안쪽에 얼룩 → 종이 끝에서 12~20px 깊이까지, 군데군데
+    if stains:
+        for x0, depth in ((75, 18), (130, 12), (190, 20), (250, 14), (305, 19), (365, 13)):
+            image[80:80 + depth, x0:x0 + 34] = STAIN_BGR
+    paper_lab = to_lab(np.array([[LOW_PAPER_BGR]], dtype=np.uint8))[0, 0]
+    cover_lab = to_lab(np.array([[LOW_COVER_BGR]], dtype=np.uint8))[0, 0]
+    detection.paper_lab = paper_lab
+    detection.background = BackgroundModel(mean_lab=cover_lab, inverse_covariance=np.eye(3), color_bgr=LOW_COVER_BGR)
+    return image, detection
+
+
+def test_edge_stains_on_low_contrast_paper_are_not_cover():
+    """종이와 덮개 색이 비슷할 때 종이 가장자리의 얼룩(덮개보다 어두움)은 덮개가 아니다 → 곧은 종이 끝을 울퉁불퉁하다고 보지 않고 종이를 깎지 않는다."""
+    image, detection = make_low_contrast_detection(stains=True)
+    fitted, rough, overhang = follow_rough_edges(detection, image, PX_PER_MM)
+    assert rough == {} and overhang == {}, (rough, overhang)
+    assert (fitted.paper_mask == detection.paper_mask).all()
+
+
+def test_really_wavy_edge_on_low_contrast_paper_is_still_followed():
+    """같은 색 차이에서도 종이 끝이 정말 물결치면(골짜기에 덮개 색이 보임) 울퉁불퉁한 변으로 보고 종이 끝을 따른다."""
+    image, detection = make_low_contrast_detection(top_edge_wave_px=14.0)
+    fitted, rough, _ = follow_rough_edges(detection, image, PX_PER_MM)
+    assert "top" in rough, rough
+    assert fitted.paper_mask[84, 131] == 0   # 물결 골짜기(덮개가 14px 들어온 곳)는 종이에서 빠진다
+
+
+def test_edge_stains_are_not_cover_even_on_side_with_shadow_band():
+    """그림자 띠를 찾은 변에서도 종이 가장자리의 어두운 때는 덮개가 아니다 → 종이를 깎지 않는다.
+
+    2026-11-12 실제 4차 11번: 위 변에 그림자 띠가 잡히는데, 그 변에서만 '덮개에 가까운 색은 덮개'로 보면 위 빈 종이 약 7mm를 깎았다.
+    (종이 밖 그림자와 종이 가장자리의 때는 색만으로 가를 수 없어, 그림자 띠를 조금 남기더라도 종이를 지키는 쪽을 택했다)
+    """
+    from dataclasses import replace
+    image, detection = make_low_contrast_detection(stains=True)
+    sides = dict(detection.sides)
+    sides["top"] = replace(sides["top"], has_shadow=True, shadow_width_mm=2.0)
+    detection = replace(detection, sides=sides)
+    fitted, rough, overhang = follow_rough_edges(detection, image, PX_PER_MM)
+    assert rough == {} and overhang == {}, (rough, overhang)
+    assert (fitted.paper_mask == detection.paper_mask).all()
