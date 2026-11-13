@@ -25,11 +25,12 @@
 | 순서 | 읽을 것 | 왜 |
 |---|---|---|
 | 1 | 이 문서의 1~3장 | 전체 그림과 파일 관계 |
-| 2 | `auto_image_editor/pipeline.py`의 `process_loaded` | 한 장을 처리하는 "목차" 같은 함수. 단계마다 어떤 함수를 부르는지만 먼저 훑기 |
+| 2 | `auto_image_editor/pipeline.py`의 `process_file`과 `process_loaded` | `process_file`은 파일 읽기와 오류 처리, `process_loaded`는 한 장을 처리하는 "목차" 같은 함수. 단계마다 어떤 함수를 부르는지만 먼저 훑기 |
 | 3 | 이 문서의 4장을 보며 단계별 파일 | 처리 순서대로 한 파일씩 (아래 순서) |
-| 4 | `second_search_model.py`, `edge_bands.py`, `rough_edges.py`, `whole_image.py` | 어려운 경우를 보완하는 부분 (처음에는 건너뛰어도 됨) |
+| 4 | `second_search_model.py`, `shadow_anchor.py`, `edge_bands.py`, `rough_edges.py`, `whole_image.py`, `attachments.py` | 어려운 경우를 보완하는 부분 (처음에는 건너뛰어도 됨) |
 | 5 | `batch_runner.py`, `gui.py` | 여러 장 처리·저장, 화면 |
 | 6 | `tools/`, `tests/` | 합성 이미지·채점, 자동 테스트 |
+| — | `geometry.py`, `image_io.py`, `settings.py`, `review_image.py` | 공용 도구. 순서대로 읽지 말고 필요할 때 찾아보기 |
 
 3번의 단계별 파일 순서: `first_search_model.py` → `search_model_choice.py` → `angle_selector.py` → `numbering_reader.py` → `content_detector.py` → `crop_planner.py`
 
@@ -46,6 +47,7 @@
 [입력] 스캔 이미지 폴더 (JPG 등, 300dpi)
    ↓  한 장씩 (여러 장을 동시에)
    ① 종이가 어디 있는지 찾는다         1차 탐색 모델 → 2차 탐색 모델 → 둘 중 고르기 → 종이 끝 다듬기
+                                      (종이 끝이 보이지 않으면: 이미지 전체를 문서로 보고 바깥 여백이 끝나는 곳을 찾는다)
    ② 얼마나 기울었는지 정한다
    ③ 넘버링(도장 번호)을 찾아 읽는다
    ④ 내용(글자·선·표·그림)이 있는 영역을 찾는다
@@ -65,6 +67,12 @@
 - 넘버링 읽기와 최종 자르기만 원본 해상도로 합니다.
 - 두 좌표계 사이 변환은 `pipeline.py`의 `ScaleMapping`이 맡습니다.
 
+**보통 문서와 '이미지 전체' 문서**
+- 보통 문서: 종이 끝이 보이는 문서입니다. 종이를 찾아 종이에 딱 맞게 자릅니다.
+- '이미지 전체' 문서: 흰 바탕을 가득 채운 복사본처럼 종이 끝이 보이지 않는 문서입니다. 이미지 전체를 문서로 보고,
+  **바깥 여백**(이미지 끝에 닿은 글자 없는 띠)이 끝나는 곳인 **테두리**를 종이 끝으로 삼습니다. 기울기는 글줄로 잽니다.
+- 두 경우는 4장 표의 3-1 단계에서 갈립니다.
+
 ## 2. 폴더와 파일 구조
 
 | 파일 | 줄 수 | 역할 |
@@ -83,7 +91,7 @@
 | `auto_image_editor/numbering_reader.py` | 450 | 넘버링 찾기·읽기(OCR), 본문 숫자와 구별하는 규칙 |
 | `auto_image_editor/content_detector.py` | 806 | 내용(잉크·그림) 영역 찾기, 작고 외딴 점·종이 끝 변색 띠 지우기 |
 | `auto_image_editor/attachments.py` | 229 | 종이 끝을 넘어 튀어나온 부착물(포스트잇 등) 찾기 |
-| `auto_image_editor/whole_image.py` | 988 | 흰 바탕을 가득 채운 복사본처럼 이미지 전체가 문서인 경우 알아보기, 바깥 여백이 끝나는 곳에서 자르기(옅은 종이 끝 포함), 글줄 기울기, 외곽 검산 |
+| `auto_image_editor/whole_image.py` | 988 | 종이 끝이 보이지 않아 **이미지 전체가 문서**인 경우의 처리 (아래 자세히) |
 | `auto_image_editor/crop_planner.py` | 556 | 자를 영역 계산, 기울기 미세 재보정 |
 | `auto_image_editor/geometry.py` | 172 | 회전·이동 같은 좌표 계산, 직선, RANSAC |
 | `auto_image_editor/image_io.py` | 127 | 한글 경로 읽기, 원본과 같은 화질 설정으로 저장 |
@@ -103,11 +111,14 @@
 
 자세히:
 - `search_model_choice.py`는 모델 고르기 외에 2차 결과를 문서 찾기 결과로 바꾸기, 겹친 문서 다시 판정, 인쇄된 테두리 선·색 인쇄 선 판정을 맡습니다.
-- 줄 수는 2026-11-10 기준입니다. 파일을 고치면 달라질 수 있습니다.
+- `whole_image.py`가 하는 일은 네 가지입니다: ① 이미지 전체가 문서인지 판정 ② 바깥 여백이 끝나는 곳에서 자르기 (옅은 종이 끝 포함)
+  ③ 글줄로 기울기 재기 ④ 보통 문서의 외곽 검산 (찾은 외곽을 바깥 여백 끝과 견줌).
+- 줄 수는 2026-11-13 기준입니다. 파일을 고치면 달라질 수 있습니다.
 
 ## 3. 파일 사이의 관계
 
-화살표는 "왼쪽 파일이 오른쪽 파일의 기능을 불러 쓴다"는 뜻입니다 (공용 도구 `geometry.py`·`settings.py`로 가는 화살표는 일부 생략).
+화살표는 "왼쪽 파일이 오른쪽 파일의 기능을 불러 쓴다"는 뜻입니다.
+공용 도구(`geometry.py`·`settings.py`, `crop_planner.py`의 좌표계 함수 `make_rotated_frame`)로 가는 화살표와 작은 보조 호출은 일부 생략했습니다.
 
 ```mermaid
 flowchart LR
@@ -116,6 +127,7 @@ flowchart LR
     gui --> batch
     batch --> pipeline[pipeline.py]
     batch --> io[image_io.py]
+    pipeline --> io
     batch --> review[review_image.py]
     pipeline --> first[first_search_model.py<br/>1차 탐색 모델]
     pipeline --> choice[search_model_choice.py<br/>모델 고르기]
@@ -128,6 +140,7 @@ flowchart LR
     pipeline --> content[content_detector.py]
     pipeline --> attach[attachments.py]
     pipeline --> whole[whole_image.py]
+    whole --> first
     content --> attach
     pipeline --> crop[crop_planner.py]
     first --> anchor[shadow_anchor.py]
@@ -143,7 +156,9 @@ flowchart LR
 - **위쪽(화면·일괄 처리)**은 "몇 장을, 어디에 저장할지"만 알고 이미지 분석 방법은 모릅니다.
 - **`pipeline.py`**가 분석 단계들을 순서대로 이어 붙이는 "지휘자"입니다.
 - **아래쪽(분석 모듈)**은 서로를 거의 모르고 각자 자기 일만 합니다.
-  2차 탐색 모델·종이 끝 다듬기는 1차 탐색 모델이 만든 `PaperDetection`을 받아 고쳐 돌려줍니다.
+  문서 찾기 결과는 모두 `PaperDetection` 하나로 주고받습니다. 1차 탐색 모델이 만들고,
+  2차 탐색 모델의 결과(`SecondSearchFit`)는 `search_model_choice`가 `PaperDetection`으로 바꿉니다.
+  종이 끝 다듬기(`edge_bands`·`rough_edges`)와 `whole_image`는 `PaperDetection`을 받아 고쳐 돌려줍니다.
 
 ### 단계 사이에 주고받는 데이터
 
@@ -152,7 +167,7 @@ flowchart LR
 | `LoadedImage` | `image_io.read_image` | 원본 픽셀, DPI, 원본 저장 설정 |
 | `PaperDetection` | `first_search_model.run_first_search` (2차 결과로 바뀔 수 있음) | 종이 마스크, 네 변(`SideLine`), 종이 모양 꼭짓점, 덮개 색, 겹침 의심, 울퉁불퉁한 변 등 |
 | `SecondSearchFit` | `second_search_model.run_second_search` | 2차 탐색 모델의 사각형, 확실한지, 변마다 지지율·그림자 폭 |
-| `AngleDecision` | `angle_selector` | 기울기, 기준(2차 탐색 모델/경계선/평행한 두 변/…), 믿을 만한지 |
+| `AngleDecision` | `angle_selector` (2차 탐색 모델·이미지 전체·넘버링 글자줄 기준은 `pipeline.process_loaded`) | 기울기, 기준(2차 탐색 모델/경계선/평행한 두 변/…), 믿을 만한지 |
 | `NumberingResult` | `numbering_reader.find_numbering` | 읽은 번호, 확신도, 위치, 외따로 있는지, 모서리 구역 안인지 |
 | 내용 점들 | `content_detector.detect_content_points` | 내용 전체를 감싸는 볼록 껍질 점들 |
 | `CropPlan` | `crop_planner.plan_crop` | 바로 세운 좌표계에서의 자를 직사각형 |
@@ -163,21 +178,25 @@ flowchart LR
 
 `pipeline.py`의 `process_loaded`를 옆에 띄워 놓고 읽으세요. 각 단계의 기준값과 "왜"는 오른쪽 열의 설계 절에 있습니다.
 
+- 0단계(파일 읽기)는 `process_loaded`를 부르는 `process_file`에 있습니다. 읽기 실패와 처리 중 예외를 '오류' 결과로 바꾸는 곳도 여기입니다.
+- 표의 단계 번호는 코드 주석 번호와 다릅니다: 표 1~4 = 코드 `# 1~3`, 표 5 = `# 4`, 표 6 = `# 5`, 표 7 = `# 6`, 표 8 = `# 7`, 표 9~10 = `# 8`과 그 뒤.
+- 3-1에서 '이미지 전체' 문서로 판정되면 3-2로 가고 4는 건너뜁니다. 보통 문서는 3-2를 건너뛰고 4로 갑니다.
+
 | 단계 | 함수 (파일) | 하는 일 (요약) | 설계 |
 |---|---|---|---|
-| 0. 불러오기 | `image_io.read_image`, `make_work_image` | 한글 경로 읽기, DPI 정하기, 150dpi 작업 이미지 | [2](design.md#2-불러오기) |
+| 0. 불러오기 | `pipeline.process_file` → `image_io.read_image`, `pipeline.make_work_image` | 한글 경로 읽기, DPI 정하기, 150dpi 작업 이미지 | [2](design.md#2-불러오기) |
 | 1. 1차 탐색 모델 | `first_search_model.run_first_search` | 덮개 색을 알아내 종이 영역을 가려내고 네 변·그림자를 찾음 | [3](design.md#3-1차-탐색-모델-first_search_modelpy) |
 | 2. 2차 탐색 모델 | `second_search_model.run_second_search` | 곧은 변 네 개로 둘러싸인 사각형을 직접 맞추고 '확실함' 판정 | [4-2](design.md#4-2-찾는-방법-second_search_modelrun_second_search-2026-11-01-1단계-2026-11-02-빠른-판처리-흐름에-넣음) |
 | 3. 모델 고르기 | `search_model_choice.choose_search_model` | 2차가 확실하고 1차보다 맞을 때만 2차 결과로 바꿈 | [4-3](design.md#4-3-모델-고르기-search_model_choicechoose_search_model-설정-use_second_search_model-기본-켬) |
-| 3-1. 이미지 전체 판정 | `whole_image.document_fills_image` | 종이·덮개 색이 같아 못 찾았고 찾은 종이 밖에 잉크가 넓으면 이미지 전체를 문서로 | [4-6](design.md#4-6-이미지-전체가-문서인-경우-whole_imagepy-2026-11-11) |
-| 3-2. 바깥 여백 끝에서 자르기 | `whole_image.find_margin_frame`, `estimate_text_angle`, `apply_margin_frame` | (이미지 전체 문서만) 변마다 바깥 여백이 끝나는 곳·옅은 종이 끝을 찾아 그 바깥을 빼고, 글줄로 기울기를 잼 | [4-7](design.md#4-7-바깥-여백이-끝나는-곳에서-자르기-whole_imagefind_margin_frame-2026-11-12--13) |
-| 4. 종이 끝 다듬기 | `edge_bands.extend_over_printed_bands`, `rough_edges.follow_rough_edges` | 복사본 띠는 종이로, 울퉁불퉁한 변은 실제 종이 끝을 따라 | [6](design.md#6-종이-끝-다듬기) |
-| 5. 기울기 | `angle_selector.choose_angle_from_sides` | 기준 우선순위대로 기울기를 정함 | [7](design.md#7-기울기-기준-angle_selectorpy) |
-| 6. 넘버링 | `numbering_reader.find_numbering` | 우측 하단만 원본 해상도로 OCR, 본문 숫자 구별 | [8](design.md#8-넘버링-numbering_readerpy) |
-| 7. 내용 | `content_detector.detect_content_points` | 잉크·그림 영역을 돌리기 전에 찾고 잡티를 지움 | [9](design.md#9-내용-찾기-content_detectorpy) |
-| 8. 자를 영역 | `pipeline.fill_missing_corners`, `crop_planner.plan_crop` | 비용이 가장 작은 직사각형, ±0.8° 재보정 | [10](design.md#10-자를-영역-crop_plannerpy) |
+| 3-1. 이미지 전체 판정 | `whole_image.document_fills_image` | 종이·덮개 색이 같아 못 찾았고 찾은 종이 밖에 잉크가 넓으면 이미지 전체를 문서로 (그러면 3-2, 아니면 4) | [4-6](design.md#4-6-이미지-전체가-문서인-경우-whole_imagepy-2026-11-11) |
+| 3-2. 바깥 여백 끝에서 자르기 | `whole_image.whole_image_detection`, `find_margin_frame`, `text_ink_mask`, `estimate_text_angle`, `apply_margin_frame` | (이미지 전체 문서만) 변마다 바깥 여백이 끝나는 곳·옅은 종이 끝을 찾아 그 바깥을 빼고, 글줄로 기울기를 잼 | [4-7](design.md#4-7-바깥-여백이-끝나는-곳에서-자르기-whole_imagefind_margin_frame-2026-11-12--13) |
+| 4. 종이 끝 다듬기 | `edge_bands.extend_over_printed_bands`, `rough_edges.follow_rough_edges` | (보통 문서만) 복사본 띠는 종이로, 울퉁불퉁한 변은 실제 종이 끝을 따라 | [6](design.md#6-종이-끝-다듬기) |
+| 5. 기울기 | `angle_selector.choose_angle_from_sides` | 기준 우선순위대로 기울기를 정함 (변으로 못 정하면 `pipeline.read_numbering`으로 넘버링 글자줄을 먼저 읽음) | [7](design.md#7-기울기-기준-angle_selectorpy) |
+| 6. 넘버링 | `pipeline.read_numbering` → `numbering_reader.find_numbering` | 우측 하단만 원본 해상도로 OCR, 본문 숫자 구별 | [8](design.md#8-넘버링-numbering_readerpy) |
+| 7. 내용 | `attachments.find_protruding_attachments`, `content_detector.detect_content_points` | 튀어나온 부착물을 먼저 찾아 그 위 글씨는 빼고, 잉크·그림 영역을 돌리기 전에 찾고 잡티를 지움 | [9](design.md#9-내용-찾기-content_detectorpy) |
+| 8. 자를 영역 | `pipeline.fill_missing_corners`, `crop_planner.plan_crop`, `attachments.split_attachment_by_paper_edge` | 비용이 가장 작은 직사각형, ±0.8° 재보정, 부착물을 종이 끝 안팎으로 나눔 | [10](design.md#10-자를-영역-crop_plannerpy) |
 | 9. 변환 | `pipeline.render_output` | 회전 + 자르기를 아핀 변환 하나로 합쳐 원본에 한 번 적용 | [11](design.md#11-최종-변환과-결과-분류-pipelinerender_output-decide_status) |
-| 10. 분류 | `pipeline.margin_outside_paper_mm`, `whole_image.outline_margin_mismatch`, `decide_status` | 문서 바깥 여백 깊이 재기, 외곽 검산, 검수 사유 모으기 | [11](design.md#11-최종-변환과-결과-분류-pipelinerender_output-decide_status) |
+| 10. 분류 | `pipeline.margin_outside_paper_mm`, `whole_image.outline_margin_mismatch`, `decide_status` (아래 자세히) | 문서 바깥 여백 깊이 재기, 외곽 검산, 검수 사유 모으기 | [11](design.md#11-최종-변환과-결과-분류-pipelinerender_output-decide_status) |
 
 자세히 (단계별로 하는 일):
 - **0. 불러오기**: 바이트로 읽어 한글 경로에 대응합니다. DPI는 파일에서 읽고, 없으면 300으로 봅니다.
@@ -188,11 +207,16 @@ flowchart LR
   변 검사를 통과한 가장 큰 사각형을 고른 뒤 '확실함'을 판정합니다.
 - **3. 모델 고르기**: 2차가 확실하고, 변 너머 글자·모서리 너머 종이가 없고, 1차와 변마다 견주어 2차가 맞을 때만 2차 결과로 바꿉니다.
 - **5. 기울기**: 2차 탐색 모델 → 그림자 → 평행한 두 변(2° 이하) → 수직인 두 변 → 넘버링 글자줄 → 가장 긴 변 순서로 씁니다.
+  - 변으로 정하지 못하면 `process_loaded`가 대략의 기울기로 넘버링을 먼저 읽어 그 글자줄을 씁니다 (6단계에서 정한 기울기로 한 번 더 읽습니다).
+  - '이미지 전체' 문서는 이 순서를 타지 않고 3-2에서 잰 글줄 기울기를 씁니다.
 - **6. 넘버링**: 바로 세운 우측 하단(40% × 25%)만 원본 해상도로 세 가지 이미지로 OCR합니다. 본문 숫자와 구별하는 규칙을 적용합니다.
 - **7. 내용**: 블랙햇(주변보다 어두운 가는 획) + 색 채널별 잉크 + 넓게 칠해진 그림을 찾습니다. 돌리기 전에 찾고, 작고 외딴 점은 지웁니다.
 - **8. 자를 영역**: 접히거나 찢어진 모서리를 채웁니다. "덮개 − 0.1 × 종이" 비용이 가장 작은 직사각형을 적분 영상으로 찾고, ±0.8° 재보정합니다.
 - **9. 변환**: 원본에 `cv2.warpAffine`을 한 번만 적용합니다.
 - **10. 분류**: 찾은 문서 바깥 여백 깊이를 거리 변환으로 잽니다. 보통 문서는 바깥 여백이 끝나는 곳을 따로 재어 찾은 외곽과 견줍니다(외곽 검산).
+  - 넘버링이 가려졌는지는 `pipeline.numbering_surroundings_off_paper`, `hidden_area_in_main_corner`가 잽니다.
+  - 종이 끝이 인쇄된 테두리 선인지는 `search_model_choice.printed_line_boundary_sides`, `colored_line_boundary_sides`가 봅니다 (보통 문서만).
+  - 이렇게 모은 값을 `decide_status`가 받아 검수 사유를 정합니다.
 
 몇 가지 핵심 아이디어를 쉬운 말로 풀면:
 
@@ -200,8 +224,10 @@ flowchart LR
 - **종이 끝은 안쪽에서 찾기**: 종이에서 바깥으로 나가며 종이 색이 끊기는 곳을 찾습니다.
   밖에서 들어오며 처음 종이 색을 만나는 곳을 쓰면, 그림자가 어두워지다 종이 색과 비슷해지는 지점을 종이 끝으로 착각합니다.
 - **2차 탐색 모델의 '길게 더하기'**: 흰 덮개 위 흰 종이처럼 한 점에서는 안 보이는 경계도, 변 방향으로 수백 픽셀을 더하면 잡음보다 커져 보입니다.
-- **확인한 여백만 자르기** (종이 끝이 보이지 않는 문서): 잘라 내는 것은 글자가 없음을 확인한 테두리 바깥 여백뿐이고, 테두리 안쪽은 어떤 것도 자르지 않습니다.
-  그래서 처음 보는 문서에서 틀려도 결과는 "여백이 남는다"이지 "글자가 잘린다"가 아닙니다. 옅은 종이 끝도 같은 '모아서 보기'로 찾습니다(구간마다 잉크를 뺀 색의 중앙값).
+- **확인한 여백만 자르기** ('이미지 전체' 문서):
+  - 잘라 내는 것은 글자가 없음을 확인한 테두리 바깥 여백뿐입니다. 테두리 안쪽은 어떤 것도 자르지 않습니다.
+  - 그래서 처음 보는 문서에서 틀려도 결과는 "여백이 남는다"이지 "글자가 잘린다"가 아닙니다.
+  - 옅은 종이 끝도 위의 '길게 더하기'와 같은 생각으로 찾습니다. 변을 구간으로 나눠 구간마다 잉크를 뺀 색의 중앙값을 모으면, 한 점에서는 안 보이는 색 계단이 보입니다.
 - **모델 고르기의 '모서리' 증거**: 덮개는 종이 뒤에서 모서리를 돌아 이어지고 종이는 모서리에서 끝납니다.
   두 외곽 사이 띠가 모서리에서 이웃 변 바깥 덮개와 이어지면 그 띠는 덮개입니다.
 - **내용은 돌리기 전에 찾기**: 축소 이미지를 돌리면 종이 끝 줄이 물결처럼 얼룩져 가는 잉크처럼 보입니다.
@@ -268,9 +294,12 @@ python -m pytest -q tests
 | 설정 이름 바꾸기 | `settings.py`의 필드와 `RENAMED_SETTINGS`(옛 이름도 읽게), `settings.txt`, 사양서 6장 (아래) |
 | 검수필요로 보내는 규칙 추가·변경 | `pipeline.decide_status` (+ README·사양서 5장의 표) |
 | 1차·2차 탐색 모델 중 무엇을 쓸지 | `search_model_choice.choose_search_model`, `second_search_is_better` |
-| 넘버링 형식 변경 | `numbering_reader.NUMBERING_PATTERN` |
+| 넘버링 형식 변경 | `settings.NUMBERING_PATTERN` (`numbering_reader`가 가져다 씀) |
 | 넘버링을 찾는 영역·도장 구역 크기 | `settings.txt`의 `numbering_search_*_ratio`, `numbering_zone_*_ratio` |
 | 겹친 2장을 나누는 기능 추가 | `first_search_model.detect_overlap` 다음 단계 + `pipeline.process_loaded` |
+| '이미지 전체' 문서의 자르기 기준 (바깥 여백·테두리·옅은 종이 끝) | `whole_image.py` 맨 위의 상수 `MARGIN_*`, `FRAME_*`, `FAINT_EDGE_*`와 `find_margin_frame` |
+| 외곽 검산 기준 | `whole_image.outline_margin_mismatch`, 상수 `OUTLINE_CHECK_*` |
+| 실제 스캔 폴더로 결과 시트 만들기 | `tools/run_real_folder.py` → `tools/make_result_sheets.py` (시트는 저장소에 넣지 않음) |
 | 결과표에 열 추가 | `batch_runner.write_csv`, `FileOutcome` |
 | 화면 바꾸기 | `gui.py` |
 | 새 상황을 합성 이미지로 만들기 | `tools/make_synthetic.py`의 `SampleOptions`, `build_paper`, `generate_sample` |
