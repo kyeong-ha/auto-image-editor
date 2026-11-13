@@ -405,3 +405,125 @@ def test_outline_check_ignores_side_whose_image_edge_is_not_cover():
     image, truth = generate_sample(SampleOptions(angle_deg=1.0, scanner_strip="right", paper_color_name="beige", background_color_name="dark_gray"), seed=5)
     detection, work, px_per_mm = first_search_of(image)
     assert "right" not in outline_margin_mismatch(detection, work, px_per_mm)
+
+
+# ---- 옅은 종이 끝 (2026-11-13: 종이와 바탕 색이 거의 같아 종이 끝이 픽셀 하나로는 보이지 않는 문서) ----
+FAINT_COVER_BGR = (205, 214, 219)   # 바탕
+FAINT_PAPER_BGR = (211, 221, 227)   # 바탕과 색이 거의 같은 종이 (ΔE 약 3)
+FAINT_PAPER_LEFT, FAINT_PAPER_TOP = 260, 300   # 종이 왼쪽 끝 22.0mm, 위 끝 25.4mm (300dpi). 오른쪽·아래는 이미지 밖까지 이어진다
+
+
+def add_scan_noise(image: np.ndarray, seed: int = 5) -> np.ndarray:
+    """스캔 잡음(픽셀마다 조금씩 다른 밝기)을 더한다. 픽셀 하나로는 ΔE 3의 종이 끝이 잡음에 묻힌다."""
+    noise = np.random.default_rng(seed).normal(0.0, 4.0, image.shape)
+    return np.clip(image.astype(np.float64) + noise, 0, 255).astype(np.uint8)
+
+
+def make_faint_paper(angle_deg: float = 0.0) -> np.ndarray:
+    """바탕과 색이 거의 같은 종이: 위·왼쪽 종이 끝만 보이고 오른쪽·아래는 이미지 끝에 잘려 있다. 본문 글줄이 있다."""
+    image = np.empty((HEIGHT, WIDTH, 3), np.uint8)
+    image[:] = FAINT_COVER_BGR
+    image[FAINT_PAPER_TOP:, FAINT_PAPER_LEFT:] = FAINT_PAPER_BGR
+    draw_text_lines(image, 520, range(700, 2000, 90))
+    # CASE: 기울기를 줌 → 이미지 가운데를 중심으로 돌린다 (빈 곳은 바탕 색)
+    if angle_deg:
+        matrix = cv2.getRotationMatrix2D((WIDTH / 2, HEIGHT / 2), angle_deg, 1.0)
+        image = cv2.warpAffine(image, matrix, (WIDTH, HEIGHT), flags=cv2.INTER_LINEAR, borderValue=FAINT_COVER_BGR)
+    return add_scan_noise(image)
+
+
+def faint_frame_of(image: np.ndarray, find_faint_edges: bool = True):
+    """이미지를 '이미지 전체' 문서로 놓고 옅은 종이 끝까지 찾는다. 돌려주는 값: (테두리, 문서 찾기 결과, 작업 이미지, mm당 픽셀)."""
+    detection, work, px_per_mm = first_search_of(image)
+    whole = whole_image_detection(detection, work, px_per_mm, "시험")
+    return find_margin_frame(whole, work, px_per_mm, find_faint_edges=find_faint_edges), whole, work, px_per_mm
+
+
+def test_faint_paper_edge_is_found_and_sent_to_review():
+    """종이와 바탕 색이 ΔE 3쯤만 달라도 변을 따라 색을 모으면 종이 끝이 보인다 → 그 변에서 자르되 검수필요(faint_sides)로 보낸다.
+
+    2026-11-13 합성 미농지 33번: 위 24mm·오른쪽 18mm의 바탕이 남은 채 완료로 나갔다 (사용자: "이것을 다룰 방법은 없을까").
+    종이 끝이 없는 변(이미지 끝에 잘린 오른쪽·아래)은 자르지 않는다. 옅은 종이 끝 찾기를 끄면(보통 문서의 검산) 아무것도 찾지 않는다.
+    """
+    image = make_faint_paper()
+    frame, _, _, _ = faint_frame_of(image)
+    assert set(frame.lines) == {"top", "left"}, (frame.lines, frame.skipped)
+    assert abs(frame.depths_mm["top"] - 25.4) < 1.0 and abs(frame.depths_mm["left"] - 22.0) < 1.0, frame.depths_mm
+    assert set(frame.faint_sides) == {"top", "left"} and frame.lone_sides == []
+    assert faint_frame_of(image, find_faint_edges=False)[0].lines == {}
+
+
+def test_tilted_faint_paper_edge_follows_the_paper_and_keeps_all_paper():
+    """기울어진 종이의 옅은 종이 끝도 그 기울기대로 찾고, 바깥 여백을 뺄 때 종이는 조금도 깎지 않는다."""
+    angle_deg = 1.5
+    frame, whole, work, px_per_mm = faint_frame_of(make_faint_paper(angle_deg))
+    assert set(frame.lines) == {"top", "left"}, (frame.lines, frame.skipped)
+    # 이미지를 반시계로 돌렸으므로 위 종이 끝은 오른쪽으로 갈수록 얕아지고, 왼쪽 종이 끝은 아래로 갈수록 깊어진다
+    assert abs(frame.lines["top"][1] + np.tan(np.radians(angle_deg))) < 0.005, frame.lines
+    assert abs(frame.lines["left"][1] - np.tan(np.radians(angle_deg))) < 0.005, frame.lines
+    framed = apply_margin_frame(whole, frame, angle_deg)
+    # 실제 종이(돌린 사각형)에서 1mm 들어간 안쪽은 모두 종이로 남아 있다
+    scale = work.shape[0] / HEIGHT
+    matrix = cv2.getRotationMatrix2D((WIDTH / 2, HEIGHT / 2), angle_deg, 1.0)
+    inset = 12
+    paper = np.array([[FAINT_PAPER_LEFT + inset, FAINT_PAPER_TOP + inset], [3 * WIDTH, FAINT_PAPER_TOP + inset],
+                      [3 * WIDTH, 3 * HEIGHT], [FAINT_PAPER_LEFT + inset, 3 * HEIGHT]], dtype=np.float64)
+    rotated = (np.hstack([paper, np.ones((4, 1))]) @ matrix.T) * scale
+    true_paper = np.zeros(work.shape[:2], np.uint8)
+    cv2.fillPoly(true_paper, [np.round(rotated).astype(np.int32).reshape(-1, 1, 2)], 255)
+    assert not ((true_paper > 0) & (framed.paper_mask == 0)).any()
+    # 바탕은 대부분 빠졌다 (위·왼쪽 바탕의 가운데 자리)
+    assert framed.paper_mask[int(10 * px_per_mm), work.shape[1] // 2] == 0 and framed.paper_mask[work.shape[0] // 2, int(8 * px_per_mm)] == 0
+
+
+def make_paper_only_image() -> np.ndarray:
+    """종이만 있는 이미지: 빽빽한 본문(낱말 상자), 종이 끝 7mm 안쪽의 폭 4.2mm 옅은 색 띠(두 줄 장식 테두리를 본뜸), 접힌 자국."""
+    image = np.empty((HEIGHT, WIDTH, 3), np.uint8)
+    image[:] = FAINT_PAPER_BGR
+    faint_bgr = tuple(int(value) - 8 for value in FAINT_PAPER_BGR)  # 종이보다 조금 어두운 옅은 색 (ΔE 약 3)
+    for start_px, end_px in ((84, 134),):
+        ring = np.zeros((HEIGHT, WIDTH), bool)
+        ring[start_px:HEIGHT - start_px, start_px:WIDTH - start_px] = True
+        ring[end_px:HEIGHT - end_px, end_px:WIDTH - end_px] = False
+        image[ring] = faint_bgr
+    cv2.line(image, (0, 200), (WIDTH, 215), faint_bgr, 4)  # 위쪽을 가로지르는 접힌 자국
+    # 빽빽한 본문: 낱말 상자가 줄의 4분의 3을 채우고, 줄 높이 28px에 줄 간격 50px
+    rng = np.random.default_rng(3)
+    for row in range(420, 2000, 50):
+        x = 260
+        while x < 1540:
+            word = int(rng.integers(90, 200))
+            cv2.rectangle(image, (x, row), (x + word, row + 28), (30, 30, 30), -1)
+            x += word + 30
+    return add_scan_noise(image)
+
+
+def test_text_block_and_faint_bands_inside_paper_are_not_paper_edges(monkeypatch):
+    """종이만 있는 이미지에서는 옅은 종이 끝을 찾지 않는다: 글줄 덩어리가 시작되는 곳, 옅은 색 띠, 접힌 자국은 종이 끝이 아니다.
+
+    2026-11-13 실제 1차 01번 결과: 종이 끝 6.6mm 안쪽의 옅은 두 줄 장식 테두리(폭 4mm)가 색 계단으로 잡혔다 (그 바깥은 다시 종이 색이다).
+    글줄 덩어리의 경계는 잉크를 빼지 않고 색을 모으면 계단으로 보인다 (잡히면 본문 바깥의 빈 종이를 깎는다).
+    지키는 장치 셋(잉크 빼기, 이미지 끝부터 바탕이 이어지는지, 안쪽으로 종이가 이어지는지)을 하나씩 끄면 가짜 종이 끝이 잡히는 것도 확인한다.
+    """
+    from auto_image_editor import whole_image
+    image = make_paper_only_image()
+    assert faint_frame_of(image)[0].lines == {}
+    # (1) 잉크를 빼지 않으면 본문이 시작되는 곳이 계단으로 잡힌다
+    profile_function = whole_image.segment_color_profile
+    monkeypatch.setattr(whole_image, "segment_color_profile", lambda lab, ink: profile_function(lab, np.zeros_like(ink)))
+    assert faint_frame_of(image)[0].lines != {}
+    monkeypatch.setattr(whole_image, "segment_color_profile", profile_function)
+    # (2) 바깥을 바로 바깥 띠로만 보면(이미지 끝부터 전체를 보지 않으면) 옅은 색 띠가 끝나는 곳이 계단으로 잡힌다
+    band_function = whole_image.band_color
+    level_px = whole_image.FAINT_EDGE_LEVEL_MM * 150 / 25.4
+
+    def without_whole_outside(profile, start, end, use_median=False):
+        """이미지 끝부터 재는 호출(start 0, 중앙값)을 바로 바깥 띠 길이로 줄인다."""
+        return band_function(profile, int(end - level_px) if start == 0 and use_median else start, end, use_median)
+
+    monkeypatch.setattr(whole_image, "band_color", without_whole_outside)
+    assert faint_frame_of(image)[0].lines != {}
+    monkeypatch.setattr(whole_image, "band_color", band_function)
+    # (3) 안쪽을 더 깊이 보지 않으면 옅은 색 띠가 시작되는 곳이 계단으로 잡힌다
+    monkeypatch.setattr(whole_image, "FAINT_EDGE_DEEP_LEVEL_FACTOR", 1.0)
+    assert faint_frame_of(image)[0].lines != {}
