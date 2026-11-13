@@ -86,7 +86,7 @@
 | `auto_image_editor/second_search_model.py` | 2,123 | **2차 탐색 모델**: 곧은 변 네 개로 둘러싸인 사각형 맞추기 |
 | `auto_image_editor/search_model_choice.py` | 807 | **모델 고르기**(`choose_search_model`)와 2차 결과 뒤처리 (아래 자세히) |
 | `auto_image_editor/edge_bands.py` | 198 | 종이 끝 안쪽의 진한 띠(복사본 띠)를 종이로 남기기 |
-| `auto_image_editor/rough_edges.py` | 369 | 울퉁불퉁한 종이 끝을 따라 덮개 줄이기 |
+| `auto_image_editor/rough_edges.py` | 369 | 울퉁불퉁한 종이 끝을 따라 덮개 줄이기, 종이 끝보다 바깥에 놓인 변을 종이 끝에 맞추기 |
 | `auto_image_editor/angle_selector.py` | 104 | 기울기 기준 우선순위 |
 | `auto_image_editor/numbering_reader.py` | 450 | 넘버링 찾기·읽기(OCR), 본문 숫자와 구별하는 규칙 |
 | `auto_image_editor/content_detector.py` | 806 | 내용(잉크·그림) 영역 찾기, 작고 외딴 점·종이 끝 변색 띠 지우기 |
