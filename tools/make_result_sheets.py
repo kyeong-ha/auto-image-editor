@@ -69,9 +69,14 @@ def draw_polygon(image: np.ndarray, polygon, color, thickness: int) -> None:
     cv2.polylines(image, [np.asarray(polygon, dtype=np.int32).reshape(-1, 1, 2)], True, color, thickness)
 
 
+def read_bgr(path: Path) -> np.ndarray:
+    """이미지 파일을 BGR로 읽는다. 바이트로 읽어 풀기 때문에 Windows의 한글 경로에서도 읽힌다 (cv2.imread는 못 읽는다)."""
+    return cv2.imdecode(np.fromfile(str(path), dtype=np.uint8), cv2.IMREAD_COLOR)
+
+
 def outline_panel(row: dict, width: int, height: int) -> np.ndarray:
     """1열: 원본 위에 찾은 문서 외곽(초록)"""
-    image = cv2.imread(str(in_dir / row["file"]))
+    image = read_bgr(in_dir / row["file"])
     thickness = max(3, round(2.6 * max(image.shape[:2]) / 470))  # 칸에 줄였을 때 약 2.6픽셀로 보이게
     draw_polygon(image, row.get("paper_quad"), GREEN, thickness)
     return fit(image, width, height)
@@ -79,7 +84,7 @@ def outline_panel(row: dict, width: int, height: int) -> np.ndarray:
 
 def crop_line_panel(row: dict, width: int, height: int) -> np.ndarray:
     """2열: 원본 위에 자르기선(파랑)과 넘버링 상자(주황)"""
-    image = cv2.imread(str(in_dir / row["file"]))
+    image = read_bgr(in_dir / row["file"])
     thickness = max(3, round(2.6 * max(image.shape[:2]) / 470))  # 칸에 줄였을 때 약 2.6픽셀로 보이게
     draw_polygon(image, row.get("crop_polygon"), BLUE, thickness)
     draw_polygon(image, row.get("numbering_polygon"), ORANGE, thickness)
@@ -92,7 +97,7 @@ def result_panel(row: dict, width: int, height: int) -> np.ndarray:
     # CASE: 결과 파일이 없음 (오류)
     if not path.exists():
         return np.full((height, width, 3), BACKGROUND_BGR, np.uint8)
-    return fit(cv2.imread(str(path)), width, height)
+    return fit(read_bgr(path), width, height)
 
 
 def to_pil(image: np.ndarray) -> Image.Image:

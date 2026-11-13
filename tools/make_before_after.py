@@ -18,7 +18,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from auto_image_editor.batch_runner import review_lines
-from auto_image_editor.image_io import read_image
+from auto_image_editor.image_io import read_image, save_jpeg_preview
 from auto_image_editor.numbering_reader import NumberingReader
 from auto_image_editor.pipeline import process_loaded
 from auto_image_editor.review_image import load_font, make_review_image
@@ -91,7 +91,7 @@ def main() -> None:
     for stem, title in SHOWCASE:
         comparison = make_comparison(Path(args.data) / f"{stem}.jpg", title, reader, settings)
         target = out_dir / f"before_after_{stem}.jpg"
-        cv2.imwrite(str(target), comparison, [cv2.IMWRITE_JPEG_QUALITY, 82])
+        save_jpeg_preview(target, comparison, 82)
         print(target.name, flush=True)
 
 

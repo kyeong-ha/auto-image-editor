@@ -6,7 +6,6 @@
 import json, sys
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-import cv2
 import numpy as np
 
 
@@ -14,7 +13,7 @@ def run_one(args):
     """한 장 처리"""
     path_text, out_dir = args
     from auto_image_editor import pipeline
-    from auto_image_editor.image_io import read_image
+    from auto_image_editor.image_io import read_image, save_jpeg_preview
     from auto_image_editor.settings import Settings
     from auto_image_editor.numbering_reader import NumberingReader
     global _reader
@@ -29,7 +28,7 @@ def run_one(args):
         return {"file": path.name, "status": "예외", "reasons": [str(error)[:120]], "notes": []}
     # CASE: 결과 이미지가 있음 → 저장
     if result.output_bgr is not None:
-        cv2.imwrite(str(Path(out_dir) / "결과" / path.name), result.output_bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        save_jpeg_preview(Path(out_dir) / "결과" / path.name, result.output_bgr, 92)
     def points(key):
         value = result.geometry.get(key)
         return None if value is None else np.asarray(value, dtype=float).round(1).tolist()

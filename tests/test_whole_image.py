@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 import pytest
 
-from auto_image_editor.image_io import read_image
+from auto_image_editor.image_io import read_image, save_jpeg_preview
 from auto_image_editor.numbering_reader import NumberingReader
 from auto_image_editor.pipeline import ScaleMapping, make_work_image, process_loaded, run_first_search
 from auto_image_editor.settings import STATUS_REVIEW, Settings
@@ -74,7 +74,7 @@ def test_whole_image_result_is_cut_at_copy_frame(tmp_path):
     테두리가 없는 오른쪽은 이미지 끝 그대로다. 참고에 '이미지 전체'와 테두리에 맞춰 자른 변이 적힌다.
     """
     path = tmp_path / "복사본.jpg"
-    cv2.imwrite(str(path), make_copy_like_image(), [cv2.IMWRITE_JPEG_QUALITY, 92])
+    save_jpeg_preview(path, make_copy_like_image(), 92)
     result = process_loaded(read_image(path, 300), Settings(), NumberingReader(), path)
     assert not any("이미지 전체" in reason or "여백" in reason or "테두리 선" in reason for reason in result.reasons), result.reasons
     note = next(n for n in result.notes if "이미지 전체를 문서로 봄" in n)
@@ -118,7 +118,7 @@ def test_small_footer_outside_frame_is_found_by_reading(tmp_path):
     cv2.putText(image, "NOTICE-1111-22222-33333-44444", (300, 2372), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 1, cv2.LINE_AA)
     assert "bottom" in copy_frame_of(image)[0].lines  # 읽지 않으면 바닥글을 놓쳐 아래를 자른다
     path = tmp_path / "바닥글.jpg"
-    cv2.imwrite(str(path), image, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    save_jpeg_preview(path, image, 92)
     result = process_loaded(read_image(path, 300), Settings(), NumberingReader(), path)
     note = next(n for n in result.notes if "이미지 전체를 문서로 봄" in n)
     cut_text, _, kept_text = note.partition("자르지 않고 남김")
@@ -296,7 +296,7 @@ def test_faint_frame_is_cut_but_sent_to_review(tmp_path, monkeypatch):
 
     monkeypatch.setattr(pipeline, "document_fills_image", lambda *arguments: (True, "시험"))
     path = tmp_path / "옅은테두리.jpg"
-    cv2.imwrite(str(path), make_framed_copy(frame_bgr=(205, 205, 205)), [cv2.IMWRITE_JPEG_QUALITY, 92])
+    save_jpeg_preview(path, make_framed_copy(frame_bgr=(205, 205, 205)), 92)
     result = process_loaded(read_image(path, 300), Settings(), NumberingReader(), path)
     assert result.status == STATUS_REVIEW
     assert any("테두리가 옅어" in reason for reason in result.reasons), result.reasons
@@ -309,7 +309,7 @@ def test_tilted_copy_keeps_text_angle_and_is_cut_at_frame(tmp_path):
     matrix = cv2.getRotationMatrix2D((WIDTH / 2, HEIGHT / 2), -1.5, 1.0)  # 시계 방향 1.5° (종이 기울기 +1.5°)
     tilted = cv2.warpAffine(image, matrix, (WIDTH, HEIGHT), flags=cv2.INTER_LINEAR, borderValue=(255, 255, 255))
     path = tmp_path / "기운복사본.jpg"
-    cv2.imwrite(str(path), tilted, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    save_jpeg_preview(path, tilted, 92)
     result = process_loaded(read_image(path, 300), Settings(), NumberingReader(), path)
     note = next(n for n in result.notes if "이미지 전체를 문서로 봄" in n)
     assert "테두리에 맞춰 바깥 여백을 잘라냄" in note and "위" in note and "왼쪽" in note and "아래" in note, note
