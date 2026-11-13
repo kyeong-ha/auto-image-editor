@@ -200,6 +200,41 @@ READABLE_TEXT_MIN_SCORE = 0.8
 READABLE_TEXT_MIN_SCORE_LONG = 0.6
 READABLE_TEXT_LONG_LENGTH = 3
 
+# ---- 옅은 종이 끝 (색 계단) ----
+# 종이와 바탕 색이 거의 같으면(ΔE 2~4) 종이 끝은 픽셀 하나로는 잡음에 묻혀 '여백이 아닌 것'(ΔE 12)으로 잡히지 않는다. 변을 따라
+# 여러 픽셀의 색을 모으면 잡음은 줄고 계단은 남는다 (2026-11-13 합성 미농지 33번: 위 ΔE 3.0·오른쪽 2.4의 계단이 잡음의 11~24배.
+# 사용자가 "바탕이 남은 채 완료로 나가는 것을 다룰 방법"을 물어 넣음). 변을 이 길이(mm)의 구간으로 나눠 구간마다 깊이별 색을 잰다
+# (구간마다 따로 재므로 종이 끝이 이미지 변과 나란하지 않아도 되고, 종이 끝이 구간들에 걸쳐 곧게 이어지는지도 볼 수 있다)
+FAINT_EDGE_SEGMENT_MM = 15.0
+FAINT_EDGE_MIN_SEGMENTS = 6
+# 깊이별 색은 잉크(여백과 ΔE 12 넘게 다른 것)와 그 둘레 이만큼(mm)을 뺀 픽셀의 중앙값이다. 잉크를 빼지 않으면 글줄 덩어리가
+# 시작되는 곳이 '조금 어두워지는 계단'(ΔE 1~2)으로 잡혀 본문 바깥의 빈 종이를 깎는다. 남은 픽셀이 이 비율에 못 미치는 깊이는 재지 않는다
+FAINT_EDGE_INK_GROW_MM = 0.7
+FAINT_EDGE_MIN_CLEAN_RATIO = 0.3
+# 계단 = 그 깊이의 안쪽·바깥쪽 띠(이 폭 mm, 경계에서 이 거리 mm 띄움)의 색 차이. 이 값(ΔE)과 그 구간 계단 크기 중앙값의 이 배수 중
+# 큰 쪽을 넘어야 한다
+FAINT_EDGE_BAND_MM = 1.0
+FAINT_EDGE_BAND_GAP_MM = 0.3
+FAINT_EDGE_MIN_STEP = 1.5
+FAINT_EDGE_NOISE_FACTOR = 5.0
+# 계단은 색이 바뀐 채로 이어져야 한다 (종이와 바탕): 경계에서 1mm 띄운 안쪽·바깥쪽 이 폭(mm)의 색(깊이별 색의 중앙값) 차이가 계단 크기의
+# 이 비율 이상이고 방향이 같아야 한다. 접힌 자국·괘선·옅은 그림자 선처럼 잠깐 어두워졌다 돌아오는 것은 종이 안에도 있으므로 쓰지 않는다.
+# 평균이 아니라 중앙값으로 재야 옅은 두 줄 테두리(인쇄된 장식 테두리)의 둘째 줄이 '바뀐 채로 이어지는 색'처럼 보이지 않는다
+# (2026-11-13 실제 1차 01번 결과: 종이 끝 6.6mm 안쪽의 옅은 두 줄 테두리가 네 변 모두 계단으로 잡혔다)
+# 바깥쪽은 이미지 끝부터 계단까지 전체의 색으로도 한 번 더 본다: 바탕은 이미지 끝에서 종이 끝까지 이어져 있어야 한다
+# (폭 4mm의 두 줄 테두리는 바로 바깥 5mm의 절반을 넘게 차지해 '바뀐 색'처럼 보이지만, 그 바깥은 다시 종이 색이다)
+# 안쪽도 같은 까닭으로 이 배수만큼 더 깊은 띠로 한 번 더 본다: 종이는 계단 안쪽으로 계속 이어져 있어야 한다 (옅은 색 띠가 시작되는 곳이 아니다)
+FAINT_EDGE_LEVEL_MM = 5.0
+FAINT_EDGE_LEVEL_RATIO = 0.5
+FAINT_EDGE_DEEP_LEVEL_FACTOR = 2.0
+# 계단이 곧은 직선 위에 놓인 구간이 이 비율 이상이어야 종이 끝이다 (진한 테두리의 0.5보다 엄격하게)
+FAINT_EDGE_MIN_SPAN_RATIO = 0.7
+# 찾는 범위: 이미지 크기의 이 비율과 이 길이(mm) 중 작은 쪽 (진한 테두리의 20mm보다 깊이 본다: 종이가 스캐너 판보다 작으면 바탕이 넓게 남는다)
+FAINT_EDGE_ZONE_RATIO = 0.2
+FAINT_EDGE_ZONE_MAX_MM = 60.0
+# 계단이 이미지 끝에서 이보다(mm) 얕으면 바깥쪽 색이 이어지는지 잴 자리가 없어 쓰지 않는다 (1mm 띄우고 FAINT_EDGE_LEVEL_MM의 절반)
+FAINT_EDGE_MIN_DEPTH_MM = 3.5
+
 # ---- 보통 문서의 검산 ----
 # 종이 끝을 찾은 보통 문서에서도 변마다 바깥 여백이 끝나는 곳을 따로 재어, 찾은 종이의 끝(종이 마스크)과 이만큼(mm) 넘게 다르면 검수로 보낸다.
 # 서로 다른 방법 둘이 같은 자리를 가리키면 믿을 만하고, 다르면 둘 중 하나가 틀렸거나 그림자·겹친 종이 같은 것이 있다.
@@ -256,6 +291,7 @@ class FrameSideCandidate:
     not_margin: np.ndarray  # 여백이 아닌 것 (참·거짓. 여백 기준으로 가장 민감하게 본 것)
     long_pieces: np.ndarray  # 그중 변 방향으로 길게 이어진 덩어리 (참·거짓)
     frame_pieces: np.ndarray  # 그중 테두리 직선 위의 줄이 속한 덩어리 (참·거짓)
+    is_color_step: bool = False  # 옅은 종이 끝(색 계단)으로 찾은 후보인지 (자르되 검수필요로 보낸다)
 
     def depth_at(self, position: float) -> float:
         """변 방향 위치에서 테두리가 시작되는 깊이 (px)."""
@@ -303,6 +339,21 @@ def oriented_to_side(mask: np.ndarray, side: str) -> np.ndarray:
         return mask.T
     # CASE 4: 오른쪽 변 → 전치 뒤 뒤집기
     return mask.T[::-1, :]
+
+
+def oriented_lab_to_side(lab: np.ndarray, side: str) -> np.ndarray:
+    """색 이미지(높이, 너비, 3)를 돌려 그 변이 0번 행(위)이 되게 한다 (oriented_to_side의 색 이미지판). 복사하지 않는다."""
+    # CASE 1: 위 변 → 그대로
+    if side == "top":
+        return lab
+    # CASE 2: 아래 변 → 위아래 뒤집기
+    if side == "bottom":
+        return lab[::-1]
+    # CASE 3: 왼쪽 변 → 행과 열 바꾸기
+    if side == "left":
+        return lab.transpose(1, 0, 2)
+    # CASE 4: 오른쪽 변 → 행과 열을 바꾼 뒤 뒤집기
+    return lab.transpose(1, 0, 2)[::-1]
 
 
 def first_run_profile(side_mask: np.ndarray, zone_px: int) -> tuple:
@@ -465,6 +516,132 @@ def frame_side_candidate(side_difference: np.ndarray, threshold: float, px_per_m
     )
 
 
+def segment_color_profile(segment_lab: np.ndarray, segment_ink: np.ndarray) -> np.ndarray:
+    """한 구간에서 깊이마다 잉크가 아닌 픽셀의 색(Lab 중앙값)을 잰다. 모양 (깊이 수, 3). 잉크가 아닌 픽셀이 적은 깊이는 NaN."""
+    clean = np.where(segment_ink[..., None], np.nan, segment_lab.astype(np.float64))
+    enough = (~segment_ink).mean(axis=1) >= FAINT_EDGE_MIN_CLEAN_RATIO
+    profile = np.full((segment_lab.shape[0], 3), np.nan)
+    # CASE: 잴 수 있는 깊이가 있음 → 그 깊이들만 중앙값을 낸다
+    if enough.any():
+        profile[enough] = np.nanmedian(clean[enough], axis=1)
+    return profile
+
+
+def band_color(profile: np.ndarray, start: int, end: int, use_median: bool = False) -> np.ndarray:
+    """깊이 start 이상 end 미만 띠의 색 (Lab 평균, use_median이면 중앙값). 잴 수 있는 깊이가 띠의 절반에 못 미치면 NaN."""
+    band = profile[max(0, start):max(0, end)]
+    measured = np.isfinite(band[:, 0])
+    # CASE: 띠가 비었거나 잰 깊이가 절반에 못 미침
+    if len(band) == 0 or measured.sum() < 0.5 * (end - start):
+        return np.full(3, np.nan)
+    return np.median(band[measured], axis=0) if use_median else band[measured].mean(axis=0)
+
+
+def color_steps_in_segment(profile: np.ndarray, px_per_mm: float) -> list:
+    """한 구간의 깊이별 색에서 색 계단(색이 바뀐 채로 이어지는 곳)을 찾는다. 돌려주는 값: [(깊이 px, 색이 바뀐 방향·크기(Lab 벡터)), …]"""
+    band = max(2, int(round(FAINT_EDGE_BAND_MM * px_per_mm)))
+    gap = max(1, int(round(FAINT_EDGE_BAND_GAP_MM * px_per_mm)))
+    far = max(1, int(round(px_per_mm)))
+    level = max(band, int(round(FAINT_EDGE_LEVEL_MM * px_per_mm)))
+    first = max(gap + band, int(round(FAINT_EDGE_MIN_DEPTH_MM * px_per_mm)))
+    depths = np.arange(first, len(profile) - gap - band)
+    changes = np.array([band_color(profile, depth + gap, depth + gap + band) - band_color(profile, depth - gap - band, depth - gap)
+                        for depth in depths]).reshape(-1, 3)
+    sizes = np.linalg.norm(changes, axis=1)
+    measured = np.isfinite(sizes)
+    # CASE: 이 구간에서는 잴 수 있는 깊이가 거의 없음 (잉크로 덮인 구간)
+    if measured.sum() < 10:
+        return []
+    threshold = max(FAINT_EDGE_MIN_STEP, FAINT_EDGE_NOISE_FACTOR * float(np.median(sizes[measured])))
+    sizes = np.where(measured, sizes, 0.0)
+    steps = []
+    for index in np.argsort(sizes)[::-1]:
+        # CASE: 남은 것은 모두 기준보다 작음
+        if sizes[index] < threshold:
+            break
+        depth = int(depths[index])
+        # CASE: 이미 고른 계단에서 띠 폭 안 (같은 계단의 어깨) → 건너뜀
+        if any(abs(depth - chosen) <= band + gap for chosen, _ in steps):
+            continue
+        # 견줄 색: 바로 안쪽·바로 바깥 띠, 이미지 끝부터 계단까지 전체(바탕이 이어지는지), 더 깊은 안쪽 띠(종이가 이어지는지)
+        inside = band_color(profile, depth + far, depth + far + level, use_median=True)
+        deep_inside = band_color(profile, depth + far, depth + far + int(round(FAINT_EDGE_DEEP_LEVEL_FACTOR * level)), use_median=True)
+        outside = band_color(profile, depth - far - level, depth - far, use_median=True)
+        whole_outside = band_color(profile, 0, depth - far, use_median=True)
+
+        def stays_changed(inner_color: np.ndarray, outer_color: np.ndarray) -> bool:
+            """안쪽 색이 바깥쪽 색과 계단만큼(크기의 절반 이상, 같은 방향으로) 다른지."""
+            level_change = inner_color - outer_color
+            return bool(np.isfinite(level_change[0]) and np.linalg.norm(level_change) >= FAINT_EDGE_LEVEL_RATIO * sizes[index]
+                        and float(level_change @ changes[index]) > 0.5 * np.linalg.norm(level_change) * sizes[index])
+
+        # CASE: 색이 바뀐 채로 이어지지 않음 (잠깐 어두워졌다 돌아오는 선·자국·두 줄 테두리·옅은 색 띠) → 계단이 아니다
+        if not (stays_changed(inside, outside) and stays_changed(inside, whole_outside) and stays_changed(deep_inside, whole_outside)):
+            continue
+        steps.append((depth, changes[index]))
+    return steps
+
+
+def faint_edge_candidate(side_lab: np.ndarray, side_difference: np.ndarray, threshold: float, px_per_mm: float) -> FrameSideCandidate | None:
+    """한 변에서 옅은 종이 끝을 찾는다: 색이 조금 바뀐 채로 이어지는 계단이 변을 따라 곧게 놓였는지.
+
+    side_lab은 그 변이 위가 되게 돌린 Lab 이미지 (행 = 변에서의 깊이, 열 = 변 방향 위치), side_difference·threshold는 margin_difference의 값.
+    변을 구간으로 나눠 구간마다 색 계단을 찾고, 여러 구간의 계단이 한 직선 위에 놓이면 그 직선이 종이 끝이다. 없으면 None.
+    """
+    across, along = side_difference.shape
+    zone_px = int(min(FAINT_EDGE_ZONE_RATIO * across, FAINT_EDGE_ZONE_MAX_MM * px_per_mm))
+    segment_count = int(round(along / (FAINT_EDGE_SEGMENT_MM * px_per_mm)))
+    # CASE: 변이 짧아 구간을 충분히 나눌 수 없음
+    if segment_count < FAINT_EDGE_MIN_SEGMENTS:
+        return None
+    not_margin = side_difference > threshold
+    grow = max(1, int(round(FAINT_EDGE_INK_GROW_MM * px_per_mm)))
+    ink = cv2.dilate(np.ascontiguousarray(not_margin[:zone_px].astype(np.uint8)), np.ones((2 * grow + 1, 2 * grow + 1), np.uint8)) > 0
+    bounds = np.linspace(0, along, segment_count + 1).astype(int)
+    centers = (bounds[:-1] + bounds[1:]) / 2.0
+    points = []  # (구간 번호, 깊이, 색이 바뀐 방향)
+    for index in range(segment_count):
+        profile = segment_color_profile(side_lab[:zone_px, bounds[index]:bounds[index + 1]], ink[:, bounds[index]:bounds[index + 1]])
+        points += [(index, depth, change) for depth, change in color_steps_in_segment(profile, px_per_mm)]
+    # CASE: 계단이 있는 구간이 모자람
+    if len({index for index, _, _ in points}) < FAINT_EDGE_MIN_SPAN_RATIO * segment_count:
+        return None
+    segment_of = np.array([index for index, _, _ in points])
+    depths = np.array([depth for _, depth, _ in points], dtype=np.float64)
+    changes = np.array([change for _, _, change in points])
+    positions = centers[segment_of]
+    tolerance = FRAME_LINE_TOLERANCE_MM * px_per_mm
+    max_slope = float(np.tan(np.radians(FRAME_MAX_TILT_DEG)))
+    best_count, best_tilt, best_depth, on_line = 0, 0.0, 0.0, np.zeros(len(points), dtype=bool)
+    for slope in np.linspace(-max_slope, max_slope, 121):
+        residuals = depths - slope * positions
+        for anchor in residuals:
+            near = np.abs(residuals - anchor) <= tolerance
+            count = len(set(segment_of[near]))
+            middle_depth = float(anchor + slope * along / 2.0)
+            # CASE: 더 많은 구간이 놓임 (같으면 덜 기운 직선, 그것도 같으면 더 얕은 직선: 종이 끝은 바깥에서 처음 만나는 계단이다)
+            if (count, -abs(slope), -middle_depth) > (best_count, -best_tilt, -best_depth):
+                best_count, best_tilt, best_depth, on_line = count, abs(float(slope)), middle_depth, near
+    # 색이 바뀐 방향이 다른 계단(우연히 직선 가까이에 놓인 다른 것)은 뺀다
+    typical = np.median(changes[on_line], axis=0)
+    same_direction = (changes @ typical) > 0.5 * np.linalg.norm(changes, axis=1) * np.linalg.norm(typical)
+    on_line = on_line & same_direction
+    supporting = sorted(set(segment_of[on_line]))
+    # CASE: 직선 위에 놓인 구간이 모자람 → 종이 끝이 아니다
+    if len(supporting) < FAINT_EDGE_MIN_SPAN_RATIO * segment_count:
+        return None
+    slope, offset = (float(value) for value in np.polyfit(positions[on_line], depths[on_line], 1))
+    covered = np.zeros(along, dtype=bool)
+    for index in supporting:
+        covered[bounds[index]:bounds[index + 1]] = True
+    empty = np.zeros(side_difference.shape, dtype=bool)
+    return FrameSideCandidate(
+        offset=offset, slope=slope, on_line=covered, span_ratio=len(supporting) / segment_count,
+        mark_thickness_px=float("inf"), difference=float(np.median(np.linalg.norm(changes[on_line], axis=1))),
+        not_margin=not_margin, long_pieces=empty, frame_pieces=empty, is_color_step=True,
+    )
+
+
 # 변마다 그 변의 처음 쪽·끝 쪽에서 만나는 이웃 변 (위·아래 변은 위치가 x, 왼쪽·오른쪽 변은 위치가 y)
 SIDE_NEIGHBORS = {"top": ("left", "right"), "bottom": ("left", "right"), "left": ("top", "bottom"), "right": ("top", "bottom")}
 
@@ -534,22 +711,27 @@ def is_readable_text(text: str | None, score: float) -> bool:
     return letters >= READABLE_TEXT_LONG_LENGTH and score >= READABLE_TEXT_MIN_SCORE_LONG
 
 
-def find_margin_frame(detection: PaperDetection, work_bgr: np.ndarray, px_per_mm: float, read_text_boxes=None) -> MarginFrame:
+def find_margin_frame(detection: PaperDetection, work_bgr: np.ndarray, px_per_mm: float, read_text_boxes=None,
+                      find_faint_edges: bool = False) -> MarginFrame:
     """변마다 바깥 여백이 끝나는 곳(테두리)을 찾는다.
 
     여백 = 이미지 끝에 닿아 있는 고른 바탕 (색은 변마다 잰다). 테두리 = 여백과 뚜렷이 다른 것이 변을 따라 길게 이어지며 처음 나타나는 곳
     (검은 복사 테두리, 옅은 그림자 선, 색 선, 다른 색 바탕의 시작). 테두리가 시작되는 곳이 그 변의 종이 끝이다.
     테두리 바깥에 글자가 있으면 그 변은 자르지 않는다 (사용자 결정 2026-11-12).
     read_text_boxes(변, 깊이 px) → [(글자가 시작하는 깊이 px, 변 방향 위치 px), …] 를 주면 테두리 바깥·테두리 위의 글자를 OCR로도 확인한다.
+    find_faint_edges: True면 테두리를 찾지 못한 변에서 옅은 종이 끝(색 계단, faint_edge_candidate)도 찾는다. 그렇게 찾은 변은
+        자르되 faint_sides에 넣어 검수필요로 보낸다 (종이 끝이 보이지 않는 '이미지 전체' 문서에서만 쓴다. 사용자 결정 2026-11-13)
     """
     lab = detection.corrected_lab(work_bgr)
     height, width = lab.shape[:2]
     candidates = {}
+    measures = {}
     for side in SIDES:
         measured = margin_difference(lab, side, px_per_mm)
         # CASE: 이 변에는 고른 여백이 없음 → 이미지 끝 그대로
         if measured is None:
             continue
+        measures[side] = measured
         candidate = frame_side_candidate(measured[0], measured[1], px_per_mm)
         # CASE: 여백이 끝나는 곧은 줄이 있음 → 후보로 둔다
         if candidate is not None:
@@ -561,6 +743,17 @@ def find_margin_frame(detection: PaperDetection, work_bgr: np.ndarray, px_per_mm
         if side not in accepted and candidate.span_ratio >= FRAME_MIN_SPAN_RATIO_AT_CORNER
         and meets_neighbor_at_corner(side, candidates, accepted, (height, width), px_per_mm)
     }
+    # CASE: 옅은 종이 끝도 찾음 → 테두리가 없는 변에서 색 계단을 찾아, 있으면 그 변의 테두리로 받아들인다
+    if find_faint_edges:
+        for side, (side_difference, threshold) in measures.items():
+            # CASE: 이미 테두리를 찾은 변 → 그대로
+            if side in accepted or side in joined:
+                continue
+            faint = faint_edge_candidate(oriented_lab_to_side(lab, side), side_difference, threshold, px_per_mm)
+            # CASE: 이 변에 옅은 종이 끝이 있음 → 테두리로 받아들인다
+            if faint is not None:
+                candidates[side] = faint
+                accepted.add(side)
     gap = OUTSIDE_FRAME_GAP_MM * px_per_mm
     lines, skipped, depths_mm, faint_sides, lone_sides = {}, {}, {}, [], []
     outside_mask = np.zeros((height, width), np.uint8)
@@ -592,8 +785,8 @@ def find_margin_frame(detection: PaperDetection, work_bgr: np.ndarray, px_per_mm
                 continue
         lines[side] = (float(candidate.offset), float(candidate.slope))
         depths_mm[side] = float(max(0.0, line_depth.mean()) / px_per_mm)
-        # CASE: 테두리가 옅음 → 자르되 검수로 보낸다
-        if candidate.difference < FRAME_STRONG_DIFFERENCE:
+        # CASE: 테두리가 옅거나 옅은 종이 끝(색 계단)으로 찾았음 → 자르되 검수로 보낸다
+        if candidate.difference < FRAME_STRONG_DIFFERENCE or candidate.is_color_step:
             faint_sides.append(side)
         # CASE: 다른 변의 테두리와 모서리에서 이어지지 않음 (한 변에만 따로 있는 줄) → 자르되 검수로 보낸다
         # (복사 테두리는 원본의 모서리를 따라 ㄱ·ㄷ·ㅁ 꼴로 이어진다. 따로 있는 줄은 글줄·괘선일 수도 있다)

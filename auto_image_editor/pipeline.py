@@ -709,12 +709,14 @@ def process_loaded(loaded: LoadedImage, settings: Settings, reader: NumberingRea
     # CASE 1: 이미지 전체가 문서 → 네 변은 이미지 끝. 변이 없으므로 종이 끝 다듬기는 하지 않는다.
     # 변마다 바깥 여백이 끝나는 곳(테두리: 여백과 뚜렷이 다른 것이 변을 따라 길게 처음 나타나는 곳. 검은 복사 테두리, 옅은 그림자 선,
     # 색 선, 다른 색 바탕)을 종이 끝으로 보아 바깥 여백만 잘라 내고 (테두리 바깥에 글자가 있으면 그 변은 자르지 않는다),
+    # 테두리가 없는 변에서는 옅은 종이 끝(종이와 바탕 색이 조금 다른 계단)도 찾아 거기서 자르되 검수필요로 보낸다 (사용자 결정 2026-11-13),
     # 기울기는 글줄로 재서 바로 세운다 (사용자 결정 2026-11-12, 요구사항 R1-8)
     if whole_image:
         detection = whole_image_detection(detection, work_bgr, work_px_per_mm, whole_image_detail)
         margin_frame = find_margin_frame(
             detection, work_bgr, work_px_per_mm,
             lambda side, depth_px: readable_text_boxes(reader, full_bgr, mapping, side, depth_px, work_px_per_mm),
+            find_faint_edges=True,
         )
         # 글줄 기울기는 테두리 안쪽의 글자로 잰다 (테두리 바깥과 테두리 자국은 뺀다. 테두리는 글줄과 다른 각도로 놓일 수 있다)
         not_text = cv2.bitwise_or(margin_frame.outside_mask, margin_frame.mark_mask)
