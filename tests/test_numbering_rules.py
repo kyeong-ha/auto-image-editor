@@ -152,7 +152,7 @@ def draw_stamp(digits: str, smudge_at: int | None = None, faint: bool = False) -
 
 
 def test_smudge_read_as_digit_is_detected():
-    """또렷한 도장에서 한 글자 칸만 잉크가 흩어져 있으면 뭉개진 자국을 숫자로 읽은 것일 수 있다 (추가 세트 11번: '3579' 앞 자국 → '13579')."""
+    """또렷한 도장에서 한 글자 칸만 잉크가 흩어져 있으면 뭉개진 자국을 숫자로 읽은 것일 수 있다 (네 자리 넘버링 앞의 자국이 '1'로 읽혀 다섯 자리가 되는 경우. 숫자는 지어낸 값)."""
     from auto_image_editor.numbering_reader import has_smudged_character
 
     def whole_box(image: np.ndarray) -> np.ndarray:

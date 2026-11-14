@@ -260,7 +260,7 @@ class SampleOptions:
     text_tint: str = ""  # 본문 글자 색: ""(검정·회색) / blue(파란 펜 원고)
     resolution_loss_dpi: int = 0  # 이 해상도로 줄였다가 다시 키워 흐리게 (인터넷 저해상도 이미지처럼. 0이면 없음, 정답 좌표는 그대로)
     postit_tab: bool = False  # 포스트잇을 작은 분류 표시 크기(15~30 × 30~40mm)로, 대부분 종이 밖으로 튀어나오게 붙임 (postit과 함께)
-    postit_label: bool = False  # 포스트잇에 "Ab-7" 같은 분류 표시를 펜으로 씀 (종이 밖으로 튀어나온 쪽에. 문서 내용이 아니다)
+    postit_label: bool = False  # 포스트잇에 "Ab-7" 같은 분류 표시(지어낸 글자)를 펜으로 씀 (종이 밖으로 튀어나온 쪽에. 문서 내용이 아니다)
 
 
 @dataclass
@@ -2370,7 +2370,7 @@ def add_glass_specks(scan: np.ndarray, rng: random.Random) -> None:
 
 
 def draw_postit_label(scan: np.ndarray, postit_alpha: np.ndarray, center: np.ndarray, turn_deg: float, rng: random.Random) -> np.ndarray:
-    """포스트잇 위에 "Ab-7" 같은 분류 표시를 펜으로 쓴다 (글씨는 포스트잇 밖으로 나가지 않는다).
+    """포스트잇 위에 "Ab-7" 같은 분류 표시(지어낸 글자)를 펜으로 쓴다 (글씨는 포스트잇 밖으로 나가지 않는다).
 
     center: 글씨 가운데 (스캔 좌표), turn_deg: 글씨를 돌릴 각도 (변 옆 포스트잇은 세로로 쓴다)
     """
@@ -3362,7 +3362,7 @@ def random_real_like_options(index: int, rng: random.Random) -> SampleOptions:
         options.content_style, options.red_seals, options.stamp_scale = "sparse", 2, "small"
         options.resolution_loss_dpi = rng.randint(100, 130)
     options.stamp_ink = rng.choice(["black", "black", "red", "blue"])
-    # CASE: 실제 스캔처럼 분류 표시(Ab-7 등)를 쓴 작은 포스트잇을 종이 끝에 붙인 장면 (2026-11-08 두 번째 실제 스캔 11장 중 10장)
+    # CASE: 실제 스캔처럼 분류 표시를 쓴 작은 포스트잇을 종이 끝에 붙인 장면 (2026-11-08 두 번째 실제 스캔 11장 중 10장)
     if kind in ("blue_manuscript", "hanji_calligraphy", "red_ruled_letter", "torn_newspaper", "exam_sheet"):
         options.postit, options.postit_tab, options.postit_label = True, True, True
     options.low_contrast = color_distance_lab(PAPER_COLORS[options.paper_color_name], BACKGROUND_COLORS[options.background_color_name]) < 20

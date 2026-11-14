@@ -258,7 +258,7 @@ def test_red_ruled_frame_taken_as_paper_edge_goes_to_review(tmp_path, reader):
 
 
 def test_handwriting_on_post_it_tab_does_not_widen_crop(tmp_path, reader):
-    """종이 끝을 넘어 붙은 작은 포스트잇의 분류 표시 손글씨(Ab-7 등)는 문서 내용이 아니라, 자르기를 종이 밖으로 넓히지 않는다 (요구사항 R1-4)."""
+    """종이 끝을 넘어 붙은 작은 포스트잇의 분류 표시 손글씨는 문서 내용이 아니라, 자르기를 종이 밖으로 넓히지 않는다 (요구사항 R1-4)."""
     seed = 932 * 100000 + 30
     options = random_real_like_options(30, random.Random(seed))
     image, truth = generate_sample(options, seed)
