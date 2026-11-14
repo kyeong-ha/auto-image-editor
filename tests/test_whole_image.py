@@ -115,7 +115,7 @@ def test_small_footer_outside_frame_is_found_by_reading(tmp_path):
     """테두리 바깥의 작고 가는 바닥글은 한 자 한 자가 1mm²에 못 미쳐 잉크 덩어리로는 토너 점과 가를 수 없다 → OCR로 읽어 확인해 그 변을 남긴다."""
     image = make_copy_like_image()
     # 아래 띠(테두리, y 2250~2340) 밑에 가는 획으로 찍힌 바닥글 (글자 높이 약 1.5mm)
-    cv2.putText(image, "POLICE-2015-19612-00573-14906", (300, 2372), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 1, cv2.LINE_AA)
+    cv2.putText(image, "NOTICE-2015-13572-12345-13572", (300, 2372), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 1, cv2.LINE_AA)
     assert "bottom" in copy_frame_of(image)[0].lines  # 읽지 않으면 바닥글을 놓쳐 아래를 자른다
     path = tmp_path / "바닥글.jpg"
     save_jpeg_preview(path, image, 92)
@@ -135,7 +135,7 @@ def test_readable_text_rule():
     """OCR이 읽은 것을 글자로 볼지: 또렷한 글자는 한 글자도, 세 글자 이상은 조금 낮은 확신도도 글자다. 기호·토너 얼룩은 아니다."""
     from auto_image_editor.whole_image import is_readable_text
 
-    assert is_readable_text("POLICE-2015-19612-00573-14906", 1.0)
+    assert is_readable_text("NOTICE-2015-13572-12345-13572", 1.0)
     assert is_readable_text("1", 0.95)             # 쪽 번호 같은 한 글자
     assert is_readable_text("수신: 경찰서장", 0.65)   # 세 글자 이상이면 조금 낮아도 글자
     assert not is_readable_text("21", 0.54)        # 토너 줄이 숫자처럼 읽힌 것 (신규 세트 01번 왼쪽)
@@ -168,7 +168,7 @@ def make_framed_copy(top_line_start: float = 0.0, top_line_end: float = 1.0, top
     smear = np.array([[FRAME_LEFT + 40, 210], [FRAME_RIGHT - 20, 330], [FRAME_RIGHT - 20, 480], [900, 400], [FRAME_LEFT + 40, 290]])
     cv2.fillPoly(image, [smear], (0, 0, 0))
     cv2.rectangle(image, (245, 2080), (1640, 2200), (0, 0, 0), -1)
-    cv2.putText(image, "POLICE-2015-19612-00573-14906", (250, 2232), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 2, cv2.LINE_AA)
+    cv2.putText(image, "NOTICE-2015-13572-12345-13572", (250, 2232), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 2, cv2.LINE_AA)
     draw_text_lines(image, 330, range(620, 1900, 75))
     # 종이·여백 색을 입힌다 (흰색 → paper_bgr, 검정은 그대로)
     image = (image.astype(np.float32) * (np.array(paper_bgr, np.float32) / 255.0)).astype(np.uint8)
