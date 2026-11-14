@@ -30,7 +30,7 @@ import numpy as np
 
 from auto_image_editor.crop_planner import plan_crop_at_angle
 from auto_image_editor.geometry import invert_affine, transform_points
-from auto_image_editor.image_io import read_image
+from auto_image_editor.image_io import read_image, save_jpeg_preview
 from auto_image_editor.numbering_reader import NumberingReader
 from auto_image_editor.first_search_model import polygon_to_mask
 from auto_image_editor.pipeline import ScaleMapping, make_work_image, margin_depth_mm, process_loaded
@@ -422,7 +422,7 @@ def save_failure(record: dict, result, loaded, failure_dir: str | None) -> None:
         return
     lines = [f"{key}={record.get(key)}" for key in ("features", "angle_error", "cut_words", "numbering_truth", "numbering_read", "numbering_min_margin_mm", "tight_detail", "reasons", "basis")]
     review = make_review_image(loaded.bgr, result.geometry, result.status, lines, 1400)
-    cv2.imwrite(str(Path(failure_dir) / record["file"]), review)
+    save_jpeg_preview(Path(failure_dir) / record["file"], review, 95)
 
 
 def feature_names(options: dict, truth: dict) -> str:
