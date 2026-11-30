@@ -244,8 +244,8 @@ class SampleOptions:
     cover_gradient_style: str = ""
     rough_sides: tuple = ()  # 심하게 울퉁불퉁한 변들 (top / right / bottom / left)
     rough_amplitude_mm: float = 0.0  # 울퉁불퉁한 깊이 (가장 튀어나온 곳과 가장 들어간 곳의 차이, mm)
-    # 실제 스캔 같은 특징 (--real-like, 2026-11-08: 인터넷 실제 스캔 20장에서 본 특징). 기본값이면 아무것도 하지 않고 난수 흐름도 그대로다
-    real_like_kind: str = ""  # 어떤 실제 스캔을 본떴는지 (기록용)
+    # 외부 이미지를 본뜬 특징 (--real-like, 2026-11-08: 외부 이미지(인터넷 공개 스캔) 20장에서 본 특징). 기본값이면 아무것도 하지 않고 난수 흐름도 그대로다
+    real_like_kind: str = ""  # 어떤 외부 이미지를 본떴는지 (기록용)
     edge_rim: bool = False  # 종이 끝 0.6~2.5mm가 갈색으로 변색 (폭이 변을 따라 들쭉날쭉, 끝으로 갈수록 진함)
     crackle: bool = False  # 한지 균열 결 (4~10mm 칸 경계를 따라 가는 균열선이 그물처럼, 군데군데 끊김)
     lining_mm: float = 0.0  # 종이 둘레로 보이는 흰 배접지 띠 폭 (0이면 없음. 종이 밖이라 정답 외곽에 넣지 않는다)
@@ -3266,7 +3266,7 @@ def random_broad_options(index: int, rng: random.Random) -> SampleOptions:
     return options
 
 
-# 실제 스캔 같은 세트의 장면 (번호 순서대로 돌린다). 괄호는 본뜬 인터넷 실제 스캔 (2026-11-08)
+# 외부 이미지를 본뜬 세트의 장면 (번호 순서대로 돌린다). 괄호는 본뜬 외부 이미지(인터넷 공개 스캔) (2026-11-08)
 REAL_LIKE_KINDS = (
     "blue_manuscript",     # 파란 펜 원고: 종이 끝 변색, 접힌 모서리, 압정 (원고지 사진). 아래 다섯 장면에는 분류 표시 포스트잇도 붙인다
     "hanji_calligraphy",   # 한지 교지: 균열 결, 흰 배접지 띠, 종이 밖 소장 라벨, 큰 붓글씨
@@ -3282,7 +3282,7 @@ REAL_LIKE_KINDS = (
 
 
 def random_real_like_options(index: int, rng: random.Random) -> SampleOptions:
-    """인터넷 실제 스캔에서 본 특징(종이 끝 변색·한지 균열·배접지·괘선·빨간 도장 등)을 장면별로 담은 옵션을 정한다 (--real-like).
+    """외부 이미지(인터넷 공개 스캔)에서 본 특징(종이 끝 변색·한지 균열·배접지·괘선·빨간 도장 등)을 장면별로 담은 옵션을 정한다 (--real-like).
 
     요구사항의 기본 조건은 그대로 둔다: 문서 둘레에 덮개(여백)가 있고, 넘버링 도장은 우측 하단에 찍힌다.
     """
@@ -3362,7 +3362,7 @@ def random_real_like_options(index: int, rng: random.Random) -> SampleOptions:
         options.content_style, options.red_seals, options.stamp_scale = "sparse", 2, "small"
         options.resolution_loss_dpi = rng.randint(100, 130)
     options.stamp_ink = rng.choice(["black", "black", "red", "blue"])
-    # CASE: 실제 스캔처럼 분류 표시를 쓴 작은 포스트잇을 종이 끝에 붙인 장면 (2026-11-08 두 번째 실제 스캔 11장 중 10장)
+    # CASE: 외부 이미지처럼 분류 표시를 쓴 작은 포스트잇을 종이 끝에 붙인 장면 (2026-11-08 외부 이미지 2차 묶음 11장 중 10장)
     if kind in ("blue_manuscript", "hanji_calligraphy", "red_ruled_letter", "torn_newspaper", "exam_sheet"):
         options.postit, options.postit_tab, options.postit_label = True, True, True
     options.low_contrast = color_distance_lab(PAPER_COLORS[options.paper_color_name], BACKGROUND_COLORS[options.background_color_name]) < 20
@@ -3438,7 +3438,7 @@ def main() -> None:
     parser.add_argument("--cover-gradient", action="store_true", help="덮개 색이 크게 바뀌는 그라데이션을 넣는다 (다른 세트 옵션에 더함)")
     parser.add_argument("--rough-edges", action="store_true", help="두 변 이상을 심하게 울퉁불퉁하게 한다 (다른 세트 옵션에 더함)")
     parser.add_argument("--real-like", action="store_true",
-                        help="인터넷 실제 스캔에서 본 특징(종이 끝 변색·한지 균열·배접지·괘선·빨간 도장 등) 10가지 장면을 돌린다 (다른 세트 옵션과 함께 쓰지 않음)")
+                        help="외부 이미지(인터넷 공개 스캔)에서 본 특징(종이 끝 변색·한지 균열·배접지·괘선·빨간 도장 등) 10가지 장면을 돌린다 (다른 세트 옵션과 함께 쓰지 않음)")
     args = parser.parse_args()
 
     out_dir = Path(args.out)
