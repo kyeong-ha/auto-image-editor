@@ -338,7 +338,7 @@ def remove_isolated_edge_specks(ink: np.ndarray, paper: np.ndarray, px_per_mm: f
         dark90[has_ink] = sorted_darkness[positions[has_ink]]
         middles = starts + np.floor((ends - starts - 1) * 0.5).astype(int)
         dark50[has_ink] = sorted_darkness[middles[has_ink]]
-        # 종이 전체 밝기(종이 픽셀 가운데 값)보다 어두운 정도의 가운데 값: 그림자 아래 글자는 주변(그림자 진 종이)보다는 옅어도 종이보다는 뚜렷이 어둡다
+        # 종이 전체 밝기(종이 픽셀 가운데 값)보다 어두운 정도의 평균: 그림자 아래 글자는 주변(그림자 진 종이)보다는 옅어도 종이보다는 뚜렷이 어둡다
         paper_pixels = lightness[(paper > 0) & ~ink_on]
         paper_lightness = float(np.median(paper_pixels)) if paper_pixels.size else float(np.median(lightness))
         global_darkness = np.bincount(labels_on, weights=(paper_lightness - lightness[ink_on]).astype(np.float64), minlength=count) / np.maximum(ink_count, 1)
