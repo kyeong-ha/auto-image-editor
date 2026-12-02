@@ -25,6 +25,11 @@ def test_template_matches_defaults():
             assert float(value) == float(default), name
 
 
+def test_default_processes_one_file_at_a_time():
+    """기본은 한 번에 한 장씩 처리한다 (메모리 4GB PC 대비, 2026-12-02)."""
+    assert Settings().worker_count == 1
+
+
 def test_template_keeps_defaults():
     """배포용 settings.txt는 모든 줄이 막혀 있어 기본값 그대로 동작한다."""
     settings, messages = load_settings(TEMPLATE)

@@ -103,8 +103,9 @@ class Settings:
     review_image_size: int = 1600
 
     # 동시에 처리할 파일 수 (0이면 자동: CPU 코어 수보다 하나 적게, 최대 4).
-    # 메모리가 부족한 PC에서는 1~2로 줄인다 (파일 1장 처리에 약 0.5GB)
-    worker_count: int = 0
+    # 파일 1장 처리에 메모리 약 0.5GB. 쓰는 PC의 메모리가 4GB일 수 있어 기본은 1장씩 (2026-12-02 사용자 결정).
+    # 메모리가 8GB 이상이면 settings.txt에서 2~4로 늘려 더 빨리 처리할 수 있다
+    worker_count: int = 1
 
 
 def settings_file_path() -> Path:

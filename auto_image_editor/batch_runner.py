@@ -296,7 +296,7 @@ def run_batch(
     settings_messages: settings.txt를 읽으며 나온 안내 문장 (처리기록.txt에 남긴다)
     """
     settings = settings or Settings()
-    # 동시 처리 수: 직접 준 값 → 설정값(0이 아니면) → 자동
+    # 동시 처리 수: 직접 준 값 → 설정값(기본 1) → 설정값이 0이면 자동
     workers = workers or settings.worker_count or default_worker_count()
     images = list_images(folder)
     # CASE: 처리할 이미지가 없음 → 결과 폴더를 만들지 않고 알림
